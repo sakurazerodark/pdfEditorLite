@@ -1,0 +1,2578 @@
+import { createWorker } from 'tesseract.js';
+
+import * as pdfjsLib from 'pdfjs-dist';
+import { PDFDocument, PDFName, degrees, StandardFonts, rgb, BlendMode } from 'pdf-lib';
+import { pdfState, pdfDocRef } from './pdfState.js';
+import { markRaw } from 'vue';
+
+// 使用可靠的 CDN 加载 worker，避免本地路径和构建工具（Vite/Webpack）的解析兼容问题
+pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsLib.version}/pdf.worker.min.js`;
+
+let globalZIndexCounter = 100;
+
+export function bringToFront(container, dataObj) {
+  globalZIndexCounter++; 
+  container.style.zIndex = globalZIndexCounter;
+  if (dataObj) dataObj.zIndex = globalZIndexCounter;
+}
+
+export function setupDragAndResize(container, resizeHandle, propHandle, el, fieldData) {
+  const getTouchCoords = (e) => {
+    if (e.touches && e.touches.length > 0) {
+      return { x: e.touches[0].clientX, y: e.touches[0].clientY };
+    }
+    return { x: e.clientX, y: e.clientY };
+  };
+
+  let isDragging = false;
+  let isResizing = false;
+  let hasChanged = false;
+  let startX, startY;
+  let startW, startH;
+
+  const getDisplayScale = () => {
+    const wrapper = container.closest('.page-wrapper');
+    if (!wrapper || wrapper.offsetWidth === 0) return { x: 1, y: 1 };
+    const rect = wrapper.getBoundingClientRect();
+    return {
+      x: rect.width / wrapper.offsetWidth || 1,
+      y: rect.height / wrapper.offsetHeight || 1
+    };
+  };
+
+  const handleDragStart = (e) => {
+    if (e.target === el || e.target === resizeHandle || e.target === propHandle) return;
+    isDragging = true;
+    const coords = getTouchCoords(e);
+    const scale = getDisplayScale();
+    startX = coords.x / scale.x - fieldData.x;
+    startY = coords.y / scale.y - fieldData.y;
+    document.querySelectorAll('.form-field-container').forEach(c => c.classList.remove('active'));
+    container.classList.add('active');
+    bringToFront(container, fieldData);
+    window.activeFieldId = fieldData.id;
+    e.stopPropagation();
+  };
+
+  const handleResizeStart = (e) => {
+    isResizing = true;
+    const coords = getTouchCoords(e);
+    const scale = getDisplayScale();
+    startX = coords.x / scale.x;
+    startY = coords.y / scale.y;
+    startW = fieldData.width;
+    startH = fieldData.height;
+    document.querySelectorAll('.form-field-container').forEach(c => c.classList.remove('active'));
+    container.classList.add('active');
+    bringToFront(container, fieldData);
+    window.activeFieldId = fieldData.id;
+    e.stopPropagation();
+  };
+
+  container.addEventListener('mousedown', handleDragStart);
+  container.addEventListener('touchstart', handleDragStart, { passive: false });
+  
+  resizeHandle.addEventListener('mousedown', handleResizeStart);
+  resizeHandle.addEventListener('touchstart', handleResizeStart, { passive: false });
+  
+  el.addEventListener('focus', () => {
+    document.querySelectorAll('.form-field-container').forEach(c => c.classList.remove('active'));
+    container.classList.add('active');
+    bringToFront(container, fieldData);
+    window.activeFieldId = fieldData.id;
+  });
+
+  const mouseMoveHandler = (e) => {
+    if (!isResizing && !isDragging) return;
+    if (e.type === 'touchmove') e.preventDefault();
+    
+    hasChanged = true;
+    const coords = getTouchCoords(e);
+    const scale = getDisplayScale();
+    
+    if (isResizing) {
+      const dx = coords.x / scale.x - startX;
+      const dy = coords.y / scale.y - startY;
+      fieldData.width = Math.max(20, startW + dx);
+      fieldData.height = Math.max(20, startH + dy);
+      container.style.width = `${fieldData.width}px`;
+      container.style.height = `${fieldData.height}px`;
+      
+      const wrapper = container.closest('.page-wrapper');
+      if (wrapper) {
+        fieldData.pdfW = fieldData.width / 1.5;
+        fieldData.pdfH = fieldData.height / 1.5;
+        fieldData.pdfY = (wrapper.clientHeight - fieldData.y - fieldData.height) / 1.5;
+      }
+    } else if (isDragging) {
+      fieldData.x = coords.x / scale.x - startX;
+      fieldData.y = coords.y / scale.y - startY;
+      container.style.left = `${fieldData.x}px`;
+      container.style.top = `${fieldData.y}px`;
+      
+      const wrapper = container.closest('.page-wrapper');
+      if (wrapper) {
+        fieldData.pdfX = fieldData.x / 1.5;
+        fieldData.pdfY = (wrapper.clientHeight - fieldData.y - fieldData.height) / 1.5;
+      }
+    }
+  };
+  
+  const mouseUpHandler = () => {
+    if (hasChanged) {
+      if (fieldData) {
+        fieldData.zIndex = globalZIndexCounter;
+      }
+      if (window.saveHistoryState) {
+        window.saveHistoryState();
+      }
+      hasChanged = false;
+    }
+    isDragging = false;
+    isResizing = false;
+  };
+  
+  window.addEventListener('mousemove', mouseMoveHandler);
+  window.addEventListener('mouseup', mouseUpHandler);
+  window.addEventListener('touchmove', mouseMoveHandler, { passive: false });
+  window.addEventListener('touchend', mouseUpHandler);
+  
+  const observer = new MutationObserver((mutations) => {
+    if (!document.body.contains(container)) {
+      window.removeEventListener('mousemove', mouseMoveHandler);
+      window.removeEventListener('mouseup', mouseUpHandler);
+      window.removeEventListener('touchmove', mouseMoveHandler);
+      window.removeEventListener('touchend', mouseUpHandler);
+      observer.disconnect();
+    }
+  });
+  observer.observe(document.body, { childList: true, subtree: true });
+}
+
+export const clearActiveState = (e) => {
+  if (e && e.target) {
+    if (e.target.closest('.form-field-container')) return;
+    if (e.target.closest('.tool-panel')) return;
+    if (e.target.closest('.modal')) return;
+    if (e.target.closest('.annot-options')) return;
+  }
+  
+  window.activeFieldId = null;
+  document.querySelectorAll('.form-field-container').forEach(c => c.classList.remove('active'));
+};
+if (typeof document !== 'undefined') {
+  document.addEventListener('mousedown', clearActiveState);
+  document.addEventListener('touchstart', clearActiveState, { passive: true });
+}
+
+export function renderFormField(overlay, fieldData) {
+  const container = document.createElement('div');
+  container.className = 'form-field-container draggable';
+  container.id = `container_${fieldData.id}`;
+  container.style.left = `${fieldData.x}px`;
+  container.style.top = `${fieldData.y}px`;
+  container.style.width = `${fieldData.width}px`;
+  container.style.height = `${fieldData.height}px`;
+
+  globalZIndexCounter++;
+  container.style.zIndex = globalZIndexCounter;
+
+  const el = document.createElement('input');
+  if (fieldData.type === 'checkbox') {
+    el.type = 'checkbox';
+    el.classList.add('custom-checkbox');
+  } else {
+    el.type = 'text';
+  }
+  
+  el.className += ' form-field';
+  el.id = fieldData.id;
+  el.value = fieldData.value || '';
+  if (fieldData.type === 'checkbox') el.checked = fieldData.value === 'Yes';
+  if (fieldData.fontSize) el.style.fontSize = `${fieldData.fontSize}px`;
+  if (fieldData.description) el.title = fieldData.description;
+  if (fieldData.color) el.style.color = fieldData.color;
+  
+  el.style.backgroundColor = fieldData.hasBg ? fieldData.bgColor : 'transparent';
+  el.style.border = fieldData.hasBorder ? `1px solid ${fieldData.borderColor}` : 'none';
+  
+  // Set a subtle placeholder if no text and no background/border to make it visible
+  if (!fieldData.hasBg && !fieldData.hasBorder && fieldData.type === 'text') {
+    el.placeholder = "点击输入文字...";
+  }
+  
+  const resizeHandle = document.createElement('div');
+  resizeHandle.className = 'resize-handle';
+  
+  const propHandle = document.createElement('div');
+  propHandle.className = 'prop-handle';
+  propHandle.innerText = '⚙️';
+  propHandle.title = '设置属性';
+  
+  container.appendChild(el);
+  container.appendChild(resizeHandle);
+  container.appendChild(propHandle);
+  
+  propHandle.addEventListener('click', (e) => {
+    e.stopPropagation();
+    window.currentEditingField = fieldData;
+    document.getElementById('prop-id-input').value = fieldData.id || '';
+    document.getElementById('prop-value-input').value = fieldData.value || '';
+    document.getElementById('prop-fontsize-input').value = fieldData.fontSize || 14;
+    document.getElementById('prop-desc-input').value = fieldData.description || '';
+    document.getElementById('prop-text-color').value = fieldData.color || '#000000';
+    
+    document.getElementById('prop-no-bg').checked = !fieldData.hasBg;
+    document.getElementById('prop-no-bg').onchange = (e) => {
+      document.getElementById('prop-bg-color').style.opacity = e.target.checked ? '0.3' : '1';
+    };
+    document.getElementById('prop-bg-color').value = fieldData.bgColor || '#ffffff';
+    document.getElementById('prop-bg-color').style.opacity = !fieldData.hasBg ? '0.3' : '1';
+    
+    document.getElementById('prop-bg-color').onchange = () => {
+      document.getElementById('prop-no-bg').checked = false;
+      document.getElementById('prop-bg-color').style.opacity = '1';
+    };
+    
+    document.getElementById('prop-no-border').checked = !fieldData.hasBorder;
+    document.getElementById('prop-no-border').onchange = (e) => {
+      document.getElementById('prop-border-color').style.opacity = e.target.checked ? '0.3' : '1';
+    };
+    document.getElementById('prop-border-color').value = fieldData.borderColor || '#000000';
+    document.getElementById('prop-border-color').style.opacity = !fieldData.hasBorder ? '0.3' : '1';
+    document.getElementById('prop-border-color').onchange = () => {
+      document.getElementById('prop-no-border').checked = false;
+      document.getElementById('prop-border-color').style.opacity = '1';
+    };
+
+    document.getElementById('form-prop-modal').style.display = 'block';
+  });
+
+  el.addEventListener('input', (e) => {
+    if (fieldData.type === 'checkbox') fieldData.value = e.target.checked ? 'Yes' : 'Off';
+    else fieldData.value = e.target.value;
+  });
+
+  el.addEventListener('change', () => {
+    if (window.saveHistoryState) {
+      window.saveHistoryState();
+    }
+  });
+
+  setupDragAndResize(container, resizeHandle, propHandle, el, fieldData);
+  
+  overlay.appendChild(container);
+}
+window.renderFormField = renderFormField;
+
+export function renderEditArea(overlay, areaData) {
+  if (areaData.originalX !== undefined) {
+    const mask = document.createElement('div');
+    mask.className = 'whiteout-mask';
+    mask.id = `mask_${areaData.id}`;
+    mask.style.left = `${areaData.originalX}px`;
+    mask.style.top = `${areaData.originalY}px`;
+    mask.style.width = `${areaData.width}px`;
+    mask.style.height = `${areaData.height}px`;
+    overlay.appendChild(mask);
+  }
+
+  const container = document.createElement('div');
+  container.className = 'form-field-container draggable';
+  container.id = `container_${areaData.id}`;
+  container.style.left = `${areaData.x}px`;
+  container.style.top = `${areaData.y}px`;
+  container.style.width = `${areaData.width}px`;
+  container.style.height = `${areaData.height}px`;
+  container.style.backgroundColor = 'transparent';
+  
+  if (areaData.zIndex) {
+    container.style.zIndex = areaData.zIndex;
+    globalZIndexCounter = Math.max(globalZIndexCounter, areaData.zIndex);
+  } else {
+    globalZIndexCounter++;
+    container.style.zIndex = globalZIndexCounter;
+    areaData.zIndex = globalZIndexCounter;
+  }
+
+  const textarea = document.createElement('textarea');
+  textarea.className = 'edit-area-textarea';
+  textarea.style.fontSize = `${(areaData.fontSize || 14) * 1.5}px`;
+  textarea.style.fontFamily = areaData.fontFamily || 'sans-serif';
+  textarea.style.color = areaData.color || '#000000';
+  textarea.value = areaData.text || '';
+  
+  textarea.style.backgroundColor = areaData.hasBg ? areaData.bgColor : 'transparent';
+  textarea.style.border = areaData.hasBorder ? `1px solid ${areaData.borderColor}` : 'none';
+  textarea.style.fontWeight = areaData.isBold ? 'bold' : 'normal';
+  textarea.style.fontStyle = areaData.isItalic ? 'italic' : 'normal';
+  textarea.style.textDecoration = areaData.isUnderline ? 'underline' : 'none';
+  
+  // Add placeholder if no content/bg/border to make it easily discoverable
+  if (!areaData.hasBg && !areaData.hasBorder) {
+    textarea.placeholder = "点击输入文字...";
+  }
+  
+  const resizeHandle = document.createElement('div');
+  resizeHandle.className = 'resize-handle';
+  
+  const propHandle = document.createElement('div');
+  propHandle.className = 'prop-handle';
+  propHandle.innerText = '⚙️';
+  propHandle.title = '设置格式';
+  
+  container.appendChild(textarea);
+  container.appendChild(resizeHandle);
+  container.appendChild(propHandle);
+  
+  propHandle.addEventListener('click', (e) => {
+    e.stopPropagation();
+    window.currentEditingArea = areaData;
+    document.getElementById('edit-fontsize-input').value = areaData.fontSize || 14;
+    document.getElementById('edit-color-input').value = areaData.color || '#000000';
+    
+    document.getElementById('edit-no-bg').checked = !areaData.hasBg;
+    document.getElementById('edit-no-bg').onchange = (e) => {
+      document.getElementById('edit-bg-color').style.opacity = e.target.checked ? '0.3' : '1';
+    };
+    document.getElementById('edit-bg-color').value = areaData.bgColor || '#ffffff';
+    document.getElementById('edit-bg-color').style.opacity = !areaData.hasBg ? '0.3' : '1';
+    
+    document.getElementById('edit-bg-color').onchange = () => {
+      document.getElementById('edit-no-bg').checked = false;
+      document.getElementById('edit-bg-color').style.opacity = '1';
+    };
+    
+    document.getElementById('edit-no-border').checked = !areaData.hasBorder;
+    document.getElementById('edit-no-border').onchange = (e) => {
+      document.getElementById('edit-border-color').style.opacity = e.target.checked ? '0.3' : '1';
+    };
+    document.getElementById('edit-border-color').value = areaData.borderColor || '#000000';
+    document.getElementById('edit-border-color').style.opacity = !areaData.hasBorder ? '0.3' : '1';
+    document.getElementById('edit-border-color').onchange = () => {
+      document.getElementById('edit-no-border').checked = false;
+      document.getElementById('edit-border-color').style.opacity = '1';
+    };
+
+    document.getElementById('edit-is-bold').checked = !!areaData.isBold;
+    document.getElementById('edit-is-italic').checked = !!areaData.isItalic;
+    document.getElementById('edit-is-underline').checked = !!areaData.isUnderline;
+
+    document.getElementById('edit-prop-modal').style.display = 'block';
+  });
+
+  textarea.addEventListener('input', (e) => {
+    areaData.text = e.target.value;
+  });
+
+  textarea.addEventListener('change', () => {
+    if (window.saveHistoryState) {
+      window.saveHistoryState();
+    }
+  });
+
+  setupDragAndResize(container, resizeHandle, propHandle, textarea, areaData);
+
+  overlay.appendChild(container);
+}
+window.renderEditArea = renderEditArea;
+
+export const getBoxEventCoords = (e) => {
+  if (e.touches && e.touches.length > 0) {
+    return { x: e.touches[0].clientX, y: e.touches[0].clientY };
+  }
+  return { x: e.clientX, y: e.clientY };
+};
+
+export const handleBoxMouseDown = (e) => {
+  if (!window.ocrModeEnabled && !window.pendingFormType) return;
+  
+  if (e.target.closest('.form-field-container')) return;
+  
+  const wrapper = e.target.closest('.page-wrapper');
+  if (!wrapper) return;
+  
+  window.isBoxDrawing = true;
+  const rect = wrapper.getBoundingClientRect();
+  const displayScaleX = rect.width / wrapper.offsetWidth;
+  const displayScaleY = rect.height / wrapper.offsetHeight;
+  const coords = getBoxEventCoords(e);
+  window.boxStartX = (coords.x - rect.left) / displayScaleX;
+  window.boxStartY = (coords.y - rect.top) / displayScaleY;
+  
+  window.boxSelectionDiv = document.createElement('div');
+  window.boxSelectionDiv.style.position = 'absolute';
+  
+  if (window.ocrModeEnabled) {
+    window.boxSelectionDiv.style.border = '2px dashed blue';
+    window.boxSelectionDiv.style.backgroundColor = 'rgba(0, 0, 255, 0.2)';
+  } else {
+    window.boxSelectionDiv.style.border = '2px dashed #007aff';
+    window.boxSelectionDiv.style.backgroundColor = 'rgba(0, 122, 255, 0.1)';
+  }
+  
+  window.boxSelectionDiv.style.left = window.boxStartX + 'px';
+  window.boxSelectionDiv.style.top = window.boxStartY + 'px';
+  window.boxSelectionDiv.style.width = '0px';
+  window.boxSelectionDiv.style.height = '0px';
+  window.boxSelectionDiv.style.pointerEvents = 'none';
+  window.boxSelectionDiv.style.zIndex = '100';
+  wrapper.appendChild(window.boxSelectionDiv);
+  
+  if (e.type === 'touchstart' && (window.ocrModeEnabled || window.pendingFormType)) {
+    e.preventDefault();
+  }
+};
+
+export const handleBoxMouseMove = (e) => {
+  if (!window.isBoxDrawing || !window.boxSelectionDiv) return;
+  
+  if (e.type === 'touchmove') e.preventDefault();
+  
+  const wrapper = window.boxSelectionDiv.parentElement;
+  const rect = wrapper.getBoundingClientRect();
+  const displayScaleX = rect.width / wrapper.offsetWidth;
+  const displayScaleY = rect.height / wrapper.offsetHeight;
+  const coords = getBoxEventCoords(e);
+  const currentX = (coords.x - rect.left) / displayScaleX;
+  const currentY = (coords.y - rect.top) / displayScaleY;
+  
+  const width = Math.abs(currentX - window.boxStartX);
+  const height = Math.abs(currentY - window.boxStartY);
+  const left = Math.min(currentX, window.boxStartX);
+  const top = Math.min(currentY, window.boxStartY);
+  
+  window.boxSelectionDiv.style.left = left + 'px';
+  window.boxSelectionDiv.style.top = top + 'px';
+  window.boxSelectionDiv.style.width = width + 'px';
+  window.boxSelectionDiv.style.height = height + 'px';
+};
+
+export const handleBoxMouseUp = async (e) => {
+  if (!window.isBoxDrawing || !window.boxSelectionDiv) return;
+  window.isBoxDrawing = false;
+  
+  const wrapper = window.boxSelectionDiv.parentElement;
+  const canvas = wrapper.querySelector('canvas:not(.annot-layer)');
+  const pageNum = parseInt(wrapper.dataset.pageNum, 10);
+  
+  let width = parseInt(window.boxSelectionDiv.style.width, 10);
+  let height = parseInt(window.boxSelectionDiv.style.height, 10);
+  let left = parseInt(window.boxSelectionDiv.style.left, 10);
+  let top = parseInt(window.boxSelectionDiv.style.top, 10);
+  
+  wrapper.removeChild(window.boxSelectionDiv);
+  window.boxSelectionDiv = null;
+  
+  if (window.pendingFormType && window.pendingFormType !== 'edit_area') {
+    if (width < 10 && height < 10) {
+      width = window.pendingFormType === 'text' ? 150 : 20;
+      height = window.pendingFormType === 'text' ? 30 : 20;
+      left = window.boxStartX;
+      top = window.boxStartY;
+      
+      if (left + width > wrapper.clientWidth) left = wrapper.clientWidth - width;
+      if (top + height > wrapper.clientHeight) top = wrapper.clientHeight - height;
+    }
+    
+    const id = `new_${window.pendingFormType}_${Date.now()}`;
+    const scale = 1.5;
+    const pdfW = width / scale;
+    const pdfH = height / scale;
+    const pdfX = left / scale;
+    const pdfY = (wrapper.clientHeight - top - height) / scale;
+    
+    const fieldData = {
+      id, pageNum, type: window.pendingFormType,
+      x: left, y: top, width, height,
+      pdfX, pdfY, pdfW, pdfH,
+      value: window.pendingFormType === 'checkbox' ? 'Off' : '',
+      isNew: true,
+      color: '#000000',
+      hasBorder: window.pendingFormType === 'checkbox',
+      borderColor: '#000000',
+      hasBg: false,
+      bgColor: '#ffffff'
+    };
+    
+    pdfState.formFieldsData.push(fieldData);
+    const formOverlay = wrapper.querySelector('.form-overlay');
+    if (formOverlay && window.renderFormField) {
+      window.renderFormField(formOverlay, fieldData);
+    }
+    
+    window.pendingFormType = null;
+    document.getElementById('add-text-field-btn')?.classList.remove('active');
+    document.getElementById('add-checkbox-btn')?.classList.remove('active');
+    if (window.updateDrawingModeUI) window.updateDrawingModeUI();
+    if (window.saveHistoryState) {
+      window.saveHistoryState();
+    }
+    return;
+  }
+
+  if (window.pendingFormType === 'edit_area') {
+    if (width < 10 || height < 10) {
+      if (window.showToast) window.showToast('框选区域太小');
+      return;
+    }
+    
+    const textLayer = wrapper.querySelector('.text-layer');
+    let extractedText = '';
+    let extractedFontSize = 14;
+    let extractedColor = '#000000';
+    let extractedFontFamily = 'sans-serif';
+
+    if (textLayer) {
+      const spans = textLayer.querySelectorAll('span');
+      const boxRect = { left, top, right: left + width, bottom: top + height };
+      
+      let matchedSpans = [];
+      spans.forEach(span => {
+        const spanLeft = span.offsetLeft;
+        const spanTop = span.offsetTop;
+        const spanRight = spanLeft + span.offsetWidth;
+        const spanBottom = spanTop + span.offsetHeight;
+        if (!(boxRect.right < spanLeft || boxRect.left > spanRight || boxRect.bottom < spanTop || boxRect.top > spanBottom)) {
+           matchedSpans.push(span);
+        }
+      });
+      
+      if (matchedSpans.length > 0) {
+        let minL = Infinity, minT = Infinity, maxR = -Infinity, maxB = -Infinity;
+        matchedSpans.forEach(span => {
+          const pageWrapper = span.closest('.page-wrapper');
+          const wrapperRect = pageWrapper.getBoundingClientRect();
+          const spanRect = span.getBoundingClientRect();
+          
+          const displayScaleX = wrapperRect.width / pageWrapper.offsetWidth;
+          const displayScaleY = wrapperRect.height / pageWrapper.offsetHeight;
+          
+          const sl = (spanRect.left - wrapperRect.left) / displayScaleX;
+          const st = (spanRect.top - wrapperRect.top) / displayScaleY;
+          const sr = (spanRect.right - wrapperRect.left) / displayScaleX;
+          const sb = (spanRect.bottom - wrapperRect.top) / displayScaleY;
+          
+          if (sl < minL) minL = sl;
+          if (st < minT) minT = st;
+          if (sr > maxR) maxR = sr;
+          if (sb > maxB) maxB = sb;
+        });
+        
+        left = minL - 2;
+        top = minT - 4; 
+        width = (maxR - minL) + 4;
+        height = (maxB - minT) + 8;
+      }
+      
+      matchedSpans.sort((a, b) => {
+        const topDiff = a.offsetTop - b.offsetTop;
+        if (Math.abs(topDiff) < 8) return a.offsetLeft - b.offsetLeft;
+        return topDiff;
+      });
+
+      let lastTop = null;
+      matchedSpans.forEach((span, index) => {
+        if (index === 0) {
+           const style = window.getComputedStyle(span);
+           const pageWrapper = span.closest('.page-wrapper');
+           const wrapperRect = pageWrapper.getBoundingClientRect();
+           const displayScaleX = wrapperRect.width / pageWrapper.offsetWidth;
+           const fs = parseFloat(style.fontSize) / displayScaleX;
+           if (!isNaN(fs)) extractedFontSize = Math.round(fs / 1.5);
+           const rgbMatch = style.color.match(/\d+/g);
+           if (rgbMatch && rgbMatch.length >= 3) {
+               extractedColor = '#' + rgbMatch.slice(0, 3).map(x => parseInt(x).toString(16).padStart(2, '0')).join('');
+           }
+           extractedFontFamily = style.fontFamily;
+        }
+        
+        if (lastTop !== null && Math.abs(span.offsetTop - lastTop) > 10) {
+            extractedText += '\n';
+        } else if (lastTop !== null && span.offsetLeft - (matchedSpans[index-1].offsetLeft + matchedSpans[index-1].offsetWidth) > 4) {
+            extractedText += ' ';
+        }
+        extractedText += span.innerText;
+        lastTop = span.offsetTop;
+      });
+    }
+
+    const id = `edit_area_${Date.now()}`;
+    const scale = 1.5;
+    const pdfW = width / scale;
+    const pdfH = height / scale;
+    const pdfX = left / scale;
+    const pdfY = (wrapper.clientHeight - top - height) / scale;
+    
+    const areaData = {
+      id, pageNum, type: 'edit_area',
+      x: left, y: top, width, height,
+      pdfX, pdfY, pdfW, pdfH,
+      originalX: left, originalY: top,
+      originalPdfX: pdfX, originalPdfY: pdfY,
+      text: extractedText,
+      fontSize: extractedFontSize,
+      fontFamily: extractedFontFamily,
+      color: extractedColor,
+      isNew: true,
+      hasBorder: false,
+      borderColor: '#000000',
+      hasBg: false,
+      bgColor: '#ffffff'
+    };
+    
+    pdfState.editAreasData.push(areaData);
+    const formOverlay = wrapper.querySelector('.form-overlay');
+    if (formOverlay && window.renderEditArea) {
+      window.renderEditArea(formOverlay, areaData);
+    }
+    
+    window.pendingFormType = null;
+    document.getElementById('btn-edit-area')?.classList.remove('active');
+    if (window.updateDrawingModeUI) window.updateDrawingModeUI();
+    if (window.saveHistoryState) {
+      window.saveHistoryState();
+    }
+    return;
+  }
+  
+  if (window.ocrModeEnabled) {
+    if (width < 10 || height < 10) return;
+    
+    const loadingEl = document.getElementById('loading');
+    if (loadingEl) {
+      loadingEl.innerText = 'OCR 识别中...';
+      loadingEl.style.display = 'block';
+    }
+    
+    try {
+      const tempCanvas = document.createElement('canvas');
+      tempCanvas.width = width;
+      tempCanvas.height = height;
+      const ctx = tempCanvas.getContext('2d');
+      ctx.drawImage(canvas, left, top, width, height, 0, 0, width, height);
+      
+      const pageAnnotations = pdfState.annotations.filter(a => a.pageNum === pageNum);
+      pageAnnotations.forEach(ann => {
+        if (ann.type === 'brush' && ann.points && ann.points.length > 0) {
+          ctx.beginPath();
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+          ctx.strokeStyle = ann.color || 'red';
+          ctx.lineWidth = ann.size || 2;
+          ctx.moveTo(ann.points[0].x - left, ann.points[0].y - top);
+          for (let i = 1; i < ann.points.length; i++) {
+            ctx.lineTo(ann.points[i].x - left, ann.points[i].y - top);
+          }
+          ctx.stroke();
+        }
+      });
+      
+      const imageDataUrl = tempCanvas.toDataURL('image/png');
+      
+      const { createWorker } = await import('tesseract.js');
+      const worker = await createWorker('eng+chi_sim');
+      const ret = await worker.recognize(imageDataUrl);
+      const text = ret.data.text;
+      await worker.terminate();
+      
+      const resultTextEl = document.getElementById('ocr-result-text');
+      if (resultTextEl) resultTextEl.value = text;
+      
+      const resultModal = document.getElementById('ocr-result-modal');
+      if (resultModal) resultModal.style.display = 'block';
+    } catch (err) {
+      console.error('OCR Error:', err);
+      alert('OCR 失败: ' + err.message);
+    } finally {
+      if (loadingEl) loadingEl.style.display = 'none';
+    }
+  }
+};
+
+export const redrawAllOverlays = () => {
+  window.activeFieldId = null; // Clear active selection to avoid orphaned states
+  console.log('[Redraw] redrawAllOverlays called. Annotations count:', pdfState.annotations.length);
+
+  document.querySelectorAll('.page-wrapper').forEach(wrapper => {
+    const pageNum = parseInt(wrapper.dataset.pageNum);
+    if (!pageNum) return;
+
+    const formOverlay = wrapper.querySelector('.form-overlay');
+    if (formOverlay) {
+      formOverlay.innerHTML = ''; // clear all
+      console.log(`[Redraw] Cleared formOverlay for page ${pageNum}`);
+
+      // Forms
+      const pageForms = pdfState.formFieldsData.filter(f => f.pageNum === pageNum);
+      pageForms.forEach(f => {
+        if (window.renderFormField) window.renderFormField(formOverlay, f);
+      });
+
+      // Edits
+      const pageEdits = pdfState.editAreasData.filter(e => e.pageNum === pageNum);
+      pageEdits.forEach(e => {
+        if (window.renderEditArea) window.renderEditArea(formOverlay, e);
+      });
+
+      // Annotations
+      const pageAnnots = pdfState.annotations.filter(a => a.pageNum === pageNum);
+      const annotLayer = wrapper.querySelector('.annot-layer');
+      console.log(`[Redraw] Page ${pageNum} has ${pageAnnots.length} annotations. annotLayer found:`, !!annotLayer);
+      if (annotLayer) {
+        pageAnnots.forEach(ann => {
+          console.log(`[Redraw] Rendering annot ${ann.id} with ${ann.points ? ann.points.length : 0} points`);
+          renderSingleAnnotationToDOM(ann, formOverlay, annotLayer.width, annotLayer.height);
+        });
+      }
+    }
+  });
+  
+  // Update UI list if open
+  const formListBtn = document.getElementById('show-form-list-btn');
+  if (formListBtn && document.getElementById('form-list-modal')?.style.display === 'block') {
+    formListBtn.click();
+  }
+};
+
+export const setupAnnotationLayer = (canvas, pageNum, viewport) => {
+  const ctx = canvas.getContext('2d');
+  let isDrawing = false;
+  let currentPath = [];
+  
+  // Mouse variables for highlight/underline
+  let startX = 0, startY = 0;
+  
+  const wrapper = canvas.closest('.page-wrapper');
+  const formOverlay = wrapper.querySelector('.form-overlay');
+  
+  // Re-draw existing annotations for this page by rendering them as DOM nodes
+  const redraw = () => {
+    // Clear live preview canvas
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    // Clear existing DOM nodes for this page to rebuild them cleanly
+    const annotLayer = wrapper.querySelector('.annot-layer');
+    if (annotLayer) {
+       const existingNodes = formOverlay.querySelectorAll('.annot-node');
+       existingNodes.forEach(n => n.remove());
+    }
+
+    const pageAnnots = pdfState.annotations.filter(a => a.pageNum === pageNum);
+    pageAnnots.forEach(ann => {
+      renderSingleAnnotationToDOM(ann, formOverlay, annotLayer ? annotLayer.width : canvas.width, annotLayer ? annotLayer.height : canvas.height);
+    });
+  };
+  
+  redraw();
+
+  const handleMouseDown = (e) => {
+    if (pdfState.currentTool === 'pan') return;
+    
+    // Prevent default to stop scrolling/text selection while drawing
+    if (e.type === 'touchstart' || e.type === 'mousedown') {
+      // Don't prevent default on mousedown directly to allow focusing inputs if needed, 
+      // but for drawing we usually prevent it. We'll prevent only if we are drawing.
+      // Wait, we need to preventDefault for touch to stop scrolling
+      if (e.cancelable) e.preventDefault();
+    }
+    
+    const rect = canvas.getBoundingClientRect();
+    const displayScaleX = rect.width / canvas.width;
+    const displayScaleY = rect.height / canvas.height;
+    const x = ((e.touches ? e.touches[0].clientX : e.clientX) - rect.left) / displayScaleX;
+    const y = ((e.touches ? e.touches[0].clientY : e.clientY) - rect.top) / displayScaleY;
+    
+    isDrawing = true;
+    
+    if (pdfState.currentTool === 'brush') {
+      currentPath = [{ x, y }];
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.strokeStyle = pdfState.currentColor;
+      ctx.lineWidth = pdfState.currentBrushSize;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.lineTo(x, y);
+      ctx.stroke();
+    } else if (pdfState.currentTool === 'highlight' || pdfState.currentTool === 'underline') {
+      startX = x;
+      startY = y;
+    }
+  };
+
+  const handleMouseMove = (e) => {
+    if (!isDrawing) return;
+    if (pdfState.currentTool === 'pan') return;
+    
+    if (e.cancelable) e.preventDefault();
+
+    const rect = canvas.getBoundingClientRect();
+    const displayScaleX = rect.width / canvas.width;
+    const displayScaleY = rect.height / canvas.height;
+    const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+    const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+    
+    const x = (clientX - rect.left) / displayScaleX;
+    const y = (clientY - rect.top) / displayScaleY;
+
+    if (pdfState.currentTool === 'brush') {
+      currentPath.push({ x, y });
+      ctx.strokeStyle = pdfState.currentColor;
+      ctx.lineWidth = pdfState.currentBrushSize;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.lineTo(x, y);
+      ctx.stroke();
+    } else if (pdfState.currentTool === 'highlight' || pdfState.currentTool === 'underline') {
+      // live preview
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      if (pdfState.currentTool === 'highlight') {
+        let r = parseInt(pdfState.currentColor.slice(1,3), 16) || 255;
+        let g = parseInt(pdfState.currentColor.slice(3,5), 16) || 255;
+        let b = parseInt(pdfState.currentColor.slice(5,7), 16) || 0;
+        ctx.fillStyle = `rgba(${r}, ${g}, ${b}, 0.4)`;
+        ctx.fillRect(Math.min(startX, x), Math.min(startY, y), Math.abs(x - startX), Math.abs(y - startY));
+      } else if (pdfState.currentTool === 'underline') {
+        ctx.strokeStyle = pdfState.currentColor;
+        ctx.lineWidth = pdfState.currentBrushSize;
+        ctx.beginPath();
+        ctx.moveTo(Math.min(startX, x), Math.max(startY, y));
+        ctx.lineTo(Math.max(startX, x), Math.max(startY, y));
+        ctx.stroke();
+      }
+    }
+  };
+
+  const handleMouseUp = (e) => {
+    if (e.type === 'touchend' && e.cancelable) e.preventDefault();
+    if (!isDrawing) return;
+    isDrawing = false;
+    if (pdfState.currentTool === 'pan') return;
+    
+    const rect = canvas.getBoundingClientRect();
+    const displayScaleX = rect.width / canvas.width;
+    const displayScaleY = rect.height / canvas.height;
+    const clientX = e.changedTouches ? e.changedTouches[0].clientX : e.clientX;
+    const clientY = e.changedTouches ? e.changedTouches[0].clientY : e.clientY;
+    
+    const x = (clientX - rect.left) / displayScaleX;
+    const y = (clientY - rect.top) / displayScaleY;
+    
+    if (pdfState.currentTool === 'brush') {
+      const ann = {
+        id: `annot_${Date.now()}_${Math.floor(Math.random()*1000)}`,
+        type: 'brush',
+        pageNum,
+        points: JSON.parse(JSON.stringify(currentPath)), // deep copy
+        color: pdfState.currentColor,
+        size: pdfState.currentBrushSize
+      };
+      pdfState.annotations.push(ann);
+      const annotLayer = wrapper.querySelector('.annot-layer');
+      renderSingleAnnotationToDOM(ann, formOverlay, annotLayer ? annotLayer.width : canvas.width, annotLayer ? annotLayer.height : canvas.height);
+      ctx.clearRect(0, 0, canvas.width, canvas.height); // clear live preview
+      if (window.saveHistoryState) {
+        window.saveHistoryState();
+      }
+      currentPath = [];
+    } else if (pdfState.currentTool === 'highlight' || pdfState.currentTool === 'underline') {
+      const rx1 = Math.min(startX, x);
+      const ry1 = Math.min(startY, y);
+      const rx2 = Math.max(startX, x);
+      const ry2 = Math.max(startY, y);
+      
+      // Only save if it's not just a click
+      if (rx2 - rx1 > 5 && ry2 - ry1 > 5) {
+        const ann = {
+          id: `annot_${Date.now()}_${Math.floor(Math.random()*1000)}`,
+          type: pdfState.currentTool,
+          pageNum,
+          rect: [rx1, ry1, rx2, ry2], // stored in canvas coordinates
+          color: pdfState.currentColor,
+          size: pdfState.currentBrushSize
+        };
+        pdfState.annotations.push(ann);
+        const annotLayer = wrapper.querySelector('.annot-layer');
+        renderSingleAnnotationToDOM(ann, formOverlay, annotLayer ? annotLayer.width : canvas.width, annotLayer ? annotLayer.height : canvas.height);
+        ctx.clearRect(0, 0, canvas.width, canvas.height); // clear live preview
+        if (window.saveHistoryState) {
+          window.saveHistoryState();
+        }
+      }
+    }
+  };
+
+  // Bind start events to the canvas
+  canvas.addEventListener('mousedown', handleMouseDown);
+  canvas.addEventListener('touchstart', handleMouseDown, { passive: false });
+  
+  // Bind move/up events to the window so drawing isn't interrupted if mouse leaves the canvas
+  window.addEventListener('mousemove', handleMouseMove);
+  window.addEventListener('touchmove', handleMouseMove, { passive: false });
+  
+  window.addEventListener('mouseup', handleMouseUp);
+  window.addEventListener('touchend', handleMouseUp);
+};
+
+export const renderSingleAnnotationToDOM = (ann, formOverlay, canvasWidth, canvasHeight) => {
+  if (!formOverlay) return;
+  
+  // Check if node already exists to avoid duplicates
+  let annotNode = formOverlay.querySelector(`#annot_${ann.id}`);
+  if (annotNode) {
+     annotNode.remove();
+  }
+  
+  annotNode = document.createElement('canvas');
+  annotNode.id = `annot_${ann.id}`;
+  annotNode.className = 'annot-node';
+  annotNode.width = canvasWidth;
+  annotNode.height = canvasHeight;
+  annotNode.style.left = '0';
+  annotNode.style.top = '0';
+  annotNode.style.width = '100%';
+  annotNode.style.height = '100%';
+  
+  if (ann.zIndex) {
+    annotNode.style.zIndex = ann.zIndex;
+    if (ann.zIndex > globalZIndexCounter) globalZIndexCounter = ann.zIndex;
+  } else {
+    globalZIndexCounter++;
+    ann.zIndex = globalZIndexCounter;
+    annotNode.style.zIndex = globalZIndexCounter;
+  }
+  
+  const nodeCtx = annotNode.getContext('2d');
+  
+  if (ann.type === 'brush' && ann.points && ann.points.length > 0) {
+    nodeCtx.beginPath();
+    nodeCtx.lineCap = 'round';
+    nodeCtx.lineJoin = 'round';
+    nodeCtx.strokeStyle = ann.color || 'red';
+    nodeCtx.lineWidth = ann.size || 2;
+    nodeCtx.moveTo(ann.points[0].x, ann.points[0].y);
+    for (let i = 1; i < ann.points.length; i++) {
+      nodeCtx.lineTo(ann.points[i].x, ann.points[i].y);
+    }
+    nodeCtx.stroke();
+  } else if (ann.type === 'highlight' && ann.rect) {
+    let c = ann.color || '#ffff00';
+    let r = parseInt(c.slice(1,3), 16) || 255;
+    let g = parseInt(c.slice(3,5), 16) || 255;
+    let b = parseInt(c.slice(5,7), 16) || 0;
+    nodeCtx.fillStyle = `rgba(${r}, ${g}, ${b}, 0.4)`;
+    const [x1, y1, x2, y2] = ann.rect;
+    nodeCtx.fillRect(x1, y1, x2 - x1, y2 - y1);
+  } else if (ann.type === 'underline' && ann.rect) {
+    nodeCtx.strokeStyle = ann.color || 'blue';
+    nodeCtx.lineWidth = ann.size || 1.5;
+    const [x1, y1, x2, y2] = ann.rect;
+    nodeCtx.beginPath();
+    nodeCtx.moveTo(x1, y2);
+    nodeCtx.lineTo(x2, y2);
+    nodeCtx.stroke();
+  }
+  
+  formOverlay.appendChild(annotNode);
+};
+
+export const renderPdfFromBytes = async (bytes, bytesId = null) => {
+  const loadingEl = document.getElementById('loading');
+  try {
+    // 核心修复：必须深拷贝 bytes，防止 pdfjsLib.getDocument 将 ArrayBuffer 转移给 Worker
+    // 如果被转移，原数组的 byteLength 会变成 0，导致切换 Tab 时数据丢失！
+    pdfState.currentPdfBytes = markRaw(new Uint8Array(bytes)); 
+    pdfState.currentPdfBytesId = bytesId || Date.now();
+    
+    // 初始化 pdf-lib 文档
+    pdfDocRef.value = await PDFDocument.load(pdfState.currentPdfBytes, { ignoreEncryption: true });
+    
+    // Check for digital signature
+    let isSigned = false;
+    try {
+      console.log('[Signature] Checking document for AcroForm and signatures...');
+      const acroForm = pdfDocRef.value.catalog.lookup(PDFName.of('AcroForm'));
+      
+      if (acroForm) {
+        console.log('[Signature] AcroForm found:', acroForm);
+        const sigFlags = acroForm.lookup(PDFName.of('SigFlags'));
+        console.log('[Signature] SigFlags found:', sigFlags);
+        
+        if (sigFlags) {
+          let flagsValue = 0;
+          if (typeof sigFlags.value === 'number') {
+             flagsValue = sigFlags.value;
+          } else if (typeof sigFlags.asNumber === 'function') {
+             flagsValue = sigFlags.asNumber();
+          }
+          
+          console.log('[Signature] Parsed SigFlags value:', flagsValue);
+          if ((flagsValue & 1) === 1) {
+            console.log('[Signature] Document IS digitally signed (Bit 1 is set).');
+            isSigned = true;
+          }
+        }
+      }
+    } catch (e) {
+      console.error('[Signature] Error checking signature:', e);
+    }
+    
+    pdfState.isSigned = isSigned;
+    const currentFile = pdfState.tabs.find(f => f.id === pdfState.activeTabId);
+    if (currentFile) {
+      currentFile.isSigned = isSigned;
+      currentFile.bytesId = pdfState.currentPdfBytesId;
+    }
+    
+    // 传给 pdf.js 一个全新的副本
+    const pdfjsData = new Uint8Array(pdfState.currentPdfBytes);
+    const loadingTask = pdfjsLib.getDocument({ data: pdfjsData });
+    pdfState.currentPdfDocument = markRaw(await loadingTask.promise);
+    pdfState.numPages = pdfState.currentPdfDocument.numPages;
+    
+    if (loadingEl) loadingEl.style.display = 'none';
+    
+    const exportBtn = document.getElementById('export-btn');
+    if (exportBtn) exportBtn.style.display = 'block';
+    
+    const pageIndicator = document.getElementById('page-indicator');
+    if (pageIndicator) {
+      pageIndicator.style.display = 'block';
+      document.getElementById('total-page-num').innerText = pdfState.numPages;
+    }
+    
+    if(document.getElementById('add-text-field-btn')) document.getElementById('add-text-field-btn').style.display = 'block';
+    if(document.getElementById('add-checkbox-btn')) document.getElementById('add-checkbox-btn').style.display = 'block';
+    const ocrModeBtnEl = document.getElementById('ocr-mode-btn');
+    if (ocrModeBtnEl) ocrModeBtnEl.style.display = 'inline-block';
+    const fullOcrBtnEl = document.getElementById('full-ocr-btn');
+    if (fullOcrBtnEl) fullOcrBtnEl.style.display = 'inline-block';
+    const toolbarEl = document.getElementById('toolbar');
+    if (toolbarEl) toolbarEl.style.display = 'flex';
+    
+    const container = document.getElementById('pdf-container');
+    if(container) container.innerHTML = '';
+    
+    setTimeout(() => {
+      setActiveTool(pdfState.currentTool || 'pan');
+    }, 100);
+
+    const fileForData = pdfState.tabs.find(f => f.id === pdfState.activeTabId);
+    if (fileForData && fileForData.formFieldsData && fileForData.formFieldsData.length > 0) {
+      pdfState.formFieldsData = JSON.parse(JSON.stringify(fileForData.formFieldsData));
+    } else {
+      pdfState.formFieldsData = [];
+    }
+    if (fileForData && fileForData.annotations && fileForData.annotations.length > 0) {
+      pdfState.annotations = JSON.parse(JSON.stringify(fileForData.annotations));
+    } else {
+      pdfState.annotations = [];
+    }
+    if (fileForData && fileForData.editAreasData && fileForData.editAreasData.length > 0) {
+      pdfState.editAreasData = JSON.parse(JSON.stringify(fileForData.editAreasData));
+    } else {
+      pdfState.editAreasData = [];
+    }
+    
+    for (let pageNum = 1; pageNum <= pdfState.numPages; pageNum++) {
+      const page = await pdfState.currentPdfDocument.getPage(pageNum);
+      const viewport = page.getViewport({ scale: 1.5 });
+      
+      const wrapper = document.createElement('div');
+      wrapper.className = 'page-wrapper';
+      wrapper.style.width = `${viewport.width}px`;
+      wrapper.style.height = `${viewport.height}px`;
+      wrapper.dataset.pageNum = pageNum;
+      
+      wrapper.addEventListener('click', (e) => {
+        if (window.getSelection().toString().length > 0) return;
+        document.querySelectorAll('.page-wrapper').forEach(w => w.classList.remove('selected'));
+        wrapper.classList.add('selected');
+        window.selectedPageIndex = pageNum - 1; // 0-based
+      });
+      
+      const canvas = document.createElement('canvas');
+      const context = canvas.getContext('2d');
+      canvas.height = viewport.height;
+      canvas.width = viewport.width;
+      
+      const textLayerDiv = document.createElement('div');
+      textLayerDiv.className = 'text-layer textLayer'; 
+      
+      const annotLayer = document.createElement('canvas');
+      annotLayer.className = 'annot-layer';
+      annotLayer.width = viewport.width;
+      annotLayer.height = viewport.height;
+      if (pdfState.currentTool === 'brush') annotLayer.classList.add('drawing');
+      if (pdfState.currentTool === 'highlight' || pdfState.currentTool === 'underline') annotLayer.classList.add('text-select');
+      
+      wrapper.appendChild(canvas);
+      wrapper.appendChild(textLayerDiv); 
+      wrapper.appendChild(annotLayer); 
+
+      const formOverlay = document.createElement('div');
+      formOverlay.className = 'form-overlay';
+      wrapper.appendChild(formOverlay);
+      
+      setupAnnotationLayer(annotLayer, pageNum, viewport);
+      
+      const annots = await page.getAnnotations();
+      annots.forEach(annot => {
+        if (annot.subtype === 'Widget' && annot.fieldType) {
+          const rect = annot.rect;
+          const p1 = viewport.convertToViewportPoint(rect[0], rect[1]);
+          const p2 = viewport.convertToViewportPoint(rect[2], rect[3]);
+          const x = Math.min(p1[0], p2[0]);
+          const y = Math.min(p1[1], p2[1]);
+          const width = Math.abs(p1[0] - p2[0]);
+          const height = Math.abs(p1[1] - p2[1]);
+          
+          const fieldData = {
+            id: annot.fieldName,
+            pageNum,
+            type: annot.fieldType === 'Btn' ? 'checkbox' : 'text',
+            x, y, width, height,
+            value: annot.fieldValue || '',
+            isNew: false
+          };
+          
+          const existing = pdfState.formFieldsData.find(f => f.id === annot.fieldName && f.pageNum === pageNum);
+          if (!existing) {
+            pdfState.formFieldsData.push(fieldData);
+            if (window.renderFormField) window.renderFormField(formOverlay, fieldData);
+          } else {
+            if (window.renderFormField) window.renderFormField(formOverlay, existing);
+          }
+        }
+      });
+      
+      pdfState.editAreasData.filter(a => a.pageNum === pageNum).forEach(area => {
+        if (window.renderEditArea) window.renderEditArea(formOverlay, area);
+      });
+
+      const pageNumDisplay = document.createElement('div');
+      pageNumDisplay.className = 'page-number';
+      pageNumDisplay.innerText = `Page ${pageNum}`;
+      wrapper.appendChild(pageNumDisplay);
+      
+      if(container) container.appendChild(wrapper);
+      
+      if (typeof window.setupAnnotationLayer === 'function') {
+        window.setupAnnotationLayer(annotLayer, pageNum, viewport);
+      }
+      
+      const renderContext = {
+        canvasContext: context,
+        viewport: viewport
+      };
+      await page.render(renderContext).promise;
+      
+      try {
+        const textContent = await page.getTextContent();
+        pdfjsLib.renderTextLayer({
+          textContentSource: textContent,
+          container: textLayerDiv,
+          viewport: viewport,
+          textDivs: []
+        });
+      } catch(e) {
+        console.error("TextLayer render failed:", e);
+      }
+      
+      setTimeout(() => {
+        setActiveTool(pdfState.currentTool || 'pan');
+      }, 100);
+    }
+    
+    if (window.setupPageObserver) window.setupPageObserver();
+    
+    const finalFileCheck = pdfState.tabs.find(f => f.id === pdfState.activeTabId);
+    if (finalFileCheck && (!finalFileCheck.history || finalFileCheck.history.length === 0)) {
+      if (window.saveHistoryState) {
+        window.saveHistoryState();
+      }
+    }
+  } catch (error) {
+    console.error('渲染 PDF 失败:', error);
+    if (loadingEl) loadingEl.innerText = '渲染失败，请检查文件';
+  }
+};
+
+export const updateAndRender = async () => {
+  if (!pdfDocRef.value) {
+    if (window.showToast) window.showToast('请先导入 PDF');
+    return;
+  }
+  
+  console.log('[updateAndRender] Start...');
+  
+  const loadingEl = document.getElementById('loading');
+  if (loadingEl) {
+    loadingEl.innerText = '正在处理 PDF...';
+    loadingEl.style.display = 'block';
+  }
+  
+  try {
+    const savedBytes = await pdfDocRef.value.save();
+    console.log('[updateAndRender] PDF saved, new byte length:', savedBytes.byteLength);
+    
+    const currentFile = pdfState.tabs.find(f => f.id === pdfState.activeTabId);
+    if (currentFile) {
+      currentFile.bytes = markRaw(savedBytes);
+      currentFile.annotations = JSON.parse(JSON.stringify(pdfState.annotations));
+      currentFile.formFieldsData = JSON.parse(JSON.stringify(pdfState.formFieldsData));
+      currentFile.editAreasData = JSON.parse(JSON.stringify(pdfState.editAreasData));
+      console.log('[updateAndRender] Updated tabs with new bytes and edits for id:', pdfState.activeTabId);
+    }
+    
+    const newBytes = new Uint8Array(savedBytes);
+    
+    console.log('[updateAndRender] Calling renderPdfFromBytes...');
+    await renderPdfFromBytes(newBytes);
+    console.log('[updateAndRender] renderPdfFromBytes finished.');
+    
+    window.selectedPageIndex = -1; // Reset selection unless explicitly restored
+  } catch (err) {
+    console.error('[updateAndRender] Error during save or render:', err);
+    if (window.showToast) window.showToast('处理 PDF 失败，请查看控制台日志');
+  } finally {
+    if (loadingEl) {
+      loadingEl.style.display = 'none';
+    }
+  }
+};
+
+export const renderPdfFromBase64 = async (base64Data) => {
+  const binaryString = window.atob(base64Data);
+  const bytes = new Uint8Array(binaryString.length);
+  for (let i = 0; i < binaryString.length; i++) {
+    bytes[i] = binaryString.charCodeAt(i);
+  }
+  await renderPdfFromBytes(bytes);
+};
+
+
+
+
+
+export const setActiveTool = (tool) => {
+  pdfState.currentTool = tool;
+  
+  document.querySelectorAll('.annot-layer').forEach(layer => {
+    layer.className = 'annot-layer';
+    if (tool === 'brush') layer.classList.add('drawing');
+    if (tool === 'highlight' || tool === 'underline') layer.classList.add('text-select');
+  });
+  
+  document.querySelectorAll('.text-layer').forEach(layer => {
+    if (tool === 'pan') {
+      layer.classList.add('can-select');
+    } else {
+      layer.classList.remove('can-select');
+    }
+  });
+};
+
+export const insertPage = async () => {
+  if (!pdfDocRef.value) {
+    if (window.showToast) window.showToast('请先导入 PDF');
+    return;
+  }
+  const file = pdfState.tabs.find(f => f.id === pdfState.activeTabId);
+  if (!file) return;
+  if (file.isSigned) {
+    if (window.showToast) window.showToast('文档已签名，禁止插入页面');
+    return;
+  }
+  
+  if (window.selectedPageIndex === undefined || window.selectedPageIndex === -1) {
+    if (window.showToast) window.showToast('请选择需插入新页的位置（当前页之后）');
+    return;
+  }
+  
+  const pageCount = pdfDocRef.value.getPageCount();
+  const insertAfter = window.selectedPageIndex + 1;
+  
+  const displayEl = document.getElementById('insert-current-page-display');
+  if (displayEl) displayEl.innerText = insertAfter;
+  
+  const afterInput = document.getElementById('insert-after-input');
+  if (afterInput) {
+    afterInput.value = insertAfter;
+    afterInput.max = pageCount;
+  }
+  
+  const countInput = document.getElementById('insert-count-input');
+  if (countInput) countInput.value = 1;
+  
+  const sizeInput = document.getElementById('insert-size-input');
+  if (sizeInput) sizeInput.value = 'auto';
+  
+  const modal = document.getElementById('insert-page-modal');
+  if (modal) modal.style.display = 'block';
+};
+
+export const confirmInsertPage = async () => {
+  document.getElementById('insert-page-modal').style.display = 'none';
+  const insertAfter = parseInt(document.getElementById('insert-after-input').value, 10);
+  const count = parseInt(document.getElementById('insert-count-input').value, 10);
+  const sizeSelect = document.getElementById('insert-size-input').value;
+
+  if (isNaN(insertAfter) || isNaN(count) || count < 1) {
+    if (window.showToast) window.showToast('无效的参数');
+    return;
+  }
+
+  const loadingEl = document.getElementById('loading');
+  if (loadingEl) {
+    loadingEl.innerText = '正在插入页面...';
+    loadingEl.style.display = 'block';
+  }
+
+  try {
+    let targetWidth, targetHeight;
+    const pageCount = pdfDocRef.value.getPageCount();
+
+    if (sizeSelect === 'auto') {
+      const refPageIdx = Math.max(0, Math.min(insertAfter - 1, pageCount - 1));
+      const refPage = pdfDocRef.value.getPage(refPageIdx);
+      const { width, height } = refPage.getSize();
+      targetWidth = width;
+      targetHeight = height;
+    } else {
+      const sizes = {
+        'a4': [595.28, 841.89],
+        'a3': [841.89, 1190.55],
+        'a5': [419.53, 595.28],
+        'b5': [498.90, 708.66],
+        'letter': [612, 792]
+      };
+      [targetWidth, targetHeight] = sizes[sizeSelect] || sizes['a4'];
+    }
+
+    const insertIndex = Math.min(insertAfter, pageCount);
+
+    for (let i = 0; i < count; i++) {
+      pdfDocRef.value.insertPage(insertIndex + i, [targetWidth, targetHeight]);
+    }
+
+    // Shift annotations
+    const processEdits = (arr, oldArr) => {
+      arr.forEach(item => {
+        if (item.pageNum <= insertIndex) {
+          oldArr.push({ ...item });
+        } else {
+          oldArr.push({ ...item, pageNum: item.pageNum + count });
+        }
+      });
+    };
+
+    const newAnnotations = [];
+    processEdits(pdfState.annotations, newAnnotations);
+    pdfState.annotations = newAnnotations;
+    
+    const newFormFields = [];
+    processEdits(pdfState.formFieldsData, newFormFields);
+    pdfState.formFieldsData = newFormFields;
+    
+    const newEditAreas = [];
+    processEdits(pdfState.editAreasData, newEditAreas);
+    pdfState.editAreasData = newEditAreas;
+
+    pdfState.currentPdfBytesId = Date.now();
+    await updateAndRender();
+    if (window.saveHistoryState) {
+      window.saveHistoryState('Insert Page');
+    }
+    
+    if (window.showToast) window.showToast(`成功插入 ${count} 页`);
+  } catch (err) {
+    console.error('Error inserting pages:', err);
+    if (window.showToast) window.showToast('插入页面失败: ' + err.message);
+  } finally {
+    if (loadingEl) loadingEl.style.display = 'none';
+  }
+};
+
+export const deletePage = () => {
+  const file = pdfState.tabs.find(f => f.id === pdfState.activeTabId);
+  if (!file) return;
+  if (file.isSigned) {
+    if (window.showToast) window.showToast('文档已签名，禁止删除页面');
+    return;
+  }
+  
+  if (window.selectedPageIndex === undefined || window.selectedPageIndex === -1) {
+    if (window.showToast) window.showToast('请选择需删除的页面');
+    return;
+  }
+  
+  document.getElementById('delete-current-page-display').innerText = window.selectedPageIndex + 1;
+  document.getElementById('delete-start-input').value = window.selectedPageIndex + 1;
+  document.getElementById('delete-count-input').value = 1;
+  document.getElementById('delete-page-modal').style.display = 'block';
+};
+
+export const confirmDeletePage = async () => {
+  document.getElementById('delete-page-modal').style.display = 'none';
+  const startPage = parseInt(document.getElementById('delete-start-input').value, 10);
+  const count = parseInt(document.getElementById('delete-count-input').value, 10);
+
+  if (isNaN(startPage) || isNaN(count) || startPage < 1 || count < 1) {
+    if (window.showToast) window.showToast('无效的页面范围');
+    return;
+  }
+
+  const loadingEl = document.getElementById('loading');
+  if (loadingEl) {
+    loadingEl.innerText = '正在删除页面...';
+    loadingEl.style.display = 'block';
+  }
+
+  try {
+    const totalPages = pdfDocRef.value.getPageCount();
+    let actualDeleteCount = 0;
+    
+    for (let i = 0; i < count; i++) {
+      const pageIndex = startPage - 1 + i - actualDeleteCount;
+      if (pageIndex < pdfDocRef.value.getPageCount()) {
+        pdfDocRef.value.removePage(pageIndex);
+        actualDeleteCount++;
+      }
+    }
+    
+    if (actualDeleteCount === 0) {
+      if (window.showToast) window.showToast('没有找到可删除的页面');
+      return;
+    }
+    
+    // Shift annotations
+    const deleteEnd = startPage + actualDeleteCount - 1;
+    const processEdits = (arr, oldArr) => {
+      arr.forEach(item => {
+        if (item.pageNum < startPage) {
+          oldArr.push({ ...item });
+        } else if (item.pageNum > deleteEnd) {
+          oldArr.push({ ...item, pageNum: item.pageNum - actualDeleteCount });
+        }
+      });
+    };
+    
+    const newAnnotations = [];
+    processEdits(pdfState.annotations, newAnnotations);
+    pdfState.annotations = newAnnotations;
+    
+    const newFormFields = [];
+    processEdits(pdfState.formFieldsData, newFormFields);
+    pdfState.formFieldsData = newFormFields;
+    
+    const newEditAreas = [];
+    processEdits(pdfState.editAreasData, newEditAreas);
+    pdfState.editAreasData = newEditAreas;
+
+    pdfState.currentPdfBytesId = Date.now();
+    await updateAndRender();
+    if (window.saveHistoryState) {
+      window.saveHistoryState('Delete Page');
+    }
+    
+    if (window.showToast) window.showToast(`成功删除 ${actualDeleteCount} 页`);
+  } catch (err) {
+    console.error('Error deleting pages:', err);
+    if (window.showToast) window.showToast('删除页面失败: ' + err.message);
+  } finally {
+    if (loadingEl) loadingEl.style.display = 'none';
+  }
+};
+
+export const rotatePage = async () => {
+  if (!pdfDocRef.value) {
+    if (window.showToast) window.showToast('请先导入 PDF');
+    return;
+  }
+  if (window.selectedPageIndex === undefined || window.selectedPageIndex === -1) {
+    if (window.showToast) window.showToast('请选择需旋转的页面');
+    return;
+  }
+  
+  // Keep track of the selected page index so we can restore it after re-rendering
+  const targetIndex = window.selectedPageIndex;
+  
+  const page = pdfDocRef.value.getPage(targetIndex);
+  const currentRotation = page.getRotation().angle;
+  page.setRotation(degrees(currentRotation + 90));
+  await updateAndRender();
+  
+  // Restore selection
+  window.selectedPageIndex = targetIndex;
+  document.querySelectorAll('.page-wrapper').forEach(wrapper => {
+    if (parseInt(wrapper.dataset.pageNum, 10) - 1 === targetIndex) {
+      wrapper.classList.add('selected');
+    }
+  });
+  
+  if (window.saveHistoryState) window.saveHistoryState();
+};
+
+export const cropPage = async () => {
+  if (window.showToast) window.showToast('裁剪功能开发中');
+};
+
+export const reorderPage = async () => {
+  if (!pdfDocRef.value || !pdfState.currentPdfDocument) {
+    if (window.showToast) window.showToast('请先导入 PDF');
+    return;
+  }
+  if (pdfDocRef.value.getPageCount() < 2) {
+    if (window.showToast) window.showToast('至少需要 2 页才能调整顺序');
+    return;
+  }
+  
+  const modal = document.getElementById('reorder-page-modal');
+  const container = document.getElementById('reorder-thumbnails');
+  
+  container.innerHTML = '<div style="grid-column: 1 / -1; padding: 20px; color: #888; text-align: center;">正在生成缩略图...</div>';
+  if (modal) modal.style.display = 'flex';
+  
+  container.innerHTML = '';
+  let draggedItem = null;
+
+  try {
+    for (let i = 1; i <= pdfState.currentPdfDocument.numPages; i++) {
+      const page = await pdfState.currentPdfDocument.getPage(i);
+      const viewport = page.getViewport({ scale: 0.25 }); 
+      
+      const wrapper = document.createElement('div');
+      wrapper.className = 'thumbnail-wrapper';
+      wrapper.draggable = true;
+      wrapper.dataset.originalIndex = i - 1;
+      
+      const canvas = document.createElement('canvas');
+      const context = canvas.getContext('2d');
+      canvas.width = viewport.width;
+      canvas.height = viewport.height;
+      
+      await page.render({ canvasContext: context, viewport }).promise;
+      
+      const label = document.createElement('div');
+      label.className = 'thumbnail-label';
+      label.innerText = `第 ${i} 页`;
+      
+      wrapper.appendChild(canvas);
+      wrapper.appendChild(label);
+      
+      wrapper.addEventListener('dragstart', (e) => {
+        draggedItem = wrapper;
+        setTimeout(() => wrapper.classList.add('dragging'), 0);
+        e.dataTransfer.effectAllowed = 'move';
+      });
+      
+      wrapper.addEventListener('dragend', () => {
+        if (draggedItem) draggedItem.classList.remove('dragging');
+        draggedItem = null;
+      });
+      
+      wrapper.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'move';
+        if (draggedItem && draggedItem !== wrapper) {
+          const rect = wrapper.getBoundingClientRect();
+          const offset = e.clientX - rect.left;
+          if (offset > rect.width / 2) {
+            container.insertBefore(draggedItem, wrapper.nextSibling);
+          } else {
+            container.insertBefore(draggedItem, wrapper);
+          }
+        }
+      });
+      
+      container.appendChild(wrapper);
+    }
+  } catch (err) {
+    console.error('[Pages] Error generating thumbnails:', err);
+    if (window.showToast) window.showToast('生成缩略图失败');
+  }
+};
+
+export const confirmReorderPage = async () => {
+  console.log('[Pages] confirm reorder');
+  if (!pdfDocRef.value) return;
+  
+  const container = document.getElementById('reorder-thumbnails');
+  const wrappers = container.querySelectorAll('.thumbnail-wrapper');
+  
+  const newOrder = Array.from(wrappers).map(w => parseInt(w.dataset.originalIndex, 10));
+  console.log('[Pages] New page order:', newOrder);
+  
+  document.getElementById('reorder-page-modal').style.display = 'none';
+  
+  const loadingEl = document.getElementById('loading');
+  if (loadingEl) {
+    loadingEl.style.display = 'block';
+    loadingEl.innerText = '正在重新排列页面...';
+  }
+  
+  try {
+    const newDoc = await PDFDocument.create();
+    const copiedPages = await newDoc.copyPages(pdfDocRef.value, newOrder);
+    copiedPages.forEach(page => newDoc.addPage(page));
+    
+    pdfDocRef.value = newDoc;
+    await updateAndRender();
+    if (window.saveHistoryState) {
+      window.saveHistoryState('Reorder Page');
+    }
+    if (window.showToast) window.showToast('调序成功');
+  } catch (err) {
+    console.error('[Pages] Reorder error:', err);
+    if (window.showToast) window.showToast('调序失败');
+  } finally {
+    if (loadingEl) loadingEl.style.display = 'none';
+  }
+};
+
+export const mergeFiles = async () => {
+  if (!pdfDocRef.value) {
+    if (window.showToast) window.showToast('请先导入 PDF');
+    return;
+  }
+  const mergeInput = document.getElementById('merge-file-input');
+  if (mergeInput) mergeInput.click();
+};
+
+export const handleMergeFileSelect = async (e) => {
+  const files = e.target.files;
+  if (!files || files.length === 0) return;
+  if (!pdfDocRef.value) return;
+  
+  const loadingEl = document.getElementById('loading');
+  if (loadingEl) {
+    loadingEl.style.display = 'block';
+    loadingEl.innerText = '正在合并文件...';
+  }
+  
+  try {
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      const arrayBuffer = await file.arrayBuffer();
+      const bytes = new Uint8Array(arrayBuffer);
+      
+      const docToMerge = await PDFDocument.load(bytes, { ignoreEncryption: true });
+      const copiedPages = await pdfDocRef.value.copyPages(docToMerge, docToMerge.getPageIndices());
+      copiedPages.forEach(p => pdfDocRef.value.addPage(p));
+    }
+    
+    if (window.showToast) window.showToast('合并成功');
+    await updateAndRender();
+    if (window.saveHistoryState) {
+      window.saveHistoryState('Merge Files');
+    }
+  } catch (err) {
+    console.error('[Pages] Error merging files:', err);
+    if (window.showToast) window.showToast('合并文件失败');
+  } finally {
+    if (loadingEl) loadingEl.style.display = 'none';
+    e.target.value = '';
+  }
+};
+
+export const splitPage = async () => {
+  if (!pdfDocRef.value) {
+    if (window.showToast) window.showToast('请先导入 PDF');
+    return;
+  }
+  const file = pdfState.tabs.find(f => f.id === pdfState.activeTabId);
+  if (file && file.isSigned) {
+    if (window.showToast) window.showToast('文档已签名，禁止拆分页面');
+    return;
+  }
+
+  if (window.selectedPageIndex === undefined || window.selectedPageIndex === -1) {
+    if (window.showToast) window.showToast('请选择需拆分的页面');
+    return;
+  }
+
+  const pageCount = pdfDocRef.value.getPageCount();
+  const startPage = window.selectedPageIndex + 1;
+  
+  const displayEl = document.getElementById('split-current-page-display');
+  if (displayEl) displayEl.innerText = startPage;
+  
+  const startInput = document.getElementById('split-start-input');
+  if (startInput) {
+    startInput.value = startPage;
+    startInput.max = pageCount;
+  }
+  
+  const countInput = document.getElementById('split-count-input');
+  if (countInput) {
+    countInput.value = 1;
+    countInput.max = pageCount;
+  }
+  
+  const modal = document.getElementById('split-page-modal');
+  if (modal) modal.style.display = 'block';
+};
+
+export const confirmSplitPage = async () => {
+  document.getElementById('split-page-modal').style.display = 'none';
+  const startPage = parseInt(document.getElementById('split-start-input').value, 10);
+  const count = parseInt(document.getElementById('split-count-input').value, 10);
+
+  if (isNaN(startPage) || isNaN(count) || startPage < 1 || count < 1 || startPage + count - 1 > pdfState.numPages) {
+    if (window.showToast) window.showToast('无效的页面范围');
+    return;
+  }
+
+  const loadingEl = document.getElementById('loading');
+  if (loadingEl) {
+    loadingEl.innerText = '正在拆分页面...';
+    loadingEl.style.display = 'block';
+  }
+
+  try {
+    const pageCount = pdfDocRef.value.getPageCount();
+    const splitEnd = Math.min(startPage + count - 1, pageCount);
+    const actualSplitCount = splitEnd - startPage + 1;
+
+    if (actualSplitCount >= pageCount) {
+      if (window.showToast) window.showToast('不能拆分所有页面，至少保留一页');
+      return;
+    }
+
+    const newDoc = await PDFDocument.create();
+    const copiedPages = await newDoc.copyPages(pdfDocRef.value, Array.from({ length: actualSplitCount }, (_, i) => startPage - 1 + i));
+    copiedPages.forEach(p => newDoc.addPage(p));
+    
+    for (let i = actualSplitCount - 1; i >= 0; i--) {
+      pdfDocRef.value.removePage(startPage - 1 + i);
+    }
+    
+    const newAnnotations = [];
+    const newFormFields = [];
+    const newEditAreas = [];
+
+    const oldAnnotations = [];
+    const oldFormFields = [];
+    const oldEditAreas = [];
+
+    const processEdits = (arr, newArr, oldArr) => {
+      arr.forEach(item => {
+        if (item.pageNum < startPage) {
+          oldArr.push({ ...item });
+        } else if (item.pageNum >= startPage && item.pageNum <= splitEnd) {
+          newArr.push({ ...item, pageNum: item.pageNum - startPage + 1 });
+        } else {
+          oldArr.push({ ...item, pageNum: item.pageNum - actualSplitCount });
+        }
+      });
+    };
+    
+    processEdits(pdfState.annotations, newAnnotations, oldAnnotations);
+    pdfState.annotations = oldAnnotations;
+    
+    processEdits(pdfState.formFieldsData, newFormFields, oldFormFields);
+    pdfState.formFieldsData = oldFormFields;
+    
+    processEdits(pdfState.editAreasData, newEditAreas, oldEditAreas);
+    pdfState.editAreasData = oldEditAreas;
+
+    await updateAndRender();
+    if (window.saveHistoryState) {
+      window.saveHistoryState('Split Page (Remove)');
+    }
+
+    const newPdfBytes = await newDoc.save();
+    
+    const id = `file_${Date.now()}`;
+    pdfState.tabs.push({
+      id,
+      name: `拆分文件_${startPage}-${splitEnd}.pdf`,
+      bytes: markRaw(newPdfBytes),
+      annotations: newAnnotations,
+      formFieldsData: newFormFields,
+      editAreasData: newEditAreas
+    });
+    
+    pdfState.activeTabId = id;
+    await renderPdfFromBytes(newPdfBytes);
+
+    if (window.showToast) window.showToast('页面已拆分并新建页签');
+  } catch (err) {
+    console.error('Error splitting pages:', err);
+    if (window.showToast) window.showToast('拆分页面失败: ' + err.message);
+  } finally {
+    if (loadingEl) loadingEl.style.display = 'none';
+  }
+};
+
+export const toggleEditArea = (e) => {
+  const btn = e ? e.currentTarget : document.getElementById('btn-edit-area');
+  window.pendingFormType = window.pendingFormType === 'edit_area' ? null : 'edit_area';
+  window.ocrModeEnabled = false;
+  
+  if (btn) btn.classList.toggle('active', window.pendingFormType === 'edit_area');
+  document.getElementById('add-text-field-btn')?.classList.remove('active');
+  document.getElementById('add-checkbox-btn')?.classList.remove('active');
+  document.getElementById('ocr-mode-btn')?.classList.remove('active');
+  
+  if (window.updateDrawingModeUI) window.updateDrawingModeUI();
+  if (window.pendingFormType && window.showToast) window.showToast('请在页面上框选要编辑的文本区域');
+};
+
+export const addTextField = (e) => {
+  const btn = e ? e.currentTarget : document.getElementById('add-text-field-btn');
+  window.pendingFormType = window.pendingFormType === 'text' ? null : 'text';
+  window.ocrModeEnabled = false;
+  
+  if (btn) btn.classList.toggle('active', window.pendingFormType === 'text');
+  document.getElementById('add-checkbox-btn')?.classList.remove('active');
+  document.getElementById('ocr-mode-btn')?.classList.remove('active');
+  document.getElementById('btn-edit-area')?.classList.remove('active');
+  
+  if (window.updateDrawingModeUI) window.updateDrawingModeUI();
+  if (window.pendingFormType && window.showToast) window.showToast('请在页面上点击或拖拽以放置文本框');
+};
+
+export const addCheckbox = (e) => {
+  const btn = e ? e.currentTarget : document.getElementById('add-checkbox-btn');
+  window.pendingFormType = window.pendingFormType === 'checkbox' ? null : 'checkbox';
+  window.ocrModeEnabled = false;
+  
+  if (btn) btn.classList.toggle('active', window.pendingFormType === 'checkbox');
+  document.getElementById('add-text-field-btn')?.classList.remove('active');
+  document.getElementById('ocr-mode-btn')?.classList.remove('active');
+  document.getElementById('btn-edit-area')?.classList.remove('active');
+  
+  if (window.updateDrawingModeUI) window.updateDrawingModeUI();
+  if (window.pendingFormType && window.showToast) window.showToast('请在页面上点击或拖拽以放置复选框');
+};
+
+export const showFormList = () => {
+  const container = document.getElementById('form-list-container');
+  if (!container) return;
+  container.innerHTML = '';
+  
+  if (pdfState.formFieldsData.length === 0) {
+    container.innerHTML = '<div style="color: #888; text-align: center; padding: 20px;">当前文件没有表单项</div>';
+  } else {
+    pdfState.formFieldsData.forEach((field, index) => {
+      const item = document.createElement('div');
+      item.style.padding = '12px';
+      item.style.borderBottom = '1px solid #eee';
+      item.style.display = 'flex';
+      item.style.justifyContent = 'space-between';
+      item.style.alignItems = 'center';
+      
+      const info = document.createElement('div');
+      info.innerHTML = `<strong>${field.id}</strong> <span style="color:#888; font-size:12px;">(${field.type}, 第${field.pageNum}页)</span>`;
+      
+      const actions = document.createElement('div');
+      const delBtn = document.createElement('button');
+      delBtn.innerText = '删除';
+      delBtn.style.padding = '4px 8px';
+      delBtn.style.border = 'none';
+      delBtn.style.borderRadius = '6px';
+      delBtn.style.background = '#ff3b30';
+      delBtn.style.color = 'white';
+      delBtn.style.cursor = 'pointer';
+      delBtn.addEventListener('click', () => {
+        pdfState.formFieldsData.splice(index, 1);
+        const el = document.getElementById(`container_${field.id}`);
+        if (el) el.remove();
+        if (window.saveHistoryState) window.saveHistoryState();
+        showFormList(); 
+      });
+      
+      actions.appendChild(delBtn);
+      item.appendChild(info);
+      item.appendChild(actions);
+      container.appendChild(item);
+    });
+  }
+  
+  const modal = document.getElementById('form-list-modal');
+  if (modal) modal.style.display = 'block';
+};
+
+export const editCopy = () => {
+  if (!window.activeFieldId) return window.showToast && window.showToast('请先选中一个表单或编辑区域');
+  let field = pdfState.formFieldsData.find(f => f.id === window.activeFieldId);
+  if (!field) field = pdfState.editAreasData.find(f => f.id === window.activeFieldId);
+  
+  if (field) {
+    window.copiedFieldData = JSON.parse(JSON.stringify(field));
+    if (window.showToast) window.showToast('已复制');
+  }
+};
+
+export const editCut = () => {
+  if (!window.activeFieldId) return window.showToast && window.showToast('请先选中一个表单或编辑区域');
+  editCopy();
+  editDelete();
+};
+
+export const editPaste = () => {
+  if (!window.copiedFieldData) return window.showToast && window.showToast('剪贴板为空');
+  if (window.selectedPageIndex === undefined || window.selectedPageIndex === -1) {
+    return window.showToast && window.showToast('请先点击选择一个页面，以便确定粘贴位置');
+  }
+  
+  const newField = JSON.parse(JSON.stringify(window.copiedFieldData));
+  newField.x += 20;
+  newField.y += 20;
+  window.copiedFieldData.x += 20;
+  window.copiedFieldData.y += 20;
+  
+  newField.id = `new_${newField.type}_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+  newField.isNew = true;
+  
+  const targetPageNum = window.selectedPageIndex + 1;
+  newField.pageNum = targetPageNum;
+  
+  const wrapper = document.querySelector(`.page-wrapper[data-page-num="${targetPageNum}"]`);
+  if (wrapper) {
+    const formOverlay = wrapper.querySelector('.form-overlay');
+    if (formOverlay) {
+      newField.pdfX = newField.x / 1.5;
+      newField.pdfY = (wrapper.clientHeight - newField.y - newField.height) / 1.5;
+      
+      if (newField.type === 'edit_area') {
+        pdfState.editAreasData.push(newField);
+        if (window.renderEditArea) window.renderEditArea(formOverlay, newField);
+      } else {
+        pdfState.formFieldsData.push(newField);
+        if (window.renderFormField) window.renderFormField(formOverlay, newField);
+      }
+      
+      if (window.showToast) window.showToast('已粘贴');
+      if (window.saveHistoryState) {
+        window.saveHistoryState();
+      }
+      
+      document.querySelectorAll('.form-field-container').forEach(c => c.classList.remove('active'));
+      const newEl = document.getElementById(`container_${newField.id}`);
+      if (newEl) newEl.classList.add('active');
+      window.activeFieldId = newField.id;
+    }
+  } else {
+    if (window.showToast) window.showToast('无法在当前页面粘贴，请检查页面是否可见');
+  }
+};
+
+export const editDelete = () => {
+  if (window.activeFieldId) {
+    const idx = pdfState.formFieldsData.findIndex(f => f.id === window.activeFieldId);
+    if (idx !== -1) pdfState.formFieldsData.splice(idx, 1);
+    
+    const container = document.getElementById(`container_${window.activeFieldId}`);
+    if (container) container.remove();
+    
+    window.activeFieldId = null;
+    if (window.showToast) window.showToast('已删除');
+    if (window.saveHistoryState) {
+      window.saveHistoryState();
+    }
+  } else if (window.currentEditingArea) {
+    const idx = pdfState.editAreasData.findIndex(a => a.id === window.currentEditingArea.id);
+    if (idx !== -1) pdfState.editAreasData.splice(idx, 1);
+    const container = document.getElementById(`container_${window.currentEditingArea.id}`);
+    if (container) container.remove();
+    const mask = document.getElementById(`mask_${window.currentEditingArea.id}`);
+    if (mask) mask.remove();
+    
+    window.currentEditingArea = null;
+    if (window.showToast) window.showToast('已删除');
+    if (window.saveHistoryState) {
+      window.saveHistoryState();
+    }
+  }
+};
+
+export const toggleOcrMode = (e) => {
+  const btn = e ? e.currentTarget : document.getElementById('ocr-mode-btn');
+  window.ocrModeEnabled = !window.ocrModeEnabled;
+  window.pendingFormType = null;
+  
+  if (btn) btn.classList.toggle('active', window.ocrModeEnabled);
+  document.getElementById('add-text-field-btn')?.classList.remove('active');
+  document.getElementById('add-checkbox-btn')?.classList.remove('active');
+  document.getElementById('btn-edit-area')?.classList.remove('active');
+  
+  if (window.updateDrawingModeUI) window.updateDrawingModeUI();
+  if (window.ocrModeEnabled && window.showToast) window.showToast('请在页面上框选要识别的区域');
+};
+
+export const fullOcr = async () => {
+  if (!pdfState.currentPdfBytes || !pdfState.currentPdfDocument) {
+    alert('请先加载 PDF');
+    return;
+  }
+  
+  const progressModal = document.getElementById('ocr-progress-modal');
+  const progressText = document.getElementById('ocr-progress-text');
+  if (progressModal) progressModal.style.display = 'block';
+  
+  try {
+    const worker = await createWorker('eng+chi_sim');
+    const pdfDoc = await PDFDocument.load(pdfState.currentPdfBytes, { ignoreEncryption: true });
+    const pages = pdfDoc.getPages();
+    
+    for (let pageNum = 1; pageNum <= pdfState.currentPdfDocument.numPages; pageNum++) {
+      if (progressText) progressText.innerText = `正在处理第 ${pageNum} / ${pdfState.currentPdfDocument.numPages} 页...`;
+      
+      const page = await pdfState.currentPdfDocument.getPage(pageNum);
+      const viewport = page.getViewport({ scale: 2.0 });
+      const canvas = document.createElement('canvas');
+      const context = canvas.getContext('2d');
+      canvas.height = viewport.height;
+      canvas.width = viewport.width;
+      await page.render({ canvasContext: context, viewport }).promise;
+
+      // Draw annotations on the OCR canvas so brush text can be read
+      const pageAnnotations = pdfState.annotations.filter(a => a.pageNum === pageNum);
+      pageAnnotations.forEach(ann => {
+        if (ann.type === 'brush' && ann.points && ann.points.length > 0) {
+          context.beginPath();
+          context.lineCap = 'round';
+          context.lineJoin = 'round';
+          context.strokeStyle = ann.color || 'red';
+          context.lineWidth = ann.size * 2 || 4; // scale up by 2.0 to match viewport
+          context.moveTo(ann.points[0].x * 2, ann.points[0].y * 2);
+          for (let i = 1; i < ann.points.length; i++) {
+            context.lineTo(ann.points[i].x * 2, ann.points[i].y * 2);
+          }
+          context.stroke();
+        }
+      });
+      
+      const imageDataUrl = canvas.toDataURL('image/png');
+      const ret = await worker.recognize(imageDataUrl);
+      
+      const pdfPage = pages[pageNum - 1];
+      const { width: pdfWidth, height: pdfHeight } = pdfPage.getSize();
+      const scaleX = pdfWidth / viewport.width;
+      const scaleY = pdfHeight / viewport.height;
+      
+      if (ret && ret.data && Array.isArray(ret.data.words)) {
+        for (const word of ret.data.words) {
+          const { bbox, text } = word;
+          const x = bbox.x0 * scaleX;
+          const y = pdfHeight - (bbox.y1 * scaleY);
+          const h = (bbox.y1 - bbox.y0) * scaleY;
+          
+          try {
+            pdfPage.drawText(text, { x, y, size: h, opacity: 0 });
+          } catch (e) {
+            const asciiText = text.replace(/[^\x00-\x7F]/g, '');
+            if (asciiText) {
+              try {
+                pdfPage.drawText(asciiText, { x, y, size: h, opacity: 0 });
+              } catch (e2) {}
+            }
+          }
+        }
+      }
+    }
+    
+    await worker.terminate();
+    if (progressText) progressText.innerText = 'OCR 完成，正在生成新 PDF...';
+    
+    const newPdfBytes = await pdfDoc.save();
+    const currentFile = pdfState.tabs.find(f => f.id === pdfState.activeTabId);
+    if (currentFile) {
+      currentFile.bytes = markRaw(newPdfBytes);
+    }
+    await renderPdfFromBytes(newPdfBytes);
+    if (window.saveHistoryState) window.saveHistoryState('Full OCR');
+    
+    if (progressModal) progressModal.style.display = 'none';
+    alert('全文 OCR 完成，PDF 现在可搜索了。');
+  } catch (err) {
+    console.error('Full OCR Error:', err);
+    alert('全文 OCR 失败: ' + err.message);
+    if (progressModal) progressModal.style.display = 'none';
+  }
+};
+
+export const saveFormProp = () => {
+  if (!window.currentEditingField) return;
+  const newId = document.getElementById('prop-id-input').value.trim();
+  if (newId) window.currentEditingField.id = newId;
+  
+  window.currentEditingField.value = document.getElementById('prop-value-input').value;
+  window.currentEditingField.fontSize = parseInt(document.getElementById('prop-fontsize-input').value, 10) || 14;
+  window.currentEditingField.description = document.getElementById('prop-desc-input').value;
+  window.currentEditingField.color = document.getElementById('prop-text-color').value || '#000000';
+  
+  window.currentEditingField.hasBg = !document.getElementById('prop-no-bg').checked;
+  window.currentEditingField.bgColor = document.getElementById('prop-bg-color').value;
+  window.currentEditingField.hasBorder = !document.getElementById('prop-no-border').checked;
+  window.currentEditingField.borderColor = document.getElementById('prop-border-color').value;
+  
+  const container = document.getElementById(`container_${window.currentEditingField.id}`);
+  if (container) {
+    const input = container.querySelector('.form-field');
+    if (input) {
+      input.id = window.currentEditingField.id;
+      input.style.fontSize = `${window.currentEditingField.fontSize}px`;
+      input.title = window.currentEditingField.description || '';
+      input.style.color = window.currentEditingField.color;
+      
+      input.style.backgroundColor = window.currentEditingField.hasBg ? window.currentEditingField.bgColor : 'transparent';
+      input.style.border = window.currentEditingField.hasBorder ? `1px solid ${window.currentEditingField.borderColor}` : 'none';
+
+      if (window.currentEditingField.type === 'checkbox') {
+        input.checked = window.currentEditingField.value === 'Yes';
+      } else {
+        input.value = window.currentEditingField.value;
+      }
+    }
+  }
+  
+  document.getElementById('form-prop-modal').style.display = 'none';
+  if (window.showToast) {
+    window.showToast('属性已保存');
+  }
+  if (window.saveHistoryState) {
+    window.saveHistoryState();
+  }
+};
+
+export const saveEditProp = () => {
+  if (!window.currentEditingArea) return;
+  window.currentEditingArea.fontSize = parseInt(document.getElementById('edit-fontsize-input').value, 10) || 14;
+  window.currentEditingArea.color = document.getElementById('edit-color-input').value || '#000000';
+  
+  window.currentEditingArea.hasBg = !document.getElementById('edit-no-bg').checked;
+  window.currentEditingArea.bgColor = document.getElementById('edit-bg-color').value;
+  window.currentEditingArea.hasBorder = !document.getElementById('edit-no-border').checked;
+  window.currentEditingArea.borderColor = document.getElementById('edit-border-color').value;
+  window.currentEditingArea.isBold = document.getElementById('edit-is-bold').checked;
+  window.currentEditingArea.isItalic = document.getElementById('edit-is-italic').checked;
+  window.currentEditingArea.isUnderline = document.getElementById('edit-is-underline').checked;
+  
+  const container = document.getElementById(`container_${window.currentEditingArea.id}`);
+   if (container) {
+     const textarea = container.querySelector('.edit-area-textarea');
+     if (textarea) {
+       textarea.style.fontSize = `${window.currentEditingArea.fontSize * 1.5}px`;
+       textarea.style.color = window.currentEditingArea.color;
+       textarea.style.backgroundColor = window.currentEditingArea.hasBg ? window.currentEditingArea.bgColor : 'transparent';
+       textarea.style.border = window.currentEditingArea.hasBorder ? `1px solid ${window.currentEditingArea.borderColor}` : 'none';
+       textarea.style.fontWeight = window.currentEditingArea.isBold ? 'bold' : 'normal';
+       textarea.style.fontStyle = window.currentEditingArea.isItalic ? 'italic' : 'normal';
+       textarea.style.textDecoration = window.currentEditingArea.isUnderline ? 'underline' : 'none';
+     }
+   }
+  
+  document.getElementById('edit-prop-modal').style.display = 'none';
+  if (window.showToast) {
+    window.showToast('格式已保存');
+  }
+  if (window.saveHistoryState) {
+    window.saveHistoryState();
+  }
+};
+
+export const hexToPdfRgb = (hex) => {
+  if (!hex) return undefined;
+  const result = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex);
+  return result ? rgb(
+    parseInt(result[1], 16) / 255,
+    parseInt(result[2], 16) / 255,
+    parseInt(result[3], 16) / 255
+  ) : undefined;
+};
+
+export const exportPdf = async () => {
+  console.log('[Export] Export button clicked');
+  
+  if (!pdfState.currentPdfBytes) {
+    console.warn('[Export] currentPdfBytes is empty, aborting export');
+    return;
+  }
+  
+  try {
+    console.log('[Export] Starting export process...');
+    const exportBtn = document.getElementById('export-btn');
+    if (exportBtn) exportBtn.innerText = '导出中...';
+    
+    // 把 annotations 应用到 pdf-lib
+    console.log('[Export] Loading PDF into pdf-lib...');
+    const pdfDoc = await PDFDocument.load(pdfState.currentPdfBytes, { ignoreEncryption: true });
+    const pages = pdfDoc.getPages();
+    
+    console.log(`[Export] Applying ${pdfState.annotations.length} annotations...`);
+    for (const ann of pdfState.annotations) {
+      const page = pages[ann.pageNum - 1];
+      const pdfjsPage = await pdfState.currentPdfDocument.getPage(ann.pageNum);
+      const viewport = pdfjsPage.getViewport({ scale: 1.5 }); // Matches canvas scale
+      
+      if (ann.type === 'brush') {
+        if (!ann.points || ann.points.length === 0) continue;
+        
+        const color = hexToPdfRgb(ann.color) || rgb(1, 0, 0);
+        // Transform the thickness scale (approximate by horizontal scale)
+        const thickness = (ann.size || 2) * (page.getSize().width / viewport.width);
+        
+        for (let i = 1; i < ann.points.length; i++) {
+          const [x1, y1] = viewport.convertToPdfPoint(ann.points[i-1].x, ann.points[i-1].y);
+          const [x2, y2] = viewport.convertToPdfPoint(ann.points[i].x, ann.points[i].y);
+          page.drawLine({
+            start: { x: x1, y: y1 },
+            end: { x: x2, y: y2 },
+            thickness: thickness,
+            color: color,
+          });
+        }
+        
+      } else if (ann.type === 'highlight') {
+        if (!ann.rect || ann.rect.length < 4) continue;
+        const [x1, y1, x2, y2] = ann.rect;
+        const color = hexToPdfRgb(ann.color) || rgb(1, 1, 0);
+        
+        const [pdfX1, pdfY1] = viewport.convertToPdfPoint(x1, y1); // top-left
+        const [pdfX2, pdfY2] = viewport.convertToPdfPoint(x2, y2); // bottom-right
+        
+        page.drawRectangle({
+          x: Math.min(pdfX1, pdfX2),
+          y: Math.min(pdfY1, pdfY2), // pdfY starts from bottom
+          width: Math.abs(pdfX2 - pdfX1),
+          height: Math.abs(pdfY1 - pdfY2),
+          color: color,
+          opacity: 0.4,
+          blendMode: BlendMode.Multiply, // Standard blending
+        });
+        
+      } else if (ann.type === 'underline') {
+        if (!ann.rect || ann.rect.length < 4) continue;
+        const [x1, y1, x2, y2] = ann.rect;
+        const color = hexToPdfRgb(ann.color) || rgb(0, 0, 1);
+        
+        const [pdfX1, pdfY] = viewport.convertToPdfPoint(x1, y2 + 2); // underline is slightly below the rect bottom
+        const [pdfX2] = viewport.convertToPdfPoint(x2, y2 + 2);
+        const thickness = (ann.size || 1.5) * (page.getSize().width / viewport.width);
+        
+        page.drawLine({
+          start: { x: pdfX1, y: pdfY },
+          end: { x: pdfX2, y: pdfY },
+          thickness: thickness,
+          color: color,
+        });
+      }
+    }
+    
+    const form = pdfDoc.getForm();
+    
+    // Embed fonts for bold/italic support
+    const fontNormal = await pdfDoc.embedFont(StandardFonts.Helvetica);
+    const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+    const fontItalic = await pdfDoc.embedFont(StandardFonts.HelveticaOblique);
+    const fontBoldItalic = await pdfDoc.embedFont(StandardFonts.HelveticaBoldOblique);
+    
+    for (const field of pdfState.formFieldsData) {
+      let tf, cb;
+      
+      const applyFieldStyles = (fObj) => {
+        try {
+          const widgets = fObj.acroField.getWidgets();
+          widgets.forEach(w => {
+            const mk = w.getOrCreateAppearanceCharacteristics();
+            if (field.hasBg && field.bgColor) {
+              const c = hexToPdfRgb(field.bgColor);
+              mk.setBackgroundColor([c.red, c.green, c.blue]);
+            } else {
+              mk.dict.delete(PDFName.of('BG'));
+            }
+            
+            if (field.hasBorder && field.borderColor) {
+              const c = hexToPdfRgb(field.borderColor);
+              mk.setBorderColor([c.red, c.green, c.blue]);
+              const bs = w.getOrCreateBorderStyle();
+              bs.setWidth(1);
+            } else {
+              mk.dict.delete(PDFName.of('BC'));
+              const bs = w.getBorderStyle();
+              if (bs) bs.setWidth(0);
+            }
+          });
+          
+          if (field.type === 'text') {
+            fObj.updateAppearances(fontNormal);
+          } else if (field.type === 'checkbox') {
+            fObj.updateAppearances();
+          }
+        } catch(e) {
+          console.warn('[Export] Could not apply some styles to form field:', e);
+        }
+      };
+
+      if (field.isNew) {
+        if (field.type === 'text') {
+          tf = form.createTextField(field.id);
+          const textColor = field.color ? hexToPdfRgb(field.color) : rgb(0,0,0);
+          
+          const pdfjsPage = await pdfState.currentPdfDocument.getPage(field.pageNum);
+          const viewport = pdfjsPage.getViewport({ scale: 1.5 });
+          const [pdfX, pdfY] = viewport.convertToPdfPoint(field.x, field.y + field.height);
+          const [pdfX2, pdfY2] = viewport.convertToPdfPoint(field.x + field.width, field.y);
+          
+          tf.addToPage(pages[field.pageNum - 1], {
+            x: Math.min(pdfX, pdfX2),
+            y: Math.min(pdfY, pdfY2),
+            width: Math.abs(pdfX2 - pdfX),
+            height: Math.abs(pdfY2 - pdfY),
+            textColor: textColor
+          });
+          
+          try {
+            tf.setText(field.value);
+          } catch (e) {
+            // Filter non-WinAnsi characters if setting text fails
+            const asciiText = field.value.replace(/[^\x00-\x7F]/g, '');
+            if (asciiText) {
+              tf.setText(asciiText);
+            }
+          }
+          
+          if (field.fontSize) tf.setFontSize(field.fontSize);
+          try {
+             if (field.description && tf.acroField) {
+                 tf.acroField.setAlternativeText(field.description);
+             }
+          } catch(e) {}
+          applyFieldStyles(tf);
+        } else if (field.type === 'checkbox') {
+          cb = form.createCheckBox(field.id);
+          
+          const pdfjsPage = await pdfState.currentPdfDocument.getPage(field.pageNum);
+          const viewport = pdfjsPage.getViewport({ scale: 1.5 });
+          const [pdfX, pdfY] = viewport.convertToPdfPoint(field.x, field.y + field.height);
+          const [pdfX2, pdfY2] = viewport.convertToPdfPoint(field.x + field.width, field.y);
+          
+          cb.addToPage(pages[field.pageNum - 1], {
+            x: Math.min(pdfX, pdfX2),
+            y: Math.min(pdfY, pdfY2),
+            width: Math.abs(pdfX2 - pdfX),
+            height: Math.abs(pdfY2 - pdfY)
+          });
+          if (field.value === 'Yes') cb.check();
+          applyFieldStyles(cb);
+        }
+      } else {
+        if (field.type === 'text') {
+          try {
+            tf = form.getTextField(field.id);
+            try {
+              tf.setText(field.value);
+            } catch (e) {
+              const asciiText = field.value.replace(/[^\x00-\x7F]/g, '');
+              if (asciiText) {
+                tf.setText(asciiText);
+              }
+            }
+            if (field.fontSize) tf.setFontSize(field.fontSize);
+            if (field.color) {
+              const c = hexToPdfRgb(field.color);
+              if (c) {
+                const da = tf.acroField.getDefaultAppearance() || '';
+                const newDa = da.replace(/[\d.]+(?:\s+[\d.]+){0,3}\s+(rg|g|k|RG|G|K)\b/g, '').trim();
+                tf.acroField.setDefaultAppearance(`${newDa} ${c.red} ${c.green} ${c.blue} rg`);
+              }
+            }
+            applyFieldStyles(tf);
+          } catch(e){}
+        } else if (field.type === 'checkbox') {
+          try {
+            cb = form.getCheckBox(field.id);
+            if (field.value === 'Yes') cb.check(); else cb.uncheck();
+            applyFieldStyles(cb);
+          } catch(e){}
+        }
+      }
+    }
+
+    // Write Edit Areas to PDF
+    for (const area of pdfState.editAreasData) {
+      const page = pages[area.pageNum - 1];
+      
+      // 1. Draw whiteout mask if it was created from OCR/Edit
+      if (area.originalPdfX !== undefined) {
+        // Calculate correctly scaled bounds using viewport transform
+        const pdfjsPage = await pdfState.currentPdfDocument.getPage(area.pageNum);
+        const viewport = pdfjsPage.getViewport({ scale: 1.5 });
+        
+        // originalX/Y are coordinates on the 1.5x scaled DOM canvas, starting from top-left
+        // We need to convert them to PDF coordinates starting from bottom-left
+        const [maskX, maskY] = viewport.convertToPdfPoint(area.originalX, area.originalY + area.height);
+        const [maskX2, maskY2] = viewport.convertToPdfPoint(area.originalX + area.width, area.originalY);
+        
+        page.drawRectangle({
+          x: Math.min(maskX, maskX2),
+          y: Math.min(maskY, maskY2),
+          width: Math.abs(maskX2 - maskX), 
+          height: Math.abs(maskY2 - maskY),
+          color: rgb(1, 1, 1), 
+        });
+      }
+      
+      const pdfjsPage = await pdfState.currentPdfDocument.getPage(area.pageNum);
+      const viewport = pdfjsPage.getViewport({ scale: 1.5 });
+      
+      const [pdfX, pdfY] = viewport.convertToPdfPoint(area.x, area.y + area.height);
+      const [pdfX2, pdfY2] = viewport.convertToPdfPoint(area.x + area.width, area.y);
+      const exactPdfW = Math.abs(pdfX2 - pdfX);
+      const exactPdfH = Math.abs(pdfY2 - pdfY);
+
+      // 2. Draw background and border
+      if (area.hasBg || area.hasBorder) {
+        const rectOptions = {
+          x: Math.min(pdfX, pdfX2),
+          y: Math.min(pdfY, pdfY2),
+          width: exactPdfW,
+          height: exactPdfH,
+        };
+        if (area.hasBg && area.bgColor) rectOptions.color = hexToPdfRgb(area.bgColor);
+        if (area.hasBorder && area.borderColor) {
+          rectOptions.borderColor = hexToPdfRgb(area.borderColor);
+          rectOptions.borderWidth = 1;
+        }
+        page.drawRectangle(rectOptions);
+      }
+
+      if (!area.text) continue;
+
+      let r = 0, g = 0, b = 0;
+      if (area.color) {
+        r = parseInt(area.color.slice(1,3), 16) / 255 || 0;
+        g = parseInt(area.color.slice(3,5), 16) / 255 || 0;
+        b = parseInt(area.color.slice(5,7), 16) / 255 || 0;
+      }
+      
+      let chosenFont = fontNormal;
+      if (area.isBold && area.isItalic) chosenFont = fontBoldItalic;
+      else if (area.isBold) chosenFont = fontBold;
+      else if (area.isItalic) chosenFont = fontItalic;
+      
+      let maxWidth = exactPdfW - 2.66;
+      if (maxWidth < 1) maxWidth = undefined; // Avoid invalid or negative maxWidth
+
+      const textOptions = {
+        x: Math.min(pdfX, pdfX2) + 1.33, 
+        y: Math.min(pdfY, pdfY2) + exactPdfH - area.fontSize - 1.33, 
+        size: area.fontSize || 14,
+        font: chosenFont,
+        color: rgb(r, g, b),
+        lineHeight: (area.fontSize || 14) * 1.2,
+      };
+      if (maxWidth) textOptions.maxWidth = maxWidth;
+
+      try {
+        page.drawText(area.text, textOptions);
+      } catch (e) {
+        const asciiText = area.text.replace(/[^\x00-\x7F]/g, '');
+        if (asciiText) {
+          page.drawText(asciiText, textOptions);
+        }
+      }
+      
+      // Draw underline if needed
+      if (area.isUnderline) {
+        let textWidth = exactPdfW - 2.66; // Fallback width
+        try {
+          textWidth = chosenFont.widthOfTextAtSize(area.text || '', area.fontSize || 14);
+        } catch(e) {
+          // If font doesn't support the characters, fallback to full width or estimated width
+          textWidth = (area.text || '').length * (area.fontSize || 14) * 0.8;
+        }
+        
+        const underlineY = textOptions.y - 2;
+        page.drawLine({
+          start: { x: textOptions.x, y: underlineY },
+          end: { x: textOptions.x + Math.min(textWidth, exactPdfW - 2.66), y: underlineY },
+          thickness: 1,
+          color: rgb(r, g, b)
+        });
+      }
+    }
+    
+    console.log('[Export] All annotations and forms applied, saving PDF bytes...');
+    const pdfBytes = await pdfDoc.save();
+    
+    console.log('[Export] PDF saved. Converting to Base64...');
+    let binary = '';
+    const len = pdfBytes.byteLength;
+    for (let i = 0; i < len; i++) {
+      binary += String.fromCharCode(pdfBytes[i]);
+    }
+    const exportedBase64 = window.btoa(binary);
+    
+    console.log('[Export] Base64 conversion complete. Checking environment...');
+    
+    try {
+      if (window.showSaveFilePicker) {
+        console.log('[Export] Using showSaveFilePicker API...');
+        try {
+          const handle = await window.showSaveFilePicker({
+            suggestedName: 'exported_document.pdf',
+            types: [{
+              description: 'PDF Document',
+              accept: {'application/pdf': ['.pdf']},
+            }],
+          });
+          const writable = await handle.createWritable();
+          await writable.write(pdfBytes);
+          await writable.close();
+          console.log('[Export] File saved successfully via File System Access API.');
+        } catch (savePickerErr) {
+          if (savePickerErr.name === 'AbortError') {
+            console.log('[Export] User aborted the save file picker.');
+            throw savePickerErr; // Abort export cleanly
+          } else if (savePickerErr.name === 'SecurityError' || savePickerErr.message.includes('Cross origin')) {
+            console.warn('[Export] showSaveFilePicker blocked by iframe/sandbox policy. Falling back to direct download...');
+            // Fallback immediately
+            const blob = new Blob([pdfBytes], { type: 'application/pdf' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = 'exported_document.pdf';
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+          } else {
+            throw savePickerErr;
+          }
+        }
+      } else {
+        console.log('[Export] showSaveFilePicker not supported. Initiating direct download fallback...');
+        const blob = new Blob([pdfBytes], { type: 'application/pdf' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'exported_document.pdf';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+    } catch (saveErr) {
+      if (saveErr.name === 'AbortError') {
+        console.log('[Export] Export process was aborted.');
+      } else {
+        console.error('[Export] Save operation failed:', saveErr);
+        throw saveErr;
+      }
+    }
+    
+    console.log('[Export] Export process finished successfully.');
+  } catch (err) {
+    console.error('[Export] Export failed:', err);
+    alert('导出失败: ' + err.message);
+  } finally {
+    const exportBtn = document.getElementById('export-btn');
+    if (exportBtn) exportBtn.innerText = '导出';
+  }
+};

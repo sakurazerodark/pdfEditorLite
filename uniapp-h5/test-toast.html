@@ -1,0 +1,10 @@
+<!DOCTYPE html>
+<html>
+<body>
+  <script type="module">
+    import { cropPage } from './src/utils/pdfManager.js';
+    window.showToast = (msg) => console.log('TOAST:', msg);
+    cropPage();
+  </script>
+</body>
+</html>

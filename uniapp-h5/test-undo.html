@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html>
+<body>
+  <script type="module">
+    import { pdfState } from './src/utils/pdfState.js';
+    import { performUndo } from './src/utils/historyManager.js';
+    import { confirmDeletePage } from './src/utils/pdfManager.js';
+    window.testUndo = async () => {
+      console.log('pdfState:', pdfState);
+      await confirmDeletePage();
+      console.log('After delete:', pdfState.tabs[0].history);
+      await performUndo();
+      console.log('After undo:', pdfState.tabs[0].history);
+    }
+  </script>
+</body>
+</html>

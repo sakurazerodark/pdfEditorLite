@@ -1,0 +1,22 @@
+# Tasks
+- [x] Task 1: 项目工程初始化
+  - [x] SubTask 1.1: 创建微信小程序壳工程
+  - [x] SubTask 1.2: 创建 H5/WASM 编辑内核工程
+  - [x] SubTask 1.3: 搭建小程序与 H5 WebView 的双向通信桥梁
+- [x] Task 2: 核心 PDF 渲染与文件管理
+  - [x] SubTask 2.1: 小程序端实现文件导入、本地缓存与导出分享功能
+  - [x] SubTask 2.2: H5 端引入 WASM PDF 处理库（如 PDF.js/PDF-lib 等）并实现基础渲染
+- [x] Task 3: 查看与批注功能实现
+  - [x] SubTask 3.1: 实现基础查看、缩放、滚动
+  - [x] SubTask 3.2: 实现文本高亮、下划线、画笔等批注工具
+  - [x] SubTask 3.3: 确保批注遵循 PDF 标准 Annotation + AP 外观流，保障 Adobe/福昕可编辑
+- [x] Task 4: 页面编辑功能实现（优先支持 ≤10 页）
+  - [x] SubTask 4.1: 实现页面插入、删除、旋转交互与核心逻辑
+  - [x] SubTask 4.2: 实现页面裁剪、排序、合并与拆分交互与核心逻辑
+- [x] Task 5: 表单（AcroForm）功能实现
+  - [x] SubTask 5.1: 实现表单字段的创建与编辑
+  - [x] SubTask 5.2: 实现表单内容的填写与保存（兼容 Adobe/福昕）
+- [x] Task 6: 离线 OCR 功能实现
+  - [x] SubTask 6.1: 引入离线 WASM OCR 引擎
+  - [x] SubTask 6.2: 实现局部框选快速 OCR 交互与文本提取
+  - [x] SubTask 6.3: 实现全文 OCR 本地任务队列，输出新生成的可搜索 PDF
