@@ -1,0 +1,14 @@
+{
+  "miniprogramRoot": "./",
+  "projectname": "miniprogram-pdf-editor",
+  "description": "微信小程序PDF编辑器",
+  "appid": "touristappid",
+  "setting": {
+    "urlCheck": false,
+    "es6": true,
+    "postcss": true,
+    "minified": true
+  },
+  "compileType": "miniprogram",
+  "condition": {}
+}
