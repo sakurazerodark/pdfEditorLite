@@ -1,5 +1,3 @@
-import { createWorker } from 'tesseract.js';
-
 import * as pdfjsLib from 'pdfjs-dist';
 import { PDFDocument, PDFName, degrees, StandardFonts, rgb, BlendMode } from 'pdf-lib';
 import { pdfState, pdfDocRef } from './pdfState.js';
@@ -9,6 +7,11 @@ import { markRaw } from 'vue';
 pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsLib.version}/pdf.worker.min.js`;
 
 let globalZIndexCounter = 100;
+
+const createOcrWorker = async () => {
+  const { createWorker } = await import('tesseract.js');
+  return createWorker('eng+chi_sim');
+};
 
 export function bringToFront(container, dataObj) {
   globalZIndexCounter++; 
@@ -670,8 +673,7 @@ export const handleBoxMouseUp = async (e) => {
       
       const imageDataUrl = tempCanvas.toDataURL('image/png');
       
-      const { createWorker } = await import('tesseract.js');
-      const worker = await createWorker('eng+chi_sim');
+      const worker = await createOcrWorker();
       const ret = await worker.recognize(imageDataUrl);
       const text = ret.data.text;
       await worker.terminate();
@@ -2015,7 +2017,7 @@ export const fullOcr = async () => {
   if (progressModal) progressModal.style.display = 'block';
   
   try {
-    const worker = await createWorker('eng+chi_sim');
+    const worker = await createOcrWorker();
     const pdfDoc = await PDFDocument.load(pdfState.currentPdfBytes, { ignoreEncryption: true });
     const pages = pdfDoc.getPages();
     
