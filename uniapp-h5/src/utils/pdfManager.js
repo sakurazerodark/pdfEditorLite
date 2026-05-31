@@ -18,6 +18,9 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs
 
 let globalZIndexCounter = 100;
 let pageObserver = null;
+let pageVirtualObserver = null;
+let renderSessionId = 0;
+const pageRenderStates = new Map();
 
 const cloneJson = (value) => JSON.parse(JSON.stringify(value || []));
 
@@ -66,6 +69,49 @@ export const teardownPageObserver = () => {
     pageObserver.disconnect();
     pageObserver = null;
   }
+  if (pageVirtualObserver) {
+    pageVirtualObserver.disconnect();
+    pageVirtualObserver = null;
+  }
+  releaseAllPageRenders();
+};
+
+const resetCurrentPageObserver = () => {
+  if (pageObserver) {
+    pageObserver.disconnect();
+    pageObserver = null;
+  }
+};
+
+const releasePageRender = (pageNum) => {
+  const state = pageRenderStates.get(pageNum);
+  if (!state) return;
+
+  if (state.renderTask) {
+    try {
+      state.renderTask.cancel();
+    } catch (err) {
+      console.warn('[Render] Failed to cancel render task:', err);
+    }
+  }
+
+  const wrapper = document.querySelector(`.page-wrapper[data-page-num="${pageNum}"]`);
+  if (wrapper) {
+    wrapper.querySelectorAll('canvas').forEach(canvas => {
+      canvas.width = 0;
+      canvas.height = 0;
+      canvas.remove();
+    });
+    wrapper.querySelectorAll('.text-layer, .annot-layer, .form-overlay').forEach(node => node.remove());
+    wrapper.dataset.rendered = 'false';
+  }
+
+  pageRenderStates.set(pageNum, { ...state, status: 'idle', renderTask: null });
+};
+
+const releaseAllPageRenders = () => {
+  Array.from(pageRenderStates.keys()).forEach(releasePageRender);
+  pageRenderStates.clear();
 };
 
 const createOcrWorker = async () => {
@@ -225,7 +271,7 @@ export const clearActiveState = (e) => {
 };
 
 export const setupPageObserver = () => {
-  teardownPageObserver();
+  resetCurrentPageObserver();
 
   const scrollContainer = document.getElementById('pdf-scroll-container');
   const pages = Array.from(document.querySelectorAll('.page-wrapper'));
@@ -258,6 +304,167 @@ export const setupPageObserver = () => {
 };
 
 window.setupPageObserver = setupPageObserver;
+
+const createPageShell = async (pageNum, container) => {
+  const page = await pdfState.currentPdfDocument.getPage(pageNum);
+  const viewport = page.getViewport({ scale: 1.5 });
+
+  const wrapper = document.createElement('div');
+  wrapper.className = 'page-wrapper';
+  wrapper.style.width = `${viewport.width}px`;
+  wrapper.style.height = `${viewport.height}px`;
+  wrapper.dataset.pageNum = pageNum;
+  wrapper.dataset.rendered = 'false';
+
+  wrapper.addEventListener('click', (e) => {
+    if (window.getSelection().toString().length > 0) return;
+    document.querySelectorAll('.page-wrapper').forEach(w => w.classList.remove('selected'));
+    wrapper.classList.add('selected');
+    window.selectedPageIndex = pageNum - 1;
+  });
+
+  const pageNumDisplay = document.createElement('div');
+  pageNumDisplay.className = 'page-number';
+  pageNumDisplay.innerText = `Page ${pageNum}`;
+  wrapper.appendChild(pageNumDisplay);
+
+  container.appendChild(wrapper);
+};
+
+const renderPageIntoWrapper = async (pageNum, sessionId = renderSessionId) => {
+  const wrapper = document.querySelector(`.page-wrapper[data-page-num="${pageNum}"]`);
+  if (!wrapper || !pdfState.currentPdfDocument) return;
+
+  const currentState = pageRenderStates.get(pageNum);
+  if (currentState?.status === 'rendering' || currentState?.status === 'rendered') return;
+
+  pageRenderStates.set(pageNum, { status: 'rendering', renderTask: null });
+
+  try {
+    const page = await pdfState.currentPdfDocument.getPage(pageNum);
+    if (sessionId !== renderSessionId) return;
+
+    const viewport = page.getViewport({ scale: 1.5 });
+    const canvas = document.createElement('canvas');
+    const context = canvas.getContext('2d');
+    canvas.height = viewport.height;
+    canvas.width = viewport.width;
+
+    const textLayerDiv = document.createElement('div');
+    textLayerDiv.className = 'text-layer textLayer';
+
+    const annotLayer = document.createElement('canvas');
+    annotLayer.className = 'annot-layer';
+    annotLayer.width = viewport.width;
+    annotLayer.height = viewport.height;
+    if (pdfState.currentTool === 'brush') annotLayer.classList.add('drawing');
+    if (pdfState.currentTool === 'highlight' || pdfState.currentTool === 'underline') annotLayer.classList.add('text-select');
+
+    const formOverlay = document.createElement('div');
+    formOverlay.className = 'form-overlay';
+
+    const pageNumber = wrapper.querySelector('.page-number');
+    wrapper.insertBefore(canvas, pageNumber);
+    wrapper.insertBefore(textLayerDiv, pageNumber);
+    wrapper.insertBefore(annotLayer, pageNumber);
+    wrapper.insertBefore(formOverlay, pageNumber);
+
+    setupAnnotationLayer(annotLayer, pageNum, viewport);
+
+    const annots = await page.getAnnotations();
+    annots.forEach(annot => {
+      if (annot.subtype === 'Widget' && annot.fieldType) {
+        const rect = annot.rect;
+        const p1 = viewport.convertToViewportPoint(rect[0], rect[1]);
+        const p2 = viewport.convertToViewportPoint(rect[2], rect[3]);
+        const x = Math.min(p1[0], p2[0]);
+        const y = Math.min(p1[1], p2[1]);
+        const width = Math.abs(p1[0] - p2[0]);
+        const height = Math.abs(p1[1] - p2[1]);
+
+        const fieldData = {
+          id: annot.fieldName,
+          pageNum,
+          type: annot.fieldType === 'Btn' ? 'checkbox' : 'text',
+          x, y, width, height,
+          value: annot.fieldValue || '',
+          isNew: false
+        };
+
+        const existing = pdfState.formFieldsData.find(f => f.id === annot.fieldName && f.pageNum === pageNum);
+        if (!existing) {
+          pdfState.formFieldsData.push(fieldData);
+          if (window.renderFormField) window.renderFormField(formOverlay, fieldData);
+        } else if (window.renderFormField) {
+          window.renderFormField(formOverlay, existing);
+        }
+      }
+    });
+
+    pdfState.editAreasData.filter(a => a.pageNum === pageNum).forEach(area => {
+      if (window.renderEditArea) window.renderEditArea(formOverlay, area);
+    });
+
+    const renderTask = page.render({ canvasContext: context, viewport });
+    pageRenderStates.set(pageNum, { status: 'rendering', renderTask });
+    await renderTask.promise;
+
+    if (sessionId !== renderSessionId) return;
+
+    try {
+      const textContent = await page.getTextContent();
+      pdfjsLib.renderTextLayer({
+        textContentSource: textContent,
+        container: textLayerDiv,
+        viewport,
+        textDivs: []
+      });
+    } catch (e) {
+      console.error('TextLayer render failed:', e);
+    }
+
+    wrapper.dataset.rendered = 'true';
+    pageRenderStates.set(pageNum, { status: 'rendered', renderTask: null });
+    redrawAllOverlays();
+  } catch (err) {
+    if (err?.name !== 'RenderingCancelledException') {
+      console.error('[Render] Page render failed:', err);
+    }
+    pageRenderStates.set(pageNum, { status: 'idle', renderTask: null });
+  }
+};
+
+const setupVirtualPageRendering = () => {
+  if (pageVirtualObserver) {
+    pageVirtualObserver.disconnect();
+    pageVirtualObserver = null;
+  }
+
+  const scrollContainer = document.getElementById('pdf-scroll-container');
+  const wrappers = Array.from(document.querySelectorAll('.page-wrapper'));
+  if (!scrollContainer || wrappers.length === 0) return;
+
+  const sessionId = renderSessionId;
+  pageVirtualObserver = new IntersectionObserver((entries) => {
+    entries.forEach(entry => {
+      const pageNum = Number(entry.target.dataset.pageNum);
+      if (!pageNum) return;
+
+      if (entry.isIntersecting) {
+        renderPageIntoWrapper(pageNum, sessionId);
+      } else {
+        releasePageRender(pageNum);
+      }
+    });
+  }, {
+    root: scrollContainer,
+    rootMargin: '900px 0px',
+    threshold: 0
+  });
+
+  wrappers.forEach(wrapper => pageVirtualObserver.observe(wrapper));
+  wrappers.slice(0, 2).forEach(wrapper => renderPageIntoWrapper(Number(wrapper.dataset.pageNum), sessionId));
+};
 
 if (typeof document !== 'undefined') {
   document.addEventListener('mousedown', clearActiveState);
@@ -1173,117 +1380,20 @@ export const renderPdfFromBytes = async (bytes, bytesId = null) => {
       pdfState.editAreasData = [];
     }
     
-    for (let pageNum = 1; pageNum <= pdfState.numPages; pageNum++) {
-      const page = await pdfState.currentPdfDocument.getPage(pageNum);
-      const viewport = page.getViewport({ scale: 1.5 });
-      
-      const wrapper = document.createElement('div');
-      wrapper.className = 'page-wrapper';
-      wrapper.style.width = `${viewport.width}px`;
-      wrapper.style.height = `${viewport.height}px`;
-      wrapper.dataset.pageNum = pageNum;
-      
-      wrapper.addEventListener('click', (e) => {
-        if (window.getSelection().toString().length > 0) return;
-        document.querySelectorAll('.page-wrapper').forEach(w => w.classList.remove('selected'));
-        wrapper.classList.add('selected');
-        window.selectedPageIndex = pageNum - 1; // 0-based
-      });
-      
-      const canvas = document.createElement('canvas');
-      const context = canvas.getContext('2d');
-      canvas.height = viewport.height;
-      canvas.width = viewport.width;
-      
-      const textLayerDiv = document.createElement('div');
-      textLayerDiv.className = 'text-layer textLayer'; 
-      
-      const annotLayer = document.createElement('canvas');
-      annotLayer.className = 'annot-layer';
-      annotLayer.width = viewport.width;
-      annotLayer.height = viewport.height;
-      if (pdfState.currentTool === 'brush') annotLayer.classList.add('drawing');
-      if (pdfState.currentTool === 'highlight' || pdfState.currentTool === 'underline') annotLayer.classList.add('text-select');
-      
-      wrapper.appendChild(canvas);
-      wrapper.appendChild(textLayerDiv); 
-      wrapper.appendChild(annotLayer); 
-
-      const formOverlay = document.createElement('div');
-      formOverlay.className = 'form-overlay';
-      wrapper.appendChild(formOverlay);
-      
-      setupAnnotationLayer(annotLayer, pageNum, viewport);
-      
-      const annots = await page.getAnnotations();
-      annots.forEach(annot => {
-        if (annot.subtype === 'Widget' && annot.fieldType) {
-          const rect = annot.rect;
-          const p1 = viewport.convertToViewportPoint(rect[0], rect[1]);
-          const p2 = viewport.convertToViewportPoint(rect[2], rect[3]);
-          const x = Math.min(p1[0], p2[0]);
-          const y = Math.min(p1[1], p2[1]);
-          const width = Math.abs(p1[0] - p2[0]);
-          const height = Math.abs(p1[1] - p2[1]);
-          
-          const fieldData = {
-            id: annot.fieldName,
-            pageNum,
-            type: annot.fieldType === 'Btn' ? 'checkbox' : 'text',
-            x, y, width, height,
-            value: annot.fieldValue || '',
-            isNew: false
-          };
-          
-          const existing = pdfState.formFieldsData.find(f => f.id === annot.fieldName && f.pageNum === pageNum);
-          if (!existing) {
-            pdfState.formFieldsData.push(fieldData);
-            if (window.renderFormField) window.renderFormField(formOverlay, fieldData);
-          } else {
-            if (window.renderFormField) window.renderFormField(formOverlay, existing);
-          }
-        }
-      });
-      
-      pdfState.editAreasData.filter(a => a.pageNum === pageNum).forEach(area => {
-        if (window.renderEditArea) window.renderEditArea(formOverlay, area);
-      });
-
-      const pageNumDisplay = document.createElement('div');
-      pageNumDisplay.className = 'page-number';
-      pageNumDisplay.innerText = `Page ${pageNum}`;
-      wrapper.appendChild(pageNumDisplay);
-      
-      if(container) container.appendChild(wrapper);
-      
-      if (typeof window.setupAnnotationLayer === 'function') {
-        window.setupAnnotationLayer(annotLayer, pageNum, viewport);
+    releaseAllPageRenders();
+    renderSessionId++;
+    if (container) {
+      for (let pageNum = 1; pageNum <= pdfState.numPages; pageNum++) {
+        await createPageShell(pageNum, container);
       }
-      
-      const renderContext = {
-        canvasContext: context,
-        viewport: viewport
-      };
-      await page.render(renderContext).promise;
-      
-      try {
-        const textContent = await page.getTextContent();
-        pdfjsLib.renderTextLayer({
-          textContentSource: textContent,
-          container: textLayerDiv,
-          viewport: viewport,
-          textDivs: []
-        });
-      } catch(e) {
-        console.error("TextLayer render failed:", e);
-      }
-      
-      setTimeout(() => {
-        setActiveTool(pdfState.currentTool || 'pan');
-      }, 100);
     }
-    
+
+    setTimeout(() => {
+      setActiveTool(pdfState.currentTool || 'pan');
+    }, 100);
+
     if (window.setupPageObserver) window.setupPageObserver();
+    setupVirtualPageRendering();
     
     const finalFileCheck = pdfState.tabs.find(f => f.id === pdfState.activeTabId);
     if (finalFileCheck && (!finalFileCheck.history || finalFileCheck.history.length === 0)) {
