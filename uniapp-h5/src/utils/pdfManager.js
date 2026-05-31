@@ -5,6 +5,7 @@ import { markRaw } from 'vue';
 import { createPdfTab } from './pdfRuntimeStore.js';
 import {
   createExportJob,
+  createOcrJob,
   fetchPdfBytes,
   getDocument,
   getDocumentDraft,
@@ -42,6 +43,20 @@ const buildExportPayload = (tab) => ({
   options: {
     flatten: true,
     preserveForms: false
+  }
+});
+
+const buildOcrPayload = (tab) => ({
+  schemaVersion: 1,
+  documentId: tab?.documentId || null,
+  sourceBytesId: pdfState.currentPdfBytesId,
+  pageCount: pdfState.numPages,
+  edits: {
+    annotations: cloneJson(pdfState.annotations)
+  },
+  options: {
+    language: 'eng+chi_sim',
+    output: 'searchable-pdf'
   }
 });
 
@@ -2296,6 +2311,19 @@ export const fullOcr = async () => {
   if (progressModal) progressModal.style.display = 'block';
   
   try {
+    const currentTab = getCurrentTab();
+    if (currentTab && window.fetch) {
+      try {
+        await fullOcrWithBackend(currentTab, progressText);
+        if (progressModal) progressModal.style.display = 'none';
+        alert('后端全文 OCR 完成，PDF 已更新。');
+        return;
+      } catch (backendErr) {
+        console.warn('[OCR] Backend OCR failed, falling back to client-side OCR:', backendErr);
+        if (progressText) progressText.innerText = '后端 OCR 失败，正在尝试本地 OCR...';
+      }
+    }
+
     const worker = await createOcrWorker();
     const pdfDoc = await PDFDocument.load(pdfState.currentPdfBytes, { ignoreEncryption: true });
     const pages = pdfDoc.getPages();
@@ -2467,21 +2495,34 @@ export const hexToPdfRgb = (hex) => {
   ) : undefined;
 };
 
+const ensureBackendDocument = async (tab, onUploadStart = null) => {
+  if (!tab) throw new Error('No active document tab');
+  if (tab.documentId) return tab.documentId;
+
+  if (!pdfState.currentPdfBytes) {
+    throw new Error('Current PDF bytes are empty');
+  }
+
+  if (onUploadStart) onUploadStart();
+  const uploadResult = await uploadDocument(pdfState.currentPdfBytes, tab.name || 'document.pdf');
+  const documentId = getDocumentId(uploadResult);
+  if (!documentId) {
+    throw new Error('Upload response missing document id');
+  }
+
+  tab.documentId = documentId;
+  tab.bytesId = uploadResult?.bytesId || uploadResult?.version || tab.bytesId;
+  pdfState.currentPdfBytesId = tab.bytesId || pdfState.currentPdfBytesId;
+  return documentId;
+};
+
 const exportPdfWithBackend = async (tab) => {
   const exportBtn = document.getElementById('export-btn');
   if (exportBtn) exportBtn.innerText = '后端导出中...';
 
-  if (!tab.documentId) {
+  await ensureBackendDocument(tab, () => {
     if (exportBtn) exportBtn.innerText = '上传中...';
-    const uploadResult = await uploadDocument(pdfState.currentPdfBytes, tab.name || 'document.pdf');
-    const documentId = getDocumentId(uploadResult);
-    if (!documentId) {
-      throw new Error('Upload response missing document id');
-    }
-    tab.documentId = documentId;
-    tab.bytesId = uploadResult?.bytesId || uploadResult?.version || tab.bytesId;
-    pdfState.currentPdfBytesId = tab.bytesId || pdfState.currentPdfBytesId;
-  }
+  });
 
   const jobPayload = await createExportJob(tab.documentId, buildExportPayload(tab));
   const jobId = jobPayload?.jobId || jobPayload?.id;
@@ -2503,6 +2544,39 @@ const exportPdfWithBackend = async (tab) => {
   if (!notifyMiniProgramDownload(downloadUrl)) {
     triggerDownload(downloadUrl, downloadPayload?.filename || 'exported_document.pdf');
   }
+};
+
+const fullOcrWithBackend = async (tab, progressText) => {
+  await ensureBackendDocument(tab, () => {
+    if (progressText) progressText.innerText = '正在上传 PDF...';
+  });
+
+  if (progressText) progressText.innerText = '正在创建后端 OCR 任务...';
+  const jobPayload = await createOcrJob(tab.documentId, buildOcrPayload(tab));
+  const jobId = jobPayload?.jobId || jobPayload?.id;
+
+  let resultPayload = jobPayload;
+  if (jobId) {
+    if (progressText) progressText.innerText = '后端 OCR 处理中...';
+    resultPayload = await waitForJob(jobId, { intervalMs: 1500, timeoutMs: 600000 });
+  }
+
+  const ocrDocumentId = resultPayload?.documentId || resultPayload?.ocrDocumentId || resultPayload?.exportedDocumentId || tab.documentId;
+  let readUrl = getReadableUrl(resultPayload) || getDownloadUrl(resultPayload);
+  if (!readUrl && ocrDocumentId) {
+    readUrl = getReadableUrl(await getDocument(ocrDocumentId));
+  }
+  if (!readUrl) {
+    throw new Error('OCR completed without a readable PDF URL');
+  }
+
+  if (progressText) progressText.innerText = '正在加载 OCR 结果...';
+  const newPdfBytes = await fetchPdfBytes(readUrl);
+  tab.bytes = newPdfBytes;
+  tab.documentId = ocrDocumentId;
+  tab.bytesId = resultPayload?.bytesId || resultPayload?.version || Date.now();
+  await renderPdfFromBytes(newPdfBytes, tab.bytesId);
+  if (window.saveHistoryState) window.saveHistoryState('Backend OCR');
 };
 
 export const exportPdf = async () => {

@@ -71,6 +71,15 @@ export const createExportJob = async (documentId, draft) => {
   return parseJsonResponse(response);
 };
 
+export const createOcrJob = async (documentId, payload = {}) => {
+  const response = await fetch(toUrl(`/documents/${encodeURIComponent(documentId)}/ocr`), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  return parseJsonResponse(response);
+};
+
 export const getJob = async (jobId) => {
   const response = await fetch(toUrl(`/jobs/${encodeURIComponent(jobId)}`));
   return parseJsonResponse(response);
