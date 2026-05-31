@@ -90,12 +90,7 @@ const processFile = (file) => {
   const reader = new FileReader();
   reader.onload = async (ev) => {
     try {
-      const base64 = ev.target.result.split(',')[1];
-      const binaryString = window.atob(base64);
-      const bytes = new Uint8Array(binaryString.length);
-      for (let i = 0; i < binaryString.length; i++) {
-        bytes[i] = binaryString.charCodeAt(i);
-      }
+      const bytes = new Uint8Array(ev.target.result);
       
       const id = `file_${Date.now()}`;
       
@@ -130,7 +125,7 @@ const processFile = (file) => {
     console.error('FileReader error:', err);
     if (loadingEl) loadingEl.style.display = 'none';
   };
-  reader.readAsDataURL(file);
+  reader.readAsArrayBuffer(file);
 };
 
 const handleFileSelect = (e) => {
