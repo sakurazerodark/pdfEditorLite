@@ -45,6 +45,9 @@ dist/
 build/
 coverage/
 
+# Local service storage
+pdf-service/.data/
+
 # uni-app
 unpackage/
 .hbuilder/
