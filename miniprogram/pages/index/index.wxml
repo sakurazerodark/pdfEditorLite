@@ -1,12 +1,12 @@
 <view class="container">
   <view class="header">
-    <button type="primary" bindtap="choosePdf">导入 PDF</button>
+    <button type="primary" loading="{{uploading}}" disabled="{{uploading}}" bindtap="choosePdf">导入 PDF</button>
   </view>
-  
+
   <view class="webview-container" wx:if="{{webviewUrl}}">
     <web-view src="{{webviewUrl}}" bindmessage="onWebviewMessage"></web-view>
   </view>
   <view class="empty-state" wx:else>
-    <text>请点击上方按钮导入 PDF 文件</text>
+    <text>请选择 PDF 文件上传后打开编辑器</text>
   </view>
 </view>
