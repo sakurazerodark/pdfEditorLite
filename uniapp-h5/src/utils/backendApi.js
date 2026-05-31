@@ -54,6 +54,14 @@ export const saveDocumentDraft = async (documentId, draft) => {
   return parseJsonResponse(response);
 };
 
+export const getDocumentDraft = async (documentId) => {
+  const response = await fetch(toUrl(`/documents/${encodeURIComponent(documentId)}/draft`));
+  if (response.status === 404 || response.status === 204) {
+    return null;
+  }
+  return parseJsonResponse(response);
+};
+
 export const createExportJob = async (documentId, draft) => {
   const response = await fetch(toUrl(`/documents/${encodeURIComponent(documentId)}/export`), {
     method: 'POST',

@@ -7,6 +7,7 @@ import {
   createExportJob,
   fetchPdfBytes,
   getDocument,
+  getDocumentDraft,
   getDocumentDownload,
   getDocumentId,
   getDownloadUrl,
@@ -42,6 +43,12 @@ const buildExportPayload = (tab) => ({
     flatten: true,
     preserveForms: false
   }
+});
+
+const normalizeDraftEdits = (draft) => ({
+  annotations: draft?.edits?.annotations || draft?.annotations || [],
+  formFieldsData: draft?.edits?.formFields || draft?.formFieldsData || [],
+  editAreasData: draft?.edits?.editAreas || draft?.editAreasData || []
 });
 
 const triggerDownload = (url, filename = 'exported_document.pdf') => {
@@ -1470,6 +1477,13 @@ export const openBackendDocument = async (documentId) => {
     }
 
     const bytes = await fetchPdfBytes(readUrl);
+    let draft = null;
+    try {
+      draft = await getDocumentDraft(documentId);
+    } catch (draftErr) {
+      console.warn('[Document] Failed to load backend draft, continuing with original PDF:', draftErr);
+    }
+    const draftEdits = normalizeDraftEdits(draft);
     const id = `document_${documentId}`;
 
     pdfState.tabs.push(createPdfTab({
@@ -1478,9 +1492,9 @@ export const openBackendDocument = async (documentId) => {
       bytes,
       bytesId: documentMeta?.bytesId || documentMeta?.version || Date.now(),
       documentId,
-      annotations: [],
-      formFieldsData: [],
-      editAreasData: []
+      annotations: draftEdits.annotations,
+      formFieldsData: draftEdits.formFieldsData,
+      editAreasData: draftEdits.editAreasData
     }));
     pdfState.activeTabId = id;
 
