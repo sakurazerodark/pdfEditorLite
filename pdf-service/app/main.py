@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
@@ -68,8 +68,8 @@ def write_json(path: Path, payload: dict[str, Any]) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def public_url(path: str) -> str:
-    return f"http://localhost:8000{path}"
+def public_url(request: Request, path: str) -> str:
+    return str(request.base_url).rstrip("/") + path
 
 
 def load_document_metadata(document_id: str) -> dict[str, Any]:
@@ -85,7 +85,11 @@ def health() -> dict[str, str]:
 
 
 @app.post("/documents")
-async def upload_document(file: UploadFile = File(...), fileName: str | None = Form(None)) -> dict[str, Any]:
+async def upload_document(
+    request: Request,
+    file: UploadFile = File(...),
+    fileName: str | None = Form(None),
+) -> dict[str, Any]:
     if file.content_type not in {"application/pdf", "application/octet-stream", "", None}:
         raise HTTPException(status_code=400, detail="Only PDF uploads are supported")
 
@@ -101,20 +105,20 @@ async def upload_document(file: UploadFile = File(...), fileName: str | None = F
         "bytesId": document_id,
         "size": path.stat().st_size,
         "createdAt": now_iso(),
-        "readUrl": public_url(f"/documents/{document_id}/file"),
-        "downloadUrl": public_url(f"/documents/{document_id}/file"),
+        "readUrl": public_url(request, f"/documents/{document_id}/file"),
+        "downloadUrl": public_url(request, f"/documents/{document_id}/file"),
     }
     write_json(metadata_path(document_id), metadata)
     return metadata
 
 
 @app.get("/documents/{document_id}")
-def get_document(document_id: str) -> dict[str, Any]:
+def get_document(request: Request, document_id: str) -> dict[str, Any]:
     metadata = load_document_metadata(document_id)
     return {
         **metadata,
-        "readUrl": public_url(f"/documents/{document_id}/file"),
-        "downloadUrl": public_url(f"/documents/{document_id}/file"),
+        "readUrl": public_url(request, f"/documents/{document_id}/file"),
+        "downloadUrl": public_url(request, f"/documents/{document_id}/file"),
     }
 
 
@@ -144,7 +148,7 @@ def get_draft(document_id: str) -> dict[str, Any]:
     return read_json(draft_path(document_id))
 
 
-def create_completed_job(document_id: str, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+def create_completed_job(request: Request, document_id: str, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
     load_document_metadata(document_id)
     job_id = uuid.uuid4().hex
     job = {
@@ -156,8 +160,8 @@ def create_completed_job(document_id: str, kind: str, payload: dict[str, Any]) -
         "createdAt": now_iso(),
         "completedAt": now_iso(),
         "payload": payload,
-        "readUrl": public_url(f"/documents/{document_id}/file"),
-        "downloadUrl": public_url(f"/documents/{document_id}/file"),
+        "readUrl": public_url(request, f"/documents/{document_id}/file"),
+        "downloadUrl": public_url(request, f"/documents/{document_id}/file"),
     }
     if kind == "ocr" and payload.get("scope") == "region":
         job["text"] = ""
@@ -167,13 +171,13 @@ def create_completed_job(document_id: str, kind: str, payload: dict[str, Any]) -
 
 
 @app.post("/documents/{document_id}/export")
-def export_document(document_id: str, payload: JsonPayload) -> dict[str, Any]:
-    return create_completed_job(document_id, "export", payload.model_dump())
+def export_document(request: Request, document_id: str, payload: JsonPayload) -> dict[str, Any]:
+    return create_completed_job(request, document_id, "export", payload.model_dump())
 
 
 @app.post("/documents/{document_id}/ocr")
-def ocr_document(document_id: str, payload: JsonPayload) -> dict[str, Any]:
-    return create_completed_job(document_id, "ocr", payload.model_dump())
+def ocr_document(request: Request, document_id: str, payload: JsonPayload) -> dict[str, Any]:
+    return create_completed_job(request, document_id, "ocr", payload.model_dump())
 
 
 @app.get("/jobs/{job_id}")
@@ -182,6 +186,6 @@ def get_job(job_id: str) -> dict[str, Any]:
 
 
 @app.get("/documents/{document_id}/download")
-def get_download_url(document_id: str) -> dict[str, str]:
+def get_download_url(request: Request, document_id: str) -> dict[str, str]:
     load_document_metadata(document_id)
-    return {"documentId": document_id, "downloadUrl": public_url(f"/documents/{document_id}/file")}
+    return {"documentId": document_id, "downloadUrl": public_url(request, f"/documents/{document_id}/file")}
