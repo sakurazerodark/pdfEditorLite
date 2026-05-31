@@ -46,11 +46,15 @@ const buildExportPayload = (tab) => ({
   }
 });
 
-const buildOcrPayload = (tab) => ({
+const buildOcrPayload = (tab, overrides = {}) => ({
   schemaVersion: 1,
   documentId: tab?.documentId || null,
   sourceBytesId: pdfState.currentPdfBytesId,
   pageCount: pdfState.numPages,
+  scope: overrides.scope || 'full',
+  pageNum: overrides.pageNum || null,
+  rectPdf: overrides.rectPdf || null,
+  rectViewport: overrides.rectViewport || null,
   edits: {
     annotations: cloneJson(pdfState.annotations)
   },
@@ -59,6 +63,23 @@ const buildOcrPayload = (tab) => ({
     output: 'searchable-pdf'
   }
 });
+
+const getOcrText = (payload) => (
+  payload?.text ||
+  payload?.resultText ||
+  payload?.ocrText ||
+  payload?.data?.text ||
+  payload?.result?.text ||
+  ''
+);
+
+const showOcrResult = (text) => {
+  const resultTextEl = document.getElementById('ocr-result-text');
+  if (resultTextEl) resultTextEl.value = text || '';
+
+  const resultModal = document.getElementById('ocr-result-modal');
+  if (resultModal) resultModal.style.display = 'block';
+};
 
 const normalizeDraftEdits = (draft) => ({
   annotations: draft?.edits?.annotations || draft?.annotations || [],
@@ -976,6 +997,17 @@ export const handleBoxMouseUp = async (e) => {
     }
     
     try {
+      const currentTab = getCurrentTab();
+      if (currentTab?.documentId && wrapper.__pdfViewport) {
+        try {
+          const text = await runRegionOcrWithBackend({ tab: currentTab, pageNum, left, top, width, height, wrapper });
+          showOcrResult(text);
+          return;
+        } catch (backendErr) {
+          console.warn('[OCR] Backend region OCR failed, falling back to client-side OCR:', backendErr);
+        }
+      }
+
       const tempCanvas = document.createElement('canvas');
       tempCanvas.width = width;
       tempCanvas.height = height;
@@ -1005,11 +1037,7 @@ export const handleBoxMouseUp = async (e) => {
       const text = ret.data.text;
       await worker.terminate();
       
-      const resultTextEl = document.getElementById('ocr-result-text');
-      if (resultTextEl) resultTextEl.value = text;
-      
-      const resultModal = document.getElementById('ocr-result-modal');
-      if (resultModal) resultModal.style.display = 'block';
+      showOcrResult(text);
     } catch (err) {
       console.error('OCR Error:', err);
       alert('OCR 失败: ' + err.message);
@@ -1073,6 +1101,7 @@ export const setupAnnotationLayer = (canvas, pageNum, viewport) => {
   let startX = 0, startY = 0;
   
   const wrapper = canvas.closest('.page-wrapper');
+  wrapper.__pdfViewport = viewport;
   const formOverlay = wrapper.querySelector('.form-overlay');
   
   // Re-draw existing annotations for this page by rendering them as DOM nodes
@@ -2577,6 +2606,42 @@ const fullOcrWithBackend = async (tab, progressText) => {
   tab.bytesId = resultPayload?.bytesId || resultPayload?.version || Date.now();
   await renderPdfFromBytes(newPdfBytes, tab.bytesId);
   if (window.saveHistoryState) window.saveHistoryState('Backend OCR');
+};
+
+const runRegionOcrWithBackend = async ({ tab, pageNum, left, top, width, height, wrapper }) => {
+  await ensureBackendDocument(tab);
+
+  const viewport = wrapper.__pdfViewport || (await pdfState.currentPdfDocument.getPage(pageNum)).getViewport({ scale: 1.5 });
+  const [pdfX1, pdfY1] = viewport.convertToPdfPoint(left, top);
+  const [pdfX2, pdfY2] = viewport.convertToPdfPoint(left + width, top + height);
+  const rectPdf = {
+    x1: Math.min(pdfX1, pdfX2),
+    y1: Math.min(pdfY1, pdfY2),
+    x2: Math.max(pdfX1, pdfX2),
+    y2: Math.max(pdfY1, pdfY2)
+  };
+
+  const jobPayload = await createOcrJob(tab.documentId, buildOcrPayload(tab, {
+    scope: 'region',
+    pageNum,
+    rectPdf,
+    rectViewport: {
+      x: left,
+      y: top,
+      width,
+      height,
+      viewportWidth: wrapper.clientWidth,
+      viewportHeight: wrapper.clientHeight,
+      scale: viewport.scale
+    }
+  }));
+  const jobId = jobPayload?.jobId || jobPayload?.id;
+  const resultPayload = jobId ? await waitForJob(jobId, { intervalMs: 1000, timeoutMs: 120000 }) : jobPayload;
+  const text = getOcrText(resultPayload);
+  if (!text) {
+    throw new Error('OCR completed without recognized text');
+  }
+  return text;
 };
 
 export const exportPdf = async () => {
