@@ -56,11 +56,12 @@
 </template>
 
 <script setup>
-import { ref, computed, markRaw, onMounted, onBeforeUnmount } from 'vue';
+import { ref, computed, onMounted, onBeforeUnmount } from 'vue';
 import { pdfState } from '../utils/pdfState.js';
-import { renderPdfFromBytes, exportPdf } from '../utils/pdfManager.js';
+import { renderPdfFromBytes, exportPdf, teardownPageObserver } from '../utils/pdfManager.js';
 import { performUndo, performRedo, canUndo, canRedo } from '../utils/historyManager.js';
 import { autoSaveCurrentFile } from '../utils/draftManager.js';
+import { clearCurrentPdfRuntime, releaseTabBytes } from '../utils/pdfRuntimeStore.js';
 
 const isDropdownOpen = ref(false);
 
@@ -121,7 +122,7 @@ const switchTab = async (id) => {
   if (pdfState.activeTabId) {
     const currentFile = pdfState.tabs.find(f => f.id === pdfState.activeTabId);
     if (currentFile && pdfState.currentPdfBytes) {
-      currentFile.bytes = markRaw(new Uint8Array(pdfState.currentPdfBytes));
+      currentFile.bytes = new Uint8Array(pdfState.currentPdfBytes);
       currentFile.annotations = JSON.parse(JSON.stringify(pdfState.annotations));
       currentFile.formFieldsData = JSON.parse(JSON.stringify(pdfState.formFieldsData));
       currentFile.editAreasData = JSON.parse(JSON.stringify(pdfState.editAreasData));
@@ -179,13 +180,14 @@ const closeTab = async (id) => {
     }
     
     pdfState.tabs.splice(index, 1);
+    releaseTabBytes(id);
     if (isActive) {
       if (pdfState.tabs.length > 0) {
         switchTab(pdfState.tabs[pdfState.tabs.length - 1].id);
       } else {
         pdfState.activeTabId = null;
-        pdfState.currentPdfBytes = null;
-        pdfState.currentPdfDocument = null;
+        clearCurrentPdfRuntime();
+        teardownPageObserver();
         pdfState.numPages = 0;
         pdfState.isSigned = false;
         const container = document.getElementById('pdf-container');

@@ -1,9 +1,13 @@
 import { reactive, shallowRef } from 'vue';
+import {
+  getCurrentPdfBytes,
+  setCurrentPdfBytes,
+  getCurrentPdfDocument,
+  setCurrentPdfDocument
+} from './pdfRuntimeStore.js';
 
-export const pdfState = reactive({
-  currentPdfBytes: null,
+const state = {
   currentPdfBytesId: null,
-  currentPdfDocument: null,
   annotations: [],
   formFieldsData: [],
   editAreasData: [],
@@ -15,7 +19,22 @@ export const pdfState = reactive({
   currentTool: 'pan',
   currentColor: '#ff3b30',
   currentBrushSize: 2
+};
+
+Object.defineProperties(state, {
+  currentPdfBytes: {
+    enumerable: false,
+    get: getCurrentPdfBytes,
+    set: setCurrentPdfBytes
+  },
+  currentPdfDocument: {
+    enumerable: false,
+    get: getCurrentPdfDocument,
+    set: setCurrentPdfDocument
+  }
 });
 
-// 使用 shallowRef 避免 Vue 对大型对象进行深度代理，引发性能问题
+export const pdfState = reactive(state);
+
+// Keep pdf-lib document outside deep Vue state.
 export const pdfDocRef = shallowRef(null);

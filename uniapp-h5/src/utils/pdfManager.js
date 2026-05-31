@@ -2,11 +2,20 @@ import * as pdfjsLib from 'pdfjs-dist';
 import { PDFDocument, PDFName, degrees, StandardFonts, rgb, BlendMode } from 'pdf-lib';
 import { pdfState, pdfDocRef } from './pdfState.js';
 import { markRaw } from 'vue';
+import { createPdfTab } from './pdfRuntimeStore.js';
 
 // 使用可靠的 CDN 加载 worker，避免本地路径和构建工具（Vite/Webpack）的解析兼容问题
 pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsLib.version}/pdf.worker.min.js`;
 
 let globalZIndexCounter = 100;
+let pageObserver = null;
+
+export const teardownPageObserver = () => {
+  if (pageObserver) {
+    pageObserver.disconnect();
+    pageObserver = null;
+  }
+};
 
 const createOcrWorker = async () => {
   const { createWorker } = await import('tesseract.js');
@@ -163,6 +172,42 @@ export const clearActiveState = (e) => {
   window.activeFieldId = null;
   document.querySelectorAll('.form-field-container').forEach(c => c.classList.remove('active'));
 };
+
+export const setupPageObserver = () => {
+  teardownPageObserver();
+
+  const scrollContainer = document.getElementById('pdf-scroll-container');
+  const pages = Array.from(document.querySelectorAll('.page-wrapper'));
+  if (!scrollContainer || pages.length === 0) {
+    pdfState.currentPage = 1;
+    return;
+  }
+
+  pageObserver = new IntersectionObserver((entries) => {
+    const visibleEntries = entries
+      .filter(entry => entry.isIntersecting)
+      .sort((a, b) => {
+        if (b.intersectionRatio !== a.intersectionRatio) {
+          return b.intersectionRatio - a.intersectionRatio;
+        }
+        return a.boundingClientRect.top - b.boundingClientRect.top;
+      });
+
+    const bestEntry = visibleEntries[0];
+    const pageNum = Number(bestEntry?.target?.dataset?.pageNum);
+    if (pageNum) {
+      pdfState.currentPage = pageNum;
+    }
+  }, {
+    root: scrollContainer,
+    threshold: [0.05, 0.25, 0.5, 0.75]
+  });
+
+  pages.forEach(page => pageObserver.observe(page));
+};
+
+window.setupPageObserver = setupPageObserver;
+
 if (typeof document !== 'undefined') {
   document.addEventListener('mousedown', clearActiveState);
   document.addEventListener('touchstart', clearActiveState, { passive: true });
@@ -1514,7 +1559,7 @@ export const rotatePage = async () => {
     }
   });
   
-  if (window.saveHistoryState) window.saveHistoryState();
+  if (window.saveHistoryState) window.saveHistoryState('Rotate Page');
 };
 
 export const cropPage = async () => {
@@ -1619,6 +1664,18 @@ export const confirmReorderPage = async () => {
     const newDoc = await PDFDocument.create();
     const copiedPages = await newDoc.copyPages(pdfDocRef.value, newOrder);
     copiedPages.forEach(page => newDoc.addPage(page));
+
+    const pageMap = new Map(newOrder.map((oldIndex, newIndex) => [oldIndex + 1, newIndex + 1]));
+    const remapPageData = (items) => (items || [])
+      .map(item => ({
+        ...item,
+        pageNum: pageMap.get(item.pageNum)
+      }))
+      .filter(item => Number.isInteger(item.pageNum));
+
+    pdfState.annotations = remapPageData(pdfState.annotations);
+    pdfState.formFieldsData = remapPageData(pdfState.formFieldsData);
+    pdfState.editAreasData = remapPageData(pdfState.editAreasData);
     
     pdfDocRef.value = newDoc;
     await updateAndRender();
@@ -1788,14 +1845,14 @@ export const confirmSplitPage = async () => {
     const newPdfBytes = await newDoc.save();
     
     const id = `file_${Date.now()}`;
-    pdfState.tabs.push({
+    pdfState.tabs.push(createPdfTab({
       id,
       name: `拆分文件_${startPage}-${splitEnd}.pdf`,
-      bytes: markRaw(newPdfBytes),
+      bytes: newPdfBytes,
       annotations: newAnnotations,
       formFieldsData: newFormFields,
       editAreasData: newEditAreas
-    });
+    }));
     
     pdfState.activeTabId = id;
     await renderPdfFromBytes(newPdfBytes);
@@ -1967,6 +2024,11 @@ export const editDelete = () => {
   if (window.activeFieldId) {
     const idx = pdfState.formFieldsData.findIndex(f => f.id === window.activeFieldId);
     if (idx !== -1) pdfState.formFieldsData.splice(idx, 1);
+
+    const areaIdx = pdfState.editAreasData.findIndex(a => a.id === window.activeFieldId);
+    if (areaIdx !== -1) pdfState.editAreasData.splice(areaIdx, 1);
+    const mask = document.getElementById(`mask_${window.activeFieldId}`);
+    if (mask) mask.remove();
     
     const container = document.getElementById(`container_${window.activeFieldId}`);
     if (container) container.remove();
@@ -2503,15 +2565,7 @@ export const exportPdf = async () => {
     console.log('[Export] All annotations and forms applied, saving PDF bytes...');
     const pdfBytes = await pdfDoc.save();
     
-    console.log('[Export] PDF saved. Converting to Base64...');
-    let binary = '';
-    const len = pdfBytes.byteLength;
-    for (let i = 0; i < len; i++) {
-      binary += String.fromCharCode(pdfBytes[i]);
-    }
-    const exportedBase64 = window.btoa(binary);
-    
-    console.log('[Export] Base64 conversion complete. Checking environment...');
+    console.log('[Export] PDF saved. Checking environment...');
     
     try {
       if (window.showSaveFilePicker) {

@@ -1,5 +1,5 @@
 <script setup>
-import { onMounted, onBeforeUnmount, ref, watch, markRaw } from 'vue'
+import { onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import TopBar from './components/TopBar.vue'
 import ToolPanel from './components/ToolPanel.vue'
 import PdfCanvas from './components/PdfCanvas.vue'
@@ -8,7 +8,7 @@ import ConfirmModal from './components/ConfirmModal.vue'
 import DraftModal from './components/DraftModal.vue'
 import {
   confirmInsertPage, confirmDeletePage, confirmSplitPage,
-  confirmReorderPage, saveFormProp, saveEditProp, renderPdfFromBytes
+  confirmReorderPage, saveFormProp, saveEditProp
 } from './utils/pdfManager.js'
 import { pdfState } from './utils/pdfState.js'
 import { autoSaveCurrentFile } from './utils/draftManager.js'
@@ -24,58 +24,6 @@ watch(() => pdfState.isSigned, (newVal) => {
   }
 }, { immediate: true });
 
-const chunksMap = new Map();
-
-const handleChunk = (message) => {
-  const { fileId, fileName, chunkIndex, totalChunks, data } = message;
-  
-  if (!chunksMap.has(fileId)) {
-    chunksMap.set(fileId, new Array(totalChunks));
-  }
-  
-  const chunks = chunksMap.get(fileId);
-  chunks[chunkIndex] = data;
-  
-  const overlay = document.getElementById('upload-overlay');
-  if (overlay) overlay.classList.add('hidden');
-  
-  const loadingEl = document.getElementById('loading');
-  if (loadingEl) {
-    loadingEl.style.display = 'block';
-    loadingEl.innerText = `接收文件中... ${Math.round((chunks.filter(Boolean).length / totalChunks) * 100)}%`;
-  }
-  
-  if (chunks.filter(Boolean).length === totalChunks) {
-    const fullBase64 = chunks.join('');
-    if (loadingEl) loadingEl.innerText = '文件接收完成，准备渲染...';
-    
-    const binaryString = window.atob(fullBase64);
-    const bytes = new Uint8Array(binaryString.length);
-    for (let i = 0; i < binaryString.length; i++) {
-      bytes[i] = binaryString.charCodeAt(i);
-    }
-    
-    const name = fileName || `Document_${Math.floor(Math.random()*1000)}.pdf`;
-    
-    const id = `file_${Date.now()}`;
-    pdfState.tabs.push({
-      id,
-      name,
-      bytes: markRaw(bytes),
-      annotations: [],
-      formFieldsData: [],
-      editAreasData: []
-    });
-    pdfState.activeTabId = id;
-    
-    renderPdfFromBytes(bytes).then(() => {
-      if (loadingEl) loadingEl.style.display = 'none';
-    });
-    
-    chunksMap.delete(fileId);
-  }
-};
-
 const handleHashChange = () => {
   if (window.location.hash === '#drafts') {
     isDraftModalVisible.value = true;
@@ -89,7 +37,9 @@ const handleHashChange = () => {
   try {
     const message = JSON.parse(decodeURIComponent(hash));
     if (message.type === 'pdf_data_chunk') {
-      handleChunk(message);
+      console.warn('[H5] Ignored PDF data passed through URL hash. Upload the file first and pass a fileId or signed URL instead.');
+      if (window.showToast) window.showToast('不支持通过 URL 传输 PDF，请先上传文件后再打开编辑器');
+      window.location.hash = '';
     }
   } catch (e) {
     console.error('Failed to parse hash data', e);

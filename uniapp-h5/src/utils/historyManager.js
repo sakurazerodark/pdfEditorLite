@@ -33,13 +33,21 @@ export const saveHistoryState = (reason = '') => {
     file.history = file.history.slice(0, file.historyIndex + 1);
   }
   
+  const isInitialState = file.history.length === 0;
+  const isStructuralChange = reason && reason.trim().length > 0;
   const state = {
-    bytes: markRaw(new Uint8Array(pdfState.currentPdfBytes)),
     bytesId: pdfState.currentPdfBytesId,
     annotations: JSON.parse(JSON.stringify(pdfState.annotations)),
     formFieldsData: JSON.parse(JSON.stringify(pdfState.formFieldsData)),
     editAreasData: JSON.parse(JSON.stringify(pdfState.editAreasData))
   };
+  if ((isInitialState || isStructuralChange) && pdfState.currentPdfBytes) {
+    Object.defineProperty(state, 'bytes', {
+      configurable: true,
+      enumerable: false,
+      value: markRaw(new Uint8Array(pdfState.currentPdfBytes))
+    });
+  }
   
   file.history.push(state);
   
@@ -76,7 +84,9 @@ export const performRedo = async () => {
 export const restoreHistoryState = async (state) => {
   const currentFile = pdfState.tabs.find(f => f.id === pdfState.activeTabId);
   if (currentFile) {
-    currentFile.bytes = markRaw(new Uint8Array(state.bytes));
+    if (state.bytes) {
+      currentFile.bytes = new Uint8Array(state.bytes);
+    }
     currentFile.bytesId = state.bytesId;
     currentFile.annotations = JSON.parse(JSON.stringify(state.annotations));
     currentFile.formFieldsData = JSON.parse(JSON.stringify(state.formFieldsData));
@@ -91,7 +101,7 @@ export const restoreHistoryState = async (state) => {
   if (pdfState.currentPdfBytesId && pdfState.currentPdfBytesId === state.bytesId) {
     // Lightweight UI update (no structural change to PDF bytes)
     redrawAllOverlays();
-  } else {
+  } else if (state.bytes) {
     // Heavy update (structural change to PDF bytes)
     try {
       const loadingEl = document.getElementById('loading');
@@ -104,5 +114,7 @@ export const restoreHistoryState = async (state) => {
     } catch (err) {
       console.error('Error restoring state:', err);
     }
+  } else {
+    redrawAllOverlays();
   }
 };

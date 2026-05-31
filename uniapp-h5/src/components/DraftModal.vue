@@ -39,6 +39,7 @@ import { ref, onMounted, watch } from 'vue';
 import { getDraftsList, deleteDraft, getDraft } from '../utils/draftManager.js';
 import { pdfState } from '../utils/pdfState.js';
 import { renderPdfFromBytes } from '../utils/pdfManager.js';
+import { createPdfTab, bindTabBytes } from '../utils/pdfRuntimeStore.js';
 
 const props = defineProps({
   isVisible: Boolean
@@ -114,6 +115,7 @@ const handleRestore = async (id) => {
     
     if (tabExists) {
       // Update existing tab with draft data
+      bindTabBytes(tabExists, draft.bytes);
       tabExists.bytes = draft.bytes;
       tabExists.bytesId = Date.now().toString();
       tabExists.annotations = draft.annotations || [];
@@ -121,7 +123,7 @@ const handleRestore = async (id) => {
       tabExists.editAreasData = draft.editAreasData || [];
     } else {
       // Push as new tab
-      pdfState.tabs.push({
+      pdfState.tabs.push(createPdfTab({
         id: draft.id,
         name: draft.name,
         bytes: draft.bytes,
@@ -129,7 +131,7 @@ const handleRestore = async (id) => {
         annotations: draft.annotations || [],
         formFieldsData: draft.formFieldsData || [],
         editAreasData: draft.editAreasData || []
-      });
+      }));
     }
     
     pdfState.activeTabId = draft.id;

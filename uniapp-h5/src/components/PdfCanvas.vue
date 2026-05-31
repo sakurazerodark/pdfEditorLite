@@ -53,9 +53,10 @@
 </template>
 
 <script setup>
-import { ref, markRaw, onMounted, onBeforeUnmount } from 'vue';
+import { ref, onMounted, onBeforeUnmount } from 'vue';
 import { pdfState } from '../utils/pdfState.js';
 import { renderPdfFromBytes, handleBoxMouseDown, handleBoxMouseMove, handleBoxMouseUp, handleMergeFileSelect } from '../utils/pdfManager.js';
+import { createPdfTab } from '../utils/pdfRuntimeStore.js';
 
 const zoom = ref(1.0);
 const wrapperWidth = ref(0);
@@ -97,21 +98,21 @@ const processFile = (file) => {
       if (pdfState.activeTabId) {
         const currentFile = pdfState.tabs.find(f => f.id === pdfState.activeTabId);
         if (currentFile && pdfState.currentPdfBytes) {
-          currentFile.bytes = markRaw(new Uint8Array(pdfState.currentPdfBytes));
+          currentFile.bytes = new Uint8Array(pdfState.currentPdfBytes);
           currentFile.annotations = JSON.parse(JSON.stringify(pdfState.annotations));
           currentFile.formFieldsData = JSON.parse(JSON.stringify(pdfState.formFieldsData));
           currentFile.editAreasData = JSON.parse(JSON.stringify(pdfState.editAreasData));
         }
       }
 
-      pdfState.tabs.push({
+      pdfState.tabs.push(createPdfTab({
         id,
         name: file.name,
-        bytes: markRaw(bytes),
+        bytes,
         annotations: [],
         formFieldsData: [],
         editAreasData: []
-      });
+      }));
       pdfState.activeTabId = id;
       
       await renderPdfFromBytes(bytes);
