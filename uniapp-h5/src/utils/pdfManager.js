@@ -8,8 +8,10 @@ import {
   fetchPdfBytes,
   getDocument,
   getDocumentDownload,
+  getDocumentId,
   getDownloadUrl,
   getReadableUrl,
+  uploadDocument,
   waitForJob
 } from './backendApi.js';
 
@@ -2455,6 +2457,18 @@ const exportPdfWithBackend = async (tab) => {
   const exportBtn = document.getElementById('export-btn');
   if (exportBtn) exportBtn.innerText = '后端导出中...';
 
+  if (!tab.documentId) {
+    if (exportBtn) exportBtn.innerText = '上传中...';
+    const uploadResult = await uploadDocument(pdfState.currentPdfBytes, tab.name || 'document.pdf');
+    const documentId = getDocumentId(uploadResult);
+    if (!documentId) {
+      throw new Error('Upload response missing document id');
+    }
+    tab.documentId = documentId;
+    tab.bytesId = uploadResult?.bytesId || uploadResult?.version || tab.bytesId;
+    pdfState.currentPdfBytesId = tab.bytesId || pdfState.currentPdfBytesId;
+  }
+
   const jobPayload = await createExportJob(tab.documentId, buildExportPayload(tab));
   const jobId = jobPayload?.jobId || jobPayload?.id;
 
@@ -2492,7 +2506,7 @@ export const exportPdf = async () => {
     
     // 把 annotations 应用到 pdf-lib
     const currentTab = getCurrentTab();
-    if (currentTab?.documentId) {
+    if (currentTab) {
       await exportPdfWithBackend(currentTab);
       if (window.showToast) window.showToast('后端导出任务已完成');
       return;

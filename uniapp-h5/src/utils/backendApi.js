@@ -25,6 +25,26 @@ export const fetchPdfBytes = async (url) => {
   return new Uint8Array(await response.arrayBuffer());
 };
 
+export const getDocumentId = (document) => (
+  document?.id ||
+  document?.documentId ||
+  document?.fileId ||
+  null
+);
+
+export const uploadDocument = async (bytes, fileName = 'document.pdf') => {
+  const formData = new FormData();
+  const blob = bytes instanceof Blob ? bytes : new Blob([bytes], { type: 'application/pdf' });
+  formData.append('file', blob, fileName);
+  formData.append('fileName', fileName);
+
+  const response = await fetch(toUrl('/documents'), {
+    method: 'POST',
+    body: formData
+  });
+  return parseJsonResponse(response);
+};
+
 export const saveDocumentDraft = async (documentId, draft) => {
   const response = await fetch(toUrl(`/documents/${encodeURIComponent(documentId)}/draft`), {
     method: 'POST',
