@@ -1,5 +1,5 @@
 import { pdfState } from './pdfState.js';
-import { saveDocumentDraft } from './backendApi.js';
+import { deleteDocumentDraft, getDocumentDraft, saveDocumentDraft } from './backendApi.js';
 
 const DB_NAME = 'PdfDraftDB';
 const DB_VERSION = 1;
@@ -90,6 +90,54 @@ export const deleteDraft = async (id) => {
     request.onsuccess = () => resolve();
     request.onerror = () => reject(request.error);
   });
+};
+
+const getActiveDocumentTab = () => {
+  if (!pdfState.activeTabId) return null;
+  const tab = pdfState.tabs.find(f => f.id === pdfState.activeTabId);
+  return tab?.documentId ? tab : null;
+};
+
+const normalizeDraftTimestamp = (draft) => {
+  if (typeof draft?.timestamp === 'number') return draft.timestamp;
+  const parsed = Date.parse(draft?.updatedAt || '');
+  return Number.isNaN(parsed) ? Date.now() : parsed;
+};
+
+export const getActiveBackendDraft = async () => {
+  const tab = getActiveDocumentTab();
+  if (!tab) return null;
+
+  const draft = await getDocumentDraft(tab.documentId);
+  if (!draft) return null;
+
+  return {
+    id: `backend:${tab.documentId}`,
+    name: draft.name || tab.name || 'Backend draft',
+    timestamp: normalizeDraftTimestamp(draft),
+    size: 0,
+    source: 'backend',
+    documentId: tab.documentId
+  };
+};
+
+export const getDraftByListItem = async (listItemOrId) => {
+  const id = typeof listItemOrId === 'string' ? listItemOrId : listItemOrId?.id;
+  if (id?.startsWith('backend:')) {
+    const documentId = id.slice('backend:'.length);
+    const draft = await getDocumentDraft(documentId);
+    return draft ? { ...draft, source: 'backend', documentId } : null;
+  }
+  return getDraft(id);
+};
+
+export const deleteDraftByListItem = async (listItemOrId) => {
+  const id = typeof listItemOrId === 'string' ? listItemOrId : listItemOrId?.id;
+  if (id?.startsWith('backend:')) {
+    await deleteDocumentDraft(id.slice('backend:'.length));
+    return;
+  }
+  await deleteDraft(id);
 };
 
 const cloneJson = (value) => JSON.parse(JSON.stringify(value || []));

@@ -79,6 +79,20 @@ def load_document_metadata(document_id: str) -> dict[str, Any]:
     return metadata
 
 
+def summarize_draft(document_id: str, draft: dict[str, Any]) -> dict[str, Any]:
+    edits = draft.get("edits") if isinstance(draft.get("edits"), dict) else {}
+    return {
+        "id": document_id,
+        "documentId": document_id,
+        "schemaVersion": draft.get("schemaVersion"),
+        "updatedAt": draft.get("updatedAt"),
+        "hasDraft": True,
+        "annotationCount": len(edits.get("annotations") or draft.get("annotations") or []),
+        "formFieldCount": len(edits.get("formFields") or draft.get("formFieldsData") or []),
+        "editAreaCount": len(edits.get("editAreas") or draft.get("editAreasData") or []),
+    }
+
+
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
@@ -146,6 +160,30 @@ def save_draft(document_id: str, payload: JsonPayload) -> dict[str, Any]:
 def get_draft(document_id: str) -> dict[str, Any]:
     load_document_metadata(document_id)
     return read_json(draft_path(document_id))
+
+
+@app.delete("/documents/{document_id}/draft")
+def delete_draft(document_id: str) -> dict[str, Any]:
+    load_document_metadata(document_id)
+    path = draft_path(document_id)
+    if path.exists():
+        path.unlink()
+    return {"documentId": document_id, "status": "deleted"}
+
+
+@app.get("/documents/{document_id}/drafts")
+def list_document_drafts(document_id: str) -> dict[str, Any]:
+    load_document_metadata(document_id)
+    path = draft_path(document_id)
+    if not path.exists():
+        return {"documentId": document_id, "drafts": [], "hasDraft": False}
+
+    draft = read_json(path)
+    return {
+        "documentId": document_id,
+        "drafts": [summarize_draft(document_id, draft)],
+        "hasDraft": True,
+    }
 
 
 def create_completed_job(request: Request, document_id: str, kind: str, payload: dict[str, Any]) -> dict[str, Any]:

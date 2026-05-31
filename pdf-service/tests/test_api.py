@@ -85,6 +85,46 @@ def test_draft_lifecycle(client):
     assert body["documentId"] == document_id
     assert body["edits"]["annotations"][0]["pageNum"] == 1
 
+    list_response = client.get(f"/documents/{document_id}/drafts")
+    assert list_response.status_code == 200
+    list_body = list_response.json()
+    assert list_body["documentId"] == document_id
+    assert list_body["hasDraft"] is True
+    assert list_body["drafts"][0]["id"] == document_id
+    assert list_body["drafts"][0]["annotationCount"] == 1
+    assert list_body["drafts"][0]["formFieldCount"] == 0
+
+
+def test_draft_summary_empty_for_document_without_draft(client):
+    document_id = upload_pdf(client)["documentId"]
+
+    response = client.get(f"/documents/{document_id}/drafts")
+    assert response.status_code == 200
+    assert response.json() == {"documentId": document_id, "drafts": [], "hasDraft": False}
+
+
+def test_delete_draft_is_idempotent(client):
+    document_id = upload_pdf(client)["documentId"]
+    draft = {"schemaVersion": 1, "edits": {"annotations": [{"pageNum": 1}]}}
+
+    save_response = client.post(f"/documents/{document_id}/draft", json=draft)
+    assert save_response.status_code == 200
+
+    delete_response = client.delete(f"/documents/{document_id}/draft")
+    assert delete_response.status_code == 200
+    assert delete_response.json() == {"documentId": document_id, "status": "deleted"}
+
+    get_response = client.get(f"/documents/{document_id}/draft")
+    assert get_response.status_code == 404
+
+    list_response = client.get(f"/documents/{document_id}/drafts")
+    assert list_response.status_code == 200
+    assert list_response.json()["drafts"] == []
+
+    second_delete_response = client.delete(f"/documents/{document_id}/draft")
+    assert second_delete_response.status_code == 200
+    assert second_delete_response.json()["status"] == "deleted"
+
 
 def test_export_job_and_download_url(client):
     document_id = upload_pdf(client)["documentId"]

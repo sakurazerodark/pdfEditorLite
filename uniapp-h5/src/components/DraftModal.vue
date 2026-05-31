@@ -36,9 +36,14 @@
 
 <script setup>
 import { ref, onMounted, watch } from 'vue';
-import { getDraftsList, deleteDraft, getDraft } from '../utils/draftManager.js';
+import {
+  deleteDraftByListItem,
+  getActiveBackendDraft,
+  getDraftByListItem,
+  getDraftsList
+} from '../utils/draftManager.js';
 import { pdfState } from '../utils/pdfState.js';
-import { renderPdfFromBytes } from '../utils/pdfManager.js';
+import { redrawAllOverlays, renderPdfFromBytes } from '../utils/pdfManager.js';
 import { createPdfTab, bindTabBytes } from '../utils/pdfRuntimeStore.js';
 
 const props = defineProps({
@@ -53,7 +58,12 @@ const loading = ref(false);
 const fetchDrafts = async () => {
   loading.value = true;
   try {
-    drafts.value = await getDraftsList();
+    const localDrafts = await getDraftsList();
+    const backendDraft = await getActiveBackendDraft().catch((err) => {
+      console.warn('Failed to fetch backend draft', err);
+      return null;
+    });
+    drafts.value = backendDraft ? [backendDraft, ...localDrafts] : localDrafts;
   } catch (err) {
     console.error('Failed to fetch drafts', err);
   } finally {
@@ -84,6 +94,32 @@ const close = () => {
   emit('close');
 };
 
+const getDraftListItem = (id) => drafts.value.find(draft => draft.id === id) || id;
+
+const cloneJson = (value) => JSON.parse(JSON.stringify(value || []));
+
+const normalizeDraftEdits = (draft) => ({
+  annotations: draft?.edits?.annotations || draft?.annotations || [],
+  formFieldsData: draft?.edits?.formFields || draft?.formFieldsData || [],
+  editAreasData: draft?.edits?.editAreas || draft?.editAreasData || []
+});
+
+const restoreBackendDraft = async (draft) => {
+  const currentTab = pdfState.tabs.find(tab => tab.id === pdfState.activeTabId);
+  if (!currentTab || currentTab.documentId !== draft.documentId) {
+    throw new Error('Backend draft can only be restored for the active document');
+  }
+
+  const edits = normalizeDraftEdits(draft);
+  currentTab.annotations = cloneJson(edits.annotations);
+  currentTab.formFieldsData = cloneJson(edits.formFieldsData);
+  currentTab.editAreasData = cloneJson(edits.editAreasData);
+  pdfState.annotations = cloneJson(edits.annotations);
+  pdfState.formFieldsData = cloneJson(edits.formFieldsData);
+  pdfState.editAreasData = cloneJson(edits.editAreasData);
+  redrawAllOverlays();
+};
+
 const handleDelete = async (id) => {
   const isConfirmed = window.showConfirm ? await window.showConfirm({
     title: '删除草稿',
@@ -94,7 +130,7 @@ const handleDelete = async (id) => {
   
   if (!isConfirmed) return;
   
-  await deleteDraft(id);
+  await deleteDraftByListItem(getDraftListItem(id));
   if (window.showToast) window.showToast('草稿已删除');
   await fetchDrafts();
 };
@@ -107,8 +143,15 @@ const handleRestore = async (id) => {
   }
   
   try {
-    const draft = await getDraft(id);
+    const draft = await getDraftByListItem(getDraftListItem(id));
     if (!draft) throw new Error('Draft not found');
+
+    if (draft.source === 'backend') {
+      await restoreBackendDraft(draft);
+      if (window.showToast) window.showToast('草稿恢复成功');
+      close();
+      return;
+    }
     
     // Check if already opened
     let tabExists = pdfState.tabs.find(t => t.id === draft.id);
