@@ -7,7 +7,7 @@ import Toast from './components/Toast.vue'
 import ConfirmModal from './components/ConfirmModal.vue'
 import DraftModal from './components/DraftModal.vue'
 import {
-  confirmInsertPage, confirmDeletePage, confirmSplitPage,
+  confirmInsertPage, confirmDeletePage, confirmSplitPage, openBackendDocument,
   confirmReorderPage, saveFormProp, saveEditProp
 } from './utils/pdfManager.js'
 import { pdfState } from './utils/pdfState.js'
@@ -48,6 +48,10 @@ const handleHashChange = () => {
 
 onMounted(() => {
   window.addEventListener('hashchange', handleHashChange);
+  const documentId = new URLSearchParams(window.location.search).get('documentId');
+  if (documentId) {
+    openBackendDocument(documentId);
+  }
 
   // Start auto-save timer (every 5 minutes = 300,000 ms)
   autoSaveTimer = setInterval(() => {

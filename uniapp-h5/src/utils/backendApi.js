@@ -1,0 +1,90 @@
+const API_BASE_URL = import.meta.env.VITE_PDF_API_BASE_URL || 'http://localhost:8000';
+
+const toUrl = (path) => `${API_BASE_URL}${path}`;
+
+const parseJsonResponse = async (response) => {
+  const text = await response.text();
+  const data = text ? JSON.parse(text) : null;
+  if (!response.ok) {
+    const message = data?.message || data?.detail || response.statusText;
+    throw new Error(message);
+  }
+  return data;
+};
+
+export const getDocument = async (documentId) => {
+  const response = await fetch(toUrl(`/documents/${encodeURIComponent(documentId)}`));
+  return parseJsonResponse(response);
+};
+
+export const fetchPdfBytes = async (url) => {
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(response.statusText || 'Failed to fetch PDF bytes');
+  }
+  return new Uint8Array(await response.arrayBuffer());
+};
+
+export const saveDocumentDraft = async (documentId, draft) => {
+  const response = await fetch(toUrl(`/documents/${encodeURIComponent(documentId)}/draft`), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(draft)
+  });
+  return parseJsonResponse(response);
+};
+
+export const createExportJob = async (documentId, draft) => {
+  const response = await fetch(toUrl(`/documents/${encodeURIComponent(documentId)}/export`), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(draft)
+  });
+  return parseJsonResponse(response);
+};
+
+export const getJob = async (jobId) => {
+  const response = await fetch(toUrl(`/jobs/${encodeURIComponent(jobId)}`));
+  return parseJsonResponse(response);
+};
+
+export const getDocumentDownload = async (documentId) => {
+  const response = await fetch(toUrl(`/documents/${encodeURIComponent(documentId)}/download`));
+  return parseJsonResponse(response);
+};
+
+export const waitForJob = async (jobId, { intervalMs = 1000, timeoutMs = 120000 } = {}) => {
+  const startedAt = Date.now();
+
+  while (Date.now() - startedAt < timeoutMs) {
+    const job = await getJob(jobId);
+    const status = String(job?.status || '').toLowerCase();
+
+    if (['succeeded', 'success', 'completed', 'done'].includes(status)) {
+      return job;
+    }
+    if (['failed', 'error', 'cancelled', 'canceled'].includes(status)) {
+      throw new Error(job?.message || job?.error || 'Export job failed');
+    }
+
+    await new Promise(resolve => setTimeout(resolve, intervalMs));
+  }
+
+  throw new Error('Export job timed out');
+};
+
+export const getReadableUrl = (document) => (
+  document?.readUrl ||
+  document?.signedReadUrl ||
+  document?.url ||
+  document?.downloadUrl ||
+  document?.fileUrl ||
+  null
+);
+
+export const getDownloadUrl = (payload) => (
+  payload?.downloadUrl ||
+  payload?.url ||
+  payload?.signedDownloadUrl ||
+  null
+);

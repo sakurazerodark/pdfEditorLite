@@ -3,12 +3,63 @@ import { PDFDocument, PDFName, degrees, StandardFonts, rgb, BlendMode } from 'pd
 import { pdfState, pdfDocRef } from './pdfState.js';
 import { markRaw } from 'vue';
 import { createPdfTab } from './pdfRuntimeStore.js';
+import {
+  createExportJob,
+  fetchPdfBytes,
+  getDocument,
+  getDocumentDownload,
+  getDownloadUrl,
+  getReadableUrl,
+  waitForJob
+} from './backendApi.js';
 
 // 使用可靠的 CDN 加载 worker，避免本地路径和构建工具（Vite/Webpack）的解析兼容问题
 pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsLib.version}/pdf.worker.min.js`;
 
 let globalZIndexCounter = 100;
 let pageObserver = null;
+
+const cloneJson = (value) => JSON.parse(JSON.stringify(value || []));
+
+const getCurrentTab = () => pdfState.tabs.find(f => f.id === pdfState.activeTabId) || null;
+
+const buildExportPayload = (tab) => ({
+  schemaVersion: 1,
+  documentId: tab?.documentId || null,
+  sourceBytesId: pdfState.currentPdfBytesId,
+  pageCount: pdfState.numPages,
+  edits: {
+    annotations: cloneJson(pdfState.annotations),
+    formFields: cloneJson(pdfState.formFieldsData),
+    editAreas: cloneJson(pdfState.editAreasData)
+  },
+  options: {
+    flatten: true,
+    preserveForms: false
+  }
+});
+
+const triggerDownload = (url, filename = 'exported_document.pdf') => {
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+};
+
+const notifyMiniProgramDownload = (url) => {
+  const message = { action: 'download', url };
+  if (window.wx?.miniProgram?.postMessage) {
+    window.wx.miniProgram.postMessage({ data: message });
+    return true;
+  }
+  if (window.parent && window.parent !== window) {
+    window.parent.postMessage(message, '*');
+    return true;
+  }
+  return false;
+};
 
 export const teardownPageObserver = () => {
   if (pageObserver) {
@@ -1290,6 +1341,46 @@ export const updateAndRender = async () => {
   }
 };
 
+export const openBackendDocument = async (documentId) => {
+  if (!documentId) return;
+
+  const loadingEl = document.getElementById('loading');
+  try {
+    if (loadingEl) {
+      loadingEl.innerText = '正在加载后端文档...';
+      loadingEl.style.display = 'block';
+    }
+
+    const documentMeta = await getDocument(documentId);
+    const readUrl = getReadableUrl(documentMeta);
+    if (!readUrl) {
+      throw new Error('Document metadata does not include a readable URL');
+    }
+
+    const bytes = await fetchPdfBytes(readUrl);
+    const id = `document_${documentId}`;
+
+    pdfState.tabs.push(createPdfTab({
+      id,
+      name: documentMeta?.name || documentMeta?.fileName || `Document_${documentId}.pdf`,
+      bytes,
+      bytesId: documentMeta?.bytesId || documentMeta?.version || Date.now(),
+      documentId,
+      annotations: [],
+      formFieldsData: [],
+      editAreasData: []
+    }));
+    pdfState.activeTabId = id;
+
+    await renderPdfFromBytes(bytes, documentMeta?.bytesId || documentMeta?.version || Date.now());
+  } catch (err) {
+    console.error('[Document] Failed to open backend document:', err);
+    if (window.showToast) window.showToast('后端文档加载失败: ' + err.message);
+  } finally {
+    if (loadingEl) loadingEl.style.display = 'none';
+  }
+};
+
 export const renderPdfFromBase64 = async (base64Data) => {
   const binaryString = window.atob(base64Data);
   const bytes = new Uint8Array(binaryString.length);
@@ -2250,6 +2341,32 @@ export const hexToPdfRgb = (hex) => {
   ) : undefined;
 };
 
+const exportPdfWithBackend = async (tab) => {
+  const exportBtn = document.getElementById('export-btn');
+  if (exportBtn) exportBtn.innerText = '后端导出中...';
+
+  const jobPayload = await createExportJob(tab.documentId, buildExportPayload(tab));
+  const jobId = jobPayload?.jobId || jobPayload?.id;
+
+  let downloadPayload = jobPayload;
+  if (jobId) {
+    downloadPayload = await waitForJob(jobId);
+  }
+
+  const exportedDocumentId = downloadPayload?.documentId || downloadPayload?.exportedDocumentId || tab.documentId;
+  let downloadUrl = getDownloadUrl(downloadPayload);
+  if (!downloadUrl && exportedDocumentId) {
+    downloadUrl = getDownloadUrl(await getDocumentDownload(exportedDocumentId));
+  }
+  if (!downloadUrl) {
+    throw new Error('Export completed without a download URL');
+  }
+
+  if (!notifyMiniProgramDownload(downloadUrl)) {
+    triggerDownload(downloadUrl, downloadPayload?.filename || 'exported_document.pdf');
+  }
+};
+
 export const exportPdf = async () => {
   console.log('[Export] Export button clicked');
   
@@ -2264,6 +2381,13 @@ export const exportPdf = async () => {
     if (exportBtn) exportBtn.innerText = '导出中...';
     
     // 把 annotations 应用到 pdf-lib
+    const currentTab = getCurrentTab();
+    if (currentTab?.documentId) {
+      await exportPdfWithBackend(currentTab);
+      if (window.showToast) window.showToast('后端导出任务已完成');
+      return;
+    }
+
     console.log('[Export] Loading PDF into pdf-lib...');
     const pdfDoc = await PDFDocument.load(pdfState.currentPdfBytes, { ignoreEncryption: true });
     const pages = pdfDoc.getPages();
