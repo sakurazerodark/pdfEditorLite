@@ -1,4 +1,5 @@
 import { pdfState } from './pdfState.js';
+import { saveDocumentDraft } from './backendApi.js';
 
 const DB_NAME = 'PdfDraftDB';
 const DB_VERSION = 1;
@@ -91,23 +92,76 @@ export const deleteDraft = async (id) => {
   });
 };
 
+const cloneJson = (value) => JSON.parse(JSON.stringify(value || []));
+
+const buildStructuredDraft = ({
+  id,
+  name,
+  documentId = null,
+  bytesId = null,
+  annotations = [],
+  formFieldsData = [],
+  editAreasData = []
+}) => ({
+  schemaVersion: 1,
+  id,
+  name,
+  documentId,
+  sourceBytesId: bytesId,
+  timestamp: Date.now(),
+  edits: {
+    annotations: cloneJson(annotations),
+    formFields: cloneJson(formFieldsData),
+    editAreas: cloneJson(editAreasData)
+  }
+});
+
+export const saveDraftForTab = async (tab, {
+  bytes = null,
+  annotations = [],
+  formFieldsData = [],
+  editAreasData = []
+} = {}) => {
+  if (!tab) return;
+
+  const structuredDraft = buildStructuredDraft({
+    id: tab.id,
+    name: tab.name,
+    documentId: tab.documentId,
+    bytesId: tab.bytesId,
+    annotations,
+    formFieldsData,
+    editAreasData
+  });
+
+  if (tab.documentId) {
+    await saveDocumentDraft(tab.documentId, structuredDraft);
+    return;
+  }
+
+  await saveDraft({
+    id: tab.id,
+    name: tab.name,
+    timestamp: structuredDraft.timestamp,
+    bytes: bytes ? new Uint8Array(bytes) : null,
+    annotations: structuredDraft.edits.annotations,
+    formFieldsData: structuredDraft.edits.formFields,
+    editAreasData: structuredDraft.edits.editAreas
+  });
+};
+
 export const autoSaveCurrentFile = async () => {
   if (!pdfState.activeTabId || !pdfState.currentPdfBytes) return;
   const currentFile = pdfState.tabs.find(f => f.id === pdfState.activeTabId);
   if (!currentFile) return;
 
-  const draft = {
-    id: currentFile.id,
-    name: currentFile.name,
-    timestamp: Date.now(),
-    bytes: new Uint8Array(pdfState.currentPdfBytes),
-    annotations: JSON.parse(JSON.stringify(pdfState.annotations || [])),
-    formFieldsData: JSON.parse(JSON.stringify(pdfState.formFieldsData || [])),
-    editAreasData: JSON.parse(JSON.stringify(pdfState.editAreasData || []))
-  };
-
   try {
-    await saveDraft(draft);
+    await saveDraftForTab(currentFile, {
+      bytes: pdfState.currentPdfBytes,
+      annotations: pdfState.annotations,
+      formFieldsData: pdfState.formFieldsData,
+      editAreasData: pdfState.editAreasData
+    });
     console.log(`[DraftManager] Auto-saved draft for ${currentFile.name} at ${new Date().toLocaleTimeString()}`);
   } catch (err) {
     console.error('[DraftManager] Failed to auto-save draft:', err);

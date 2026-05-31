@@ -60,7 +60,7 @@ import { ref, computed, onMounted, onBeforeUnmount } from 'vue';
 import { pdfState } from '../utils/pdfState.js';
 import { renderPdfFromBytes, exportPdf, teardownPageObserver } from '../utils/pdfManager.js';
 import { performUndo, performRedo, canUndo, canRedo } from '../utils/historyManager.js';
-import { autoSaveCurrentFile } from '../utils/draftManager.js';
+import { autoSaveCurrentFile, saveDraftForTab } from '../utils/draftManager.js';
 import { clearCurrentPdfRuntime, releaseTabBytes } from '../utils/pdfRuntimeStore.js';
 
 const isDropdownOpen = ref(false);
@@ -162,17 +162,12 @@ const closeTab = async (id) => {
         await autoSaveCurrentFile();
       } else {
         const tabToSave = pdfState.tabs[index];
-        const draft = {
-          id: tabToSave.id,
-          name: tabToSave.name,
-          timestamp: Date.now(),
-          bytes: new Uint8Array(tabToSave.bytes),
-          annotations: JSON.parse(JSON.stringify(tabToSave.annotations || [])),
-          formFieldsData: JSON.parse(JSON.stringify(tabToSave.formFieldsData || [])),
-          editAreasData: JSON.parse(JSON.stringify(tabToSave.editAreasData || []))
-        };
-        const { saveDraft } = await import('../utils/draftManager.js');
-        await saveDraft(draft);
+        await saveDraftForTab(tabToSave, {
+          bytes: tabToSave.bytes,
+          annotations: tabToSave.annotations || [],
+          formFieldsData: tabToSave.formFieldsData || [],
+          editAreasData: tabToSave.editAreasData || []
+        });
       }
       
       if (loadingEl) loadingEl.style.display = 'none';
