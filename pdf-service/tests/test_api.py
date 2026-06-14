@@ -148,11 +148,19 @@ def test_export_job_and_download_url(client):
     assert export_response.status_code == 200
     job = export_response.json()
     assert job["status"] == "succeeded"
-    assert job["downloadUrl"].endswith(f"/documents/{document_id}/file")
+    exported_document_id = job["exportedDocumentId"]
+    assert exported_document_id != document_id
+    assert job["downloadUrl"].endswith(f"/documents/{exported_document_id}/file")
+    assert job["readUrl"].endswith(f"/documents/{exported_document_id}/file")
 
     job_response = client.get(f"/jobs/{job['jobId']}")
     assert job_response.status_code == 200
     assert job_response.json()["kind"] == "export"
+    assert job_response.json()["exportedDocumentId"] == exported_document_id
+
+    exported_metadata = client.get(f"/documents/{exported_document_id}")
+    assert exported_metadata.status_code == 200
+    assert exported_metadata.json()["sourceDocumentId"] == document_id
 
     download_response = client.get(f"/documents/{document_id}/download")
     assert download_response.status_code == 200

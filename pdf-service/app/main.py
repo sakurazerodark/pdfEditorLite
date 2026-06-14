@@ -113,6 +113,8 @@ class JobResponse(BaseModel):
     payload: dict[str, Any]
     readUrl: str | None = None
     downloadUrl: str | None = None
+    exportedDocumentId: str | None = None
+    ocrDocumentId: str | None = None
     text: str | None = None
     resultText: str | None = None
 
@@ -160,6 +162,34 @@ def load_document_metadata(document_id: str) -> dict[str, Any]:
     metadata = read_json(metadata_path(document_id))
     if not document_path(document_id).exists():
         raise HTTPException(status_code=404, detail="Document file not found")
+    return metadata
+
+
+def create_document_from_existing(
+    request: Request,
+    source_document_id: str,
+    *,
+    name_suffix: str,
+) -> dict[str, Any]:
+    source_metadata = load_document_metadata(source_document_id)
+    target_document_id = uuid.uuid4().hex
+    target_path = document_path(target_document_id)
+    shutil.copyfile(document_path(source_document_id), target_path)
+
+    source_name = source_metadata.get("name", "document.pdf")
+    stem = Path(source_name).stem or "document"
+    metadata = {
+        "id": target_document_id,
+        "documentId": target_document_id,
+        "sourceDocumentId": source_document_id,
+        "name": f"{stem}{name_suffix}.pdf",
+        "bytesId": target_document_id,
+        "size": target_path.stat().st_size,
+        "createdAt": now_iso(),
+        "readUrl": public_url(request, f"/documents/{target_document_id}/file"),
+        "downloadUrl": public_url(request, f"/documents/{target_document_id}/file"),
+    }
+    write_json(metadata_path(target_document_id), metadata)
     return metadata
 
 
@@ -294,7 +324,13 @@ def create_completed_job(request: Request, document_id: str, kind: str, payload:
 
 @app.post("/documents/{document_id}/export", response_model=JobResponse, tags=["jobs"])
 def export_document(request: Request, document_id: str, payload: JsonPayload) -> dict[str, Any]:
-    return create_completed_job(request, document_id, "export", payload.model_dump())
+    export_metadata = create_document_from_existing(request, document_id, name_suffix="-exported")
+    job = create_completed_job(request, document_id, "export", payload.model_dump())
+    job["exportedDocumentId"] = export_metadata["documentId"]
+    job["downloadUrl"] = export_metadata["downloadUrl"]
+    job["readUrl"] = export_metadata["readUrl"]
+    write_json(job_path(job["jobId"]), job)
+    return job
 
 
 @app.post("/documents/{document_id}/ocr", response_model=JobResponse, tags=["jobs"])
