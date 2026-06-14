@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import uuid
 from datetime import datetime, timezone
@@ -19,6 +20,16 @@ DATA_DIR = ROOT_DIR / ".data"
 DOCUMENTS_DIR = DATA_DIR / "documents"
 DRAFTS_DIR = DATA_DIR / "drafts"
 JOBS_DIR = DATA_DIR / "jobs"
+CJK_FONT_ENV = "PDF_SERVICE_CJK_FONT"
+CJK_FONT_CANDIDATES = [
+    "C:/Windows/Fonts/NotoSansSC-VF.ttf",
+    "C:/Windows/Fonts/msyh.ttc",
+    "C:/Windows/Fonts/simsun.ttc",
+    "C:/Windows/Fonts/simhei.ttf",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansSC-Regular.otf",
+]
 
 for directory in (DOCUMENTS_DIR, DRAFTS_DIR, JOBS_DIR):
     directory.mkdir(parents=True, exist_ok=True)
@@ -212,6 +223,38 @@ def parse_hex_color(value: str | None, fallback: tuple[float, float, float] = (0
         return fallback
 
 
+def contains_non_ascii(text: str) -> bool:
+    return any(ord(char) > 127 for char in text)
+
+
+def resolve_cjk_font_path() -> str | None:
+    configured = os.environ.get(CJK_FONT_ENV)
+    if configured:
+        path = Path(configured)
+        if not path.exists():
+            raise HTTPException(status_code=500, detail=f"{CJK_FONT_ENV} does not exist: {configured}")
+        return str(path)
+
+    for candidate in CJK_FONT_CANDIDATES:
+        path = Path(candidate)
+        if path.exists():
+            return str(path)
+    return None
+
+
+def get_font_options(text: str) -> dict[str, str]:
+    if not contains_non_ascii(text):
+        return {"fontname": "helv"}
+
+    font_path = resolve_cjk_font_path()
+    if not font_path:
+        raise HTTPException(
+            status_code=422,
+            detail=f"CJK export requires a font file. Set {CJK_FONT_ENV} to a CJK-capable .ttf/.ttc/.otf file.",
+        )
+    return {"fontname": "cjk", "fontfile": font_path}
+
+
 def get_edit_rect(area: dict[str, Any], page_height: float) -> fitz.Rect | None:
     try:
         x = float(area["pdfX"])
@@ -262,8 +305,8 @@ def apply_edit_areas(document: fitz.Document, edit_areas: list[dict[str, Any]]) 
             text,
             fontsize=max(font_size, 1),
             color=parse_hex_color(area.get("color")),
-            fontname="helv",
             overlay=True,
+            **get_font_options(text),
         )
 
 

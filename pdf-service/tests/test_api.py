@@ -56,6 +56,22 @@ def upload_valid_pdf(client, file_name="sample.pdf"):
     return response.json()
 
 
+def find_test_cjk_font() -> str | None:
+    candidates = [
+        "C:/Windows/Fonts/NotoSansSC-VF.ttf",
+        "C:/Windows/Fonts/msyh.ttc",
+        "C:/Windows/Fonts/simsun.ttc",
+        "C:/Windows/Fonts/simhei.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansSC-Regular.otf",
+    ]
+    for candidate in candidates:
+        if Path(candidate).exists():
+            return candidate
+    return None
+
+
 def test_health(client):
     response = client.get("/health")
     assert response.status_code == 200
@@ -230,6 +246,46 @@ def test_export_applies_edit_area_text(client):
     assert 95 <= y0 <= 105
     assert x1 <= 210
     assert y1 <= 125
+
+
+def test_export_applies_cjk_edit_area_text(client, monkeypatch):
+    font_path = find_test_cjk_font()
+    if not font_path:
+        pytest.skip("No CJK font available in the test environment")
+    monkeypatch.setenv(main.CJK_FONT_ENV, font_path)
+
+    document_id = upload_valid_pdf(client)["documentId"]
+    cjk_text = "后端中文导出"
+    payload = {
+        "schemaVersion": 1,
+        "edits": {
+            "editAreas": [
+                {
+                    "pageNum": 1,
+                    "pdfX": 40,
+                    "pdfY": 60,
+                    "pdfW": 180,
+                    "pdfH": 40,
+                    "text": cjk_text,
+                    "fontSize": 12,
+                    "color": "#000000",
+                }
+            ]
+        },
+    }
+
+    export_response = client.post(f"/documents/{document_id}/export", json=payload)
+    assert export_response.status_code == 200
+    exported_document_id = export_response.json()["exportedDocumentId"]
+
+    file_response = client.get(f"/documents/{exported_document_id}/file")
+    assert file_response.status_code == 200
+    exported = fitz.open(stream=file_response.content, filetype="pdf")
+    try:
+        text = exported[0].get_text()
+    finally:
+        exported.close()
+    assert cjk_text in text
 
 
 def test_region_ocr_job(client):

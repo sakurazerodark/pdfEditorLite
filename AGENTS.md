@@ -32,6 +32,7 @@
   - 本地 PDF 导出前会先上传到 `/documents`。
   - 然后调用 `/documents/{id}/export`，轮询 `/jobs/{id}`，再获取下载 URL。
   - 后端 export job 已创建独立导出文档 ID 和下载 URL，并已用 PyMuPDF 应用 `editAreas` 文本绘制。
+  - `editAreas` 导出已支持通过 `PDF_SERVICE_CJK_FONT` 或常见系统字体自动嵌入中文/CJK 字体。
   - 前端 `pdf-lib` 导出只作为后端失败时的实验 fallback。
 - H5 草稿链路已分流：
   - 有 `documentId` 的文档保存到 `/documents/{id}/draft`，只发送结构化编辑元数据。
@@ -51,8 +52,7 @@
 
 ### 仍未完成
 
-- `pdf-service` 导出已有独立结果文档和 `editAreas` 文本绘制，但还没有真实批注绘制、表单扁平化、页面操作应用。
-- `pdf-service` 当前 `editAreas` 绘制使用 PyMuPDF 默认字体，中文/CJK 字体嵌入仍需单独实现和测试。
+- `pdf-service` 导出已有独立结果文档、`editAreas` 文本绘制和 CJK 字体嵌入测试，但还没有真实批注绘制、表单扁平化、页面操作应用。
 - `pdf-service` 还没有真实 OCR 引擎集成；当前 OCR job 是联调 stub。
 - 后端 job 目前是同步完成，没有 Redis/Celery/RQ/Arq 队列。
 - 文件存储当前是本地 `.data/`，生产应迁移到 OSS/COS/S3 兼容对象存储或后端临时存储。
@@ -108,6 +108,12 @@ python -m venv .venv
 pip install -r requirements.txt
 uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 pytest
+```
+
+如需指定中文/CJK 导出字体：
+
+```bash
+set PDF_SERVICE_CJK_FONT=C:\Windows\Fonts\NotoSansSC-VF.ttf
 ```
 
 后端契约入口：
