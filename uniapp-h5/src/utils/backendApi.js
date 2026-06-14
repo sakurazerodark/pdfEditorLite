@@ -62,6 +62,14 @@ export const getDocumentDraft = async (documentId) => {
   return parseJsonResponse(response);
 };
 
+export const listDocumentDrafts = async (documentId) => {
+  const response = await fetch(toUrl(`/documents/${encodeURIComponent(documentId)}/drafts`));
+  if (response.status === 404 || response.status === 204) {
+    return { documentId, drafts: [], hasDraft: false };
+  }
+  return parseJsonResponse(response);
+};
+
 export const deleteDocumentDraft = async (documentId) => {
   const response = await fetch(toUrl(`/documents/${encodeURIComponent(documentId)}/draft`), {
     method: 'DELETE'

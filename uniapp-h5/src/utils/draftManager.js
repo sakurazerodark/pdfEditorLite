@@ -1,5 +1,10 @@
 import { pdfState } from './pdfState.js';
-import { deleteDocumentDraft, getDocumentDraft, saveDocumentDraft } from './backendApi.js';
+import {
+  deleteDocumentDraft,
+  getDocumentDraft,
+  listDocumentDrafts,
+  saveDocumentDraft
+} from './backendApi.js';
 
 const DB_NAME = 'PdfDraftDB';
 const DB_VERSION = 1;
@@ -108,8 +113,9 @@ export const getActiveBackendDraft = async () => {
   const tab = getActiveDocumentTab();
   if (!tab) return null;
 
-  const draft = await getDocumentDraft(tab.documentId);
-  if (!draft) return null;
+  const payload = await listDocumentDrafts(tab.documentId);
+  const draft = Array.isArray(payload?.drafts) ? payload.drafts[0] : null;
+  if (!payload?.hasDraft || !draft) return null;
 
   return {
     id: `backend:${tab.documentId}`,

@@ -23,7 +23,15 @@ for directory in (DOCUMENTS_DIR, DRAFTS_DIR, JOBS_DIR):
     directory.mkdir(parents=True, exist_ok=True)
 
 
-app = FastAPI(title="PDF Editor Lite Service")
+app = FastAPI(
+    title="PDF Editor Lite Service",
+    version="0.2.0",
+    description=(
+        "Backend contract for the H5 PDF editor. The H5 client owns editing UI "
+        "and sends structured metadata; this service owns documents, drafts, "
+        "export jobs, OCR jobs, and download URLs."
+    ),
+)
 
 app.add_middleware(
     CORSMiddleware,
@@ -36,6 +44,82 @@ app.add_middleware(
 
 class JsonPayload(BaseModel):
     model_config = {"extra": "allow"}
+
+
+class DocumentMetadata(BaseModel):
+    model_config = {"extra": "allow"}
+
+    id: str
+    documentId: str
+    name: str
+    bytesId: str
+    size: int
+    createdAt: str
+    readUrl: str
+    downloadUrl: str
+
+
+class DraftPayload(BaseModel):
+    model_config = {"extra": "allow"}
+
+    schemaVersion: int | None = None
+    id: str | None = None
+    name: str | None = None
+    documentId: str | None = None
+    sourceBytesId: str | None = None
+    timestamp: int | None = None
+    updatedAt: str | None = None
+    edits: dict[str, Any] | None = None
+
+
+class DraftSaveResponse(BaseModel):
+    documentId: str
+    status: str
+    updatedAt: str
+
+
+class DraftDeleteResponse(BaseModel):
+    documentId: str
+    status: str
+
+
+class DraftSummary(BaseModel):
+    id: str
+    documentId: str
+    schemaVersion: int | None = None
+    updatedAt: str | None = None
+    hasDraft: bool
+    annotationCount: int
+    formFieldCount: int
+    editAreaCount: int
+
+
+class DraftListResponse(BaseModel):
+    documentId: str
+    drafts: list[DraftSummary]
+    hasDraft: bool
+
+
+class JobResponse(BaseModel):
+    model_config = {"extra": "allow"}
+
+    id: str
+    jobId: str
+    documentId: str
+    kind: str
+    status: str
+    createdAt: str
+    completedAt: str | None = None
+    payload: dict[str, Any]
+    readUrl: str | None = None
+    downloadUrl: str | None = None
+    text: str | None = None
+    resultText: str | None = None
+
+
+class DownloadResponse(BaseModel):
+    documentId: str
+    downloadUrl: str
 
 
 def now_iso() -> str:
@@ -93,12 +177,12 @@ def summarize_draft(document_id: str, draft: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-@app.get("/health")
+@app.get("/health", tags=["system"])
 def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@app.post("/documents")
+@app.post("/documents", response_model=DocumentMetadata, tags=["documents"])
 async def upload_document(
     request: Request,
     file: UploadFile = File(...),
@@ -126,7 +210,7 @@ async def upload_document(
     return metadata
 
 
-@app.get("/documents/{document_id}")
+@app.get("/documents/{document_id}", response_model=DocumentMetadata, tags=["documents"])
 def get_document(request: Request, document_id: str) -> dict[str, Any]:
     metadata = load_document_metadata(document_id)
     return {
@@ -136,7 +220,7 @@ def get_document(request: Request, document_id: str) -> dict[str, Any]:
     }
 
 
-@app.get("/documents/{document_id}/file")
+@app.get("/documents/{document_id}/file", tags=["documents"])
 def read_document_file(document_id: str) -> FileResponse:
     metadata = load_document_metadata(document_id)
     return FileResponse(
@@ -146,8 +230,8 @@ def read_document_file(document_id: str) -> FileResponse:
     )
 
 
-@app.post("/documents/{document_id}/draft")
-def save_draft(document_id: str, payload: JsonPayload) -> dict[str, Any]:
+@app.post("/documents/{document_id}/draft", response_model=DraftSaveResponse, tags=["drafts"])
+def save_draft(document_id: str, payload: DraftPayload) -> dict[str, Any]:
     load_document_metadata(document_id)
     draft = payload.model_dump()
     draft["documentId"] = document_id
@@ -156,13 +240,13 @@ def save_draft(document_id: str, payload: JsonPayload) -> dict[str, Any]:
     return {"documentId": document_id, "status": "saved", "updatedAt": draft["updatedAt"]}
 
 
-@app.get("/documents/{document_id}/draft")
+@app.get("/documents/{document_id}/draft", response_model=DraftPayload, tags=["drafts"])
 def get_draft(document_id: str) -> dict[str, Any]:
     load_document_metadata(document_id)
     return read_json(draft_path(document_id))
 
 
-@app.delete("/documents/{document_id}/draft")
+@app.delete("/documents/{document_id}/draft", response_model=DraftDeleteResponse, tags=["drafts"])
 def delete_draft(document_id: str) -> dict[str, Any]:
     load_document_metadata(document_id)
     path = draft_path(document_id)
@@ -171,7 +255,7 @@ def delete_draft(document_id: str) -> dict[str, Any]:
     return {"documentId": document_id, "status": "deleted"}
 
 
-@app.get("/documents/{document_id}/drafts")
+@app.get("/documents/{document_id}/drafts", response_model=DraftListResponse, tags=["drafts"])
 def list_document_drafts(document_id: str) -> dict[str, Any]:
     load_document_metadata(document_id)
     path = draft_path(document_id)
@@ -208,22 +292,22 @@ def create_completed_job(request: Request, document_id: str, kind: str, payload:
     return job
 
 
-@app.post("/documents/{document_id}/export")
+@app.post("/documents/{document_id}/export", response_model=JobResponse, tags=["jobs"])
 def export_document(request: Request, document_id: str, payload: JsonPayload) -> dict[str, Any]:
     return create_completed_job(request, document_id, "export", payload.model_dump())
 
 
-@app.post("/documents/{document_id}/ocr")
+@app.post("/documents/{document_id}/ocr", response_model=JobResponse, tags=["jobs"])
 def ocr_document(request: Request, document_id: str, payload: JsonPayload) -> dict[str, Any]:
     return create_completed_job(request, document_id, "ocr", payload.model_dump())
 
 
-@app.get("/jobs/{job_id}")
+@app.get("/jobs/{job_id}", response_model=JobResponse, tags=["jobs"])
 def get_job(job_id: str) -> dict[str, Any]:
     return read_json(job_path(job_id))
 
 
-@app.get("/documents/{document_id}/download")
+@app.get("/documents/{document_id}/download", response_model=DownloadResponse, tags=["documents"])
 def get_download_url(request: Request, document_id: str) -> dict[str, str]:
     load_document_metadata(document_id)
     return {"documentId": document_id, "downloadUrl": public_url(request, f"/documents/{document_id}/file")}

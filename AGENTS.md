@@ -1,6 +1,6 @@
 # AGENTS.md
 
-本文件用于指导后续编码代理在本仓库中工作。请优先遵循这里的项目边界、架构方向、当前状态和验证要求。
+本文件用于指导后续编码代理在本仓库中工作。请优先遵循这里的项目边界、协同架构、当前状态和验证要求。
 
 ## 文档管理原则
 
@@ -8,18 +8,18 @@
 - 如果发现代码与本文冲突，以当前代码为准；先更新本文，再继续开发。
 - 完成一个功能、优化或可验证闭环后，应按项目流程提交到 Git。
 - 不要顺手修改 `README.md` 的编码或内容，除非用户明确要求。
-- 不要提交 `dist/`、临时 PDF、OCR 输出、本地缓存、服务端 `.data/` 等生成物。
+- 不要提交 `dist/`、临时 PDF、OCR 输出、本地缓存、服务端 `.data/`、`__pycache__/` 等生成物。
 
-## 项目背景
+## 项目定位
 
-这是一个实验性质的轻量 PDF 编辑器。当前仓库主要包含四部分：
+这是一个前后端协同的轻量 PDF 编辑器实验项目。后续开发不再把 H5 视为完整 PDF 处理引擎，而是按以下职责分工推进：
 
-- `uniapp-h5/`：主编辑器，基于 Vue 3 + Vite。使用 `pdfjs-dist` 预览/渲染 PDF，仍保留部分前端 `pdf-lib` 和 `tesseract.js` 实验 fallback。
-- `pdf-service/`：新增的本地 FastAPI PDF 服务 MVP，用于承接上传、草稿、导出、OCR job 等后端 API 契约。当前导出/OCR 仍是同步 succeeded stub，返回原 PDF，用于前端联调。
-- `uniapp-mp/`：uni-app 小程序壳，用于承载 H5 编辑器并提供小程序原生能力。
-- `miniprogram/`：较早期的原生微信小程序壳；当前已改为上传 PDF 后只把 `documentId` 传给 H5。
+- `uniapp-h5/`：主编辑器，基于 Vue 3 + Vite。负责文件预览、编辑交互、轻量编辑元数据、任务发起和结果展示。
+- `pdf-service/`：FastAPI 后端服务。负责文档上传、草稿、导出、OCR、下载 URL、任务状态和后续重型 PDF 操作。
+- `uniapp-mp/`：uni-app 小程序壳。负责选择文件、上传文件、打开 H5、接收轻量状态消息。
+- `miniprogram/`：较早期的原生微信小程序壳。当前已改为上传 PDF 后只把 `documentId` 传给 H5。
 
-纯前端方案的边界已经明确：大 PDF 内存压力高、小程序 WebView/Base64 传输容易超时、中文/CJK 字体导出不稳定、OCR 和导出任务过重。后续开发应继续把重型 PDF 处理迁移到后端服务。
+纯前端方案的边界已经明确：大 PDF 内存压力高、小程序 WebView/Base64 传输容易超时、中文/CJK 字体导出不稳定、OCR 和导出任务过重。后续所有生产级 PDF 处理都应逐步迁移到 `pdf-service`。
 
 ## 当前实现状态
 
@@ -34,7 +34,9 @@
   - 前端 `pdf-lib` 导出只作为后端失败时的实验 fallback。
 - H5 草稿链路已分流：
   - 有 `documentId` 的文档保存到 `/documents/{id}/draft`，只发送结构化编辑元数据。
-  - 无 `documentId` 的本地旧草稿仍保留 IndexedDB + bytes fallback，兼容当前 `DraftModal.vue` 恢复。
+  - 后端草稿可通过 `/documents/{id}/drafts` 查询摘要，通过 `/documents/{id}/draft` 删除。
+  - `DraftModal.vue` 会展示当前后端文档草稿，并在恢复时只应用结构化 edits。
+  - 无 `documentId` 的本地旧草稿仍保留 IndexedDB + bytes fallback。
   - 打开 `?documentId=...` 文档时会尝试读取 `/documents/{id}/draft` 并恢复 edits。
 - H5 全文 OCR 和局部 OCR 已优先走后端 `/documents/{id}/ocr` job。
   - 全文 OCR 成功后拉取 OCR 后 PDF 并重新渲染。
@@ -44,7 +46,7 @@
   - 所有 `.page-wrapper[data-page-num]` 仍作为轻量占位保留。
   - canvas/text/form/annotation 层只在视口附近渲染。
   - 离屏页会取消 render task、清理 canvas 和 DOM。
-- `pdf-service/` 已提供本地开发 API 骨架和 smoke tests。
+- `pdf-service/` 已提供本地开发 API 骨架、OpenAPI 契约、草稿摘要/删除接口和 smoke tests。
 
 ### 仍未完成
 
@@ -53,25 +55,20 @@
 - 后端 job 目前是同步完成，没有 Redis/Celery/RQ/Arq 队列。
 - 文件存储当前是本地 `.data/`，生产应迁移到 OSS/COS/S3 兼容对象存储或后端临时存储。
 - `uniapp-h5/src/utils/pdfManager.js` 仍然职责过重，包含大量 DOM 级操作，后续应渐进拆分。
-- `DraftModal.vue` 目前主要展示/恢复本地 IndexedDB 草稿，后端草稿列表能力还未实现。
+- 后端草稿目前只有单文档摘要/删除能力，还没有跨文档草稿列表、搜索、批量删除或用户隔离。
 
-## 目标架构
+## 协同架构原则
 
-1. `uniapp-h5` 继续作为主编辑界面。
-2. 小程序只作为入口壳，负责选文件、上传、登录、支付、分享、打开 H5 等能力。
-3. `pdf-service` 承接重型 PDF 操作：
-   - PDF 导出与合成
-   - 中文/CJK 字体嵌入
-   - 页面合并、拆分、重排、旋转
-   - OCR
-   - 批注和表单扁平化
-   - 压缩、修复、线性化
+1. `uniapp-h5` 是编辑 UI，不是生产级 PDF 引擎。
+2. `pdf-service` 是前后端契约中心，API 以 OpenAPI 为准，H5 的 `backendApi.js` 必须兼容该契约。
+3. 小程序只作为入口壳，负责选文件、上传、登录、支付、分享、打开 H5 等能力。
 4. 大 PDF 不应长期保存在前端响应式状态中。生产环境应使用对象存储或后端临时存储，前端只传递 `documentId`、`fileId` 或签名 URL。
 5. 草稿应保存为结构化编辑元数据，而不是重复保存整份 PDF 二进制。
+6. 导出、OCR、页面结构性操作应通过 job 模型协同，前端只发起任务、轮询状态、下载结果。
 
 推荐后端技术栈：
 
-- FastAPI：HTTP API
+- FastAPI：HTTP API 和 OpenAPI 契约
 - PyMuPDF：PDF 页面处理、绘制文本、绘制批注、坐标转换辅助
 - qpdf：PDF 结构修复、优化、线性化
 - OCRmyPDF/Tesseract 或云 OCR：OCR 任务
@@ -91,6 +88,13 @@ npm run dev
 npm run build
 ```
 
+H5 默认连接 `http://localhost:8000`。如需切换后端：
+
+```bash
+set VITE_PDF_API_BASE_URL=http://localhost:8000
+npm run dev
+```
+
 ### PDF 后端服务
 
 ```bash
@@ -102,7 +106,11 @@ uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 pytest
 ```
 
-如果当前全局 Python 未安装 `pytest`，先安装 `pdf-service/requirements.txt`。
+后端契约入口：
+
+- `GET /health`
+- `GET /openapi.json`
+- 浏览器打开 `http://localhost:8000/docs`
 
 ### uni-app 小程序壳
 
@@ -123,6 +131,7 @@ npm run build:mp-weixin
 - 禁止通过 URL hash、query、WebView message、Base64 分片 IPC 传输大 PDF。
 - 小程序集成应先上传文件，再把轻量的 `documentId`、`fileId` 或 URL 传给 H5。
 - 不要把前端 `pdf-lib` 导出视为生产级中文/复杂 PDF 方案；它只能作为实验 fallback。
+- H5 与后端交互必须集中在 `uniapp-h5/src/utils/backendApi.js` 或明确的 API adapter 中。
 - 修改坐标转换、导出、历史记录、文件加载时，应补充小而聚焦的测试或验证脚本。
 
 ## 后端边界
@@ -139,10 +148,52 @@ npm run build:mp-weixin
 - `/documents/{id}/draft` 的 payload 应以结构化 edits 为核心，不应要求前端重复提交 PDF bytes。
 - `/documents/{id}/export` 和 `/documents/{id}/ocr` 当前可保持 stub，但替换真实实现时不要破坏现有前端契约。
 - 后续引入 PyMuPDF、qpdf、OCRmyPDF、队列或对象存储时，应先保持 API 兼容，再替换内部实现。
+- 修改请求/响应结构时，必须同步更新 OpenAPI response/request models、`pdf-service/tests/test_api.py` 和 H5 API helper。
+
+## 当前后端 API 契约
+
+```text
+GET /health
+
+POST /documents
+  上传 PDF，返回 DocumentMetadata 和 readUrl。
+
+GET /documents/{id}
+  获取 DocumentMetadata 和 readUrl。
+
+GET /documents/{id}/file
+  返回 PDF 文件内容，供 H5 fetch bytes。
+
+POST /documents/{id}/draft
+  保存结构化编辑元数据 JSON。
+
+GET /documents/{id}/draft
+  读取结构化编辑元数据 JSON；未保存时返回 404。
+
+DELETE /documents/{id}/draft
+  删除该文档草稿；当前为幂等删除。
+
+GET /documents/{id}/drafts
+  返回该文档的草稿摘要列表；当前最多 1 条。
+
+POST /documents/{id}/export
+  根据编辑元数据创建导出任务。
+
+POST /documents/{id}/ocr
+  根据 scope=full 或 scope=region 创建 OCR 任务。
+
+GET /jobs/{id}
+  查询导出/OCR 任务状态。
+
+GET /documents/{id}/download
+  获取下载 URL JSON。
+```
+
+导出和 OCR 请求必须以编辑元数据为核心。前端发送页面操作、批注、表单字段、文本编辑区域、OCR 区域等 JSON，由后端生成最终 PDF 或 OCR 结果。
 
 ## 推荐重构顺序
 
-当前前 5 项已有 MVP 级闭环，后续优先继续推进：
+当前前端后端协同 MVP 已建立，后续优先继续推进：
 
 1. 在 `pdf-service` 中实现真实后端导出：
    - 应用 annotations/formFields/editAreas。
@@ -153,7 +204,7 @@ npm run build:mp-weixin
 4. 为 `pdf-service` 增加真实 job 状态机和队列。
 5. 为后端 API 增加更完整的测试，包括坐标、旋转页面、不同页面尺寸、中文文本。
 6. 继续拆分 `pdfManager.js`，把渲染、交互、导出、OCR、表单逻辑拆成更小模块。
-7. 为后端草稿增加列表/删除 API，并让 `DraftModal.vue` 支持后端草稿列表。
+7. 为后端草稿增加跨文档列表/删除 API，并让 `DraftModal.vue` 支持跨文档后端草稿列表。
 
 ## PDF 坐标注意事项
 
@@ -182,56 +233,19 @@ PDF 坐标通常以页面左下角为原点；浏览器/canvas 坐标通常以�
 - 高频 WebView 消息传递大 payload
 - 在小程序运行时内执行 OCR 或 PDF 导出
 
-## 后端 API 草案
-
-当前 `pdf-service` MVP 已实现以下接口：
-
-```text
-GET /health
-
-POST /documents
-  上传 PDF，返回文档元数据和 readUrl。
-
-GET /documents/{id}
-  获取文档元数据和 readUrl。
-
-GET /documents/{id}/file
-  返回 PDF 文件内容，供 H5 fetch bytes。
-
-POST /documents/{id}/draft
-  保存结构化编辑元数据 JSON。
-
-GET /documents/{id}/draft
-  读取结构化编辑元数据 JSON；未保存时返回 404。
-
-POST /documents/{id}/export
-  根据编辑元数据创建导出任务。
-
-POST /documents/{id}/ocr
-  根据 scope=full 或 scope=region 创建 OCR 任务。
-
-GET /jobs/{id}
-  查询导出/OCR 任务状态。
-
-GET /documents/{id}/download
-  获取下载 URL JSON。
-```
-
-导出和 OCR 请求必须以编辑元数据为核心。前端发送页面操作、批注、表单字段、文本编辑区域、OCR 区域等 JSON，由后端生成最终 PDF 或 OCR 结果。
-
 ## 验证清单
 
 PDF 相关改动完成前，至少确认：
 
 - 被修改的前端项目 `npm run build` 通过。
 - 被修改的后端服务至少 `python -m compileall pdf-service` 通过；安装依赖后应运行 `pytest`。
+- 后端 API 契约变更时，同步检查 `GET /openapi.json`、`uniapp-h5/src/utils/backendApi.js` 和 `pdf-service/tests/test_api.py`。
 - 小 PDF 可以正常打开。
 - 导出链路没有破坏现有基础功能。
 - 虚拟渲染改动后，多页 PDF 不会一次性渲染所有页面内容。
 - 中文文本不会在目标导出路径中静默丢失；真实后端导出实现必须覆盖 CJK 测试。
 - 大文件没有通过小程序 WebView 消息传输。
 - 关闭、切换文档后，render task、canvas 引用和大对象缓存能释放。
-- 后端 API 契约变更时，同步检查 `uniapp-h5/src/utils/backendApi.js` 和 `pdf-service/tests/test_api.py`。
 
 ## 已知风险点
 

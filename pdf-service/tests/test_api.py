@@ -42,6 +42,18 @@ def test_health(client):
     assert response.json() == {"status": "ok"}
 
 
+def test_openapi_exposes_frontend_contract(client):
+    response = client.get("/openapi.json")
+    assert response.status_code == 200
+    schema = response.json()
+
+    assert schema["info"]["version"] == "0.2.0"
+    assert schema["paths"]["/documents"]["post"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith("/DocumentMetadata")
+    assert schema["paths"]["/documents/{document_id}/draft"]["post"]["requestBody"]["content"]["application/json"]["schema"]["$ref"].endswith("/DraftPayload")
+    assert schema["paths"]["/documents/{document_id}/drafts"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith("/DraftListResponse")
+    assert schema["paths"]["/jobs/{job_id}"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith("/JobResponse")
+
+
 def test_document_lifecycle(client):
     upload = upload_pdf(client)
     document_id = upload["documentId"]
