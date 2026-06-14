@@ -4,6 +4,7 @@ import { pdfState, pdfDocRef } from './pdfState.js';
 import { markRaw } from 'vue';
 import { createPdfTab } from './pdfRuntimeStore.js';
 import {
+  assertBackendReady,
   createExportJob,
   createOcrJob,
   fetchPdfBytes,
@@ -1514,6 +1515,7 @@ export const openBackendDocument = async (documentId) => {
       loadingEl.style.display = 'block';
     }
 
+    await assertBackendReady();
     const documentMeta = await getDocument(documentId);
     const readUrl = getReadableUrl(documentMeta);
     if (!readUrl) {
@@ -2526,6 +2528,7 @@ export const hexToPdfRgb = (hex) => {
 
 const ensureBackendDocument = async (tab, onUploadStart = null) => {
   if (!tab) throw new Error('No active document tab');
+  await assertBackendReady();
   if (tab.documentId) return tab.documentId;
 
   if (!pdfState.currentPdfBytes) {

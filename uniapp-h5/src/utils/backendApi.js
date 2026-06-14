@@ -1,4 +1,7 @@
 const API_BASE_URL = import.meta.env.VITE_PDF_API_BASE_URL || 'http://localhost:8000';
+const BACKEND_HEALTH_CACHE_MS = 5000;
+
+let lastHealthyAt = 0;
 
 const toUrl = (path) => `${API_BASE_URL}${path}`;
 
@@ -10,6 +13,27 @@ const parseJsonResponse = async (response) => {
     throw new Error(message);
   }
   return data;
+};
+
+export const getApiBaseUrl = () => API_BASE_URL;
+
+export const checkBackendHealth = async () => {
+  const response = await fetch(toUrl('/health'));
+  return parseJsonResponse(response);
+};
+
+export const assertBackendReady = async ({ force = false } = {}) => {
+  if (!force && Date.now() - lastHealthyAt < BACKEND_HEALTH_CACHE_MS) {
+    return true;
+  }
+
+  try {
+    await checkBackendHealth();
+    lastHealthyAt = Date.now();
+    return true;
+  } catch (err) {
+    throw new Error(`PDF backend is not reachable at ${API_BASE_URL}. Start pdf-service and check VITE_PDF_API_BASE_URL.`);
+  }
 };
 
 export const getDocument = async (documentId) => {

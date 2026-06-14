@@ -95,6 +95,8 @@ set VITE_PDF_API_BASE_URL=http://localhost:8000
 npm run dev
 ```
 
+环境变量模板见 `uniapp-h5/.env.example`。
+
 ### PDF 后端服务
 
 ```bash
@@ -111,6 +113,20 @@ pytest
 - `GET /health`
 - `GET /openapi.json`
 - 浏览器打开 `http://localhost:8000/docs`
+
+### 本地前后端联调
+
+从仓库根目录可用 PowerShell 同时启动后端和 H5：
+
+```powershell
+.\scripts\dev.ps1
+```
+
+默认地址：
+
+- H5: `http://localhost:5173`
+- PDF service: `http://localhost:8000`
+- OpenAPI docs: `http://localhost:8000/docs`
 
 ### uni-app 小程序壳
 
@@ -132,6 +148,7 @@ npm run build:mp-weixin
 - 小程序集成应先上传文件，再把轻量的 `documentId`、`fileId` 或 URL 传给 H5。
 - 不要把前端 `pdf-lib` 导出视为生产级中文/复杂 PDF 方案；它只能作为实验 fallback。
 - H5 与后端交互必须集中在 `uniapp-h5/src/utils/backendApi.js` 或明确的 API adapter 中。
+- 发起后端文档打开、导出、OCR 等强依赖后端的流程前，应先通过 `assertBackendReady()` 或等价逻辑做健康检查并给出明确错误。
 - 修改坐标转换、导出、历史记录、文件加载时，应补充小而聚焦的测试或验证脚本。
 
 ## 后端边界
