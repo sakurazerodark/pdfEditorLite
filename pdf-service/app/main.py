@@ -286,8 +286,8 @@ def apply_edit_areas(document: fitz.Document, edit_areas: list[dict[str, Any]]) 
             mask_rect = get_edit_rect({
                 "pdfX": area.get("originalPdfX"),
                 "pdfY": area.get("originalPdfY"),
-                "pdfW": area.get("pdfW"),
-                "pdfH": area.get("pdfH"),
+                "pdfW": area.get("originalPdfW", area.get("pdfW")),
+                "pdfH": area.get("originalPdfH", area.get("pdfH")),
             }, page.rect.height) or rect
             page.draw_rect(mask_rect, color=None, fill=(1, 1, 1), overlay=True)
 

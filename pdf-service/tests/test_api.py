@@ -248,6 +248,56 @@ def test_export_applies_edit_area_text(client):
     assert y1 <= 125
 
 
+def test_export_uses_original_edit_area_size_for_mask(client):
+    document_id = upload_valid_pdf(client)["documentId"]
+    payload = {
+        "schemaVersion": 1,
+        "edits": {
+            "editAreas": [
+                {
+                    "pageNum": 1,
+                    "pdfX": 40,
+                    "pdfY": 60,
+                    "pdfW": 160,
+                    "pdfH": 40,
+                    "originalPdfX": 40,
+                    "originalPdfY": 60,
+                    "originalPdfW": 50,
+                    "originalPdfH": 20,
+                    "text": "Resized edit area",
+                    "fontSize": 12,
+                }
+            ]
+        },
+    }
+
+    export_response = client.post(f"/documents/{document_id}/export", json=payload)
+    assert export_response.status_code == 200
+    exported_document_id = export_response.json()["exportedDocumentId"]
+
+    file_response = client.get(f"/documents/{exported_document_id}/file")
+    assert file_response.status_code == 200
+    exported = fitz.open(stream=file_response.content, filetype="pdf")
+    try:
+        drawings = exported[0].get_drawings()
+    finally:
+        exported.close()
+
+    white_fills = [
+        drawing["rect"]
+        for drawing in drawings
+        if drawing.get("type") == "f" and drawing.get("fill") == (1.0, 1.0, 1.0)
+    ]
+    assert any(
+        rect.x0 == 40 and rect.y0 == 120 and rect.x1 == 90 and rect.y1 == 140
+        for rect in white_fills
+    )
+    assert not any(
+        rect.x0 == 40 and rect.y0 == 100 and rect.x1 == 200 and rect.y1 == 140
+        for rect in white_fills
+    )
+
+
 def test_export_applies_cjk_edit_area_text(client, monkeypatch):
     font_path = find_test_cjk_font()
     if not font_path:

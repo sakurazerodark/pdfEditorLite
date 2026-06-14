@@ -977,7 +977,10 @@ export const handleBoxMouseUp = async (e) => {
       x: left, y: top, width, height,
       ...pdfRect,
       originalX: left, originalY: top,
-      originalPdfX: pdfRect.pdfX, originalPdfY: pdfRect.pdfY,
+      originalPdfX: pdfRect.pdfX,
+      originalPdfY: pdfRect.pdfY,
+      originalPdfW: pdfRect.pdfW,
+      originalPdfH: pdfRect.pdfH,
       text: extractedText,
       fontSize: extractedFontSize,
       fontFamily: extractedFontFamily,
@@ -2280,6 +2283,8 @@ export const editPaste = () => {
         newField.originalY = newField.y;
         newField.originalPdfX = newField.pdfX;
         newField.originalPdfY = newField.pdfY;
+        newField.originalPdfW = newField.pdfW;
+        newField.originalPdfH = newField.pdfH;
         pdfState.editAreasData.push(newField);
         if (window.renderEditArea) window.renderEditArea(formOverlay, newField);
       } else {
