@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import fitz
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
@@ -193,6 +194,113 @@ def create_document_from_existing(
     return metadata
 
 
+def has_export_edits(payload: dict[str, Any]) -> bool:
+    edits = payload.get("edits") if isinstance(payload.get("edits"), dict) else {}
+    return any(edits.get(key) for key in ("annotations", "formFields", "editAreas"))
+
+
+def parse_hex_color(value: str | None, fallback: tuple[float, float, float] = (0, 0, 0)) -> tuple[float, float, float]:
+    if not isinstance(value, str) or not value.startswith("#") or len(value) != 7:
+        return fallback
+    try:
+        return (
+            int(value[1:3], 16) / 255,
+            int(value[3:5], 16) / 255,
+            int(value[5:7], 16) / 255,
+        )
+    except ValueError:
+        return fallback
+
+
+def get_edit_rect(area: dict[str, Any], page_height: float) -> fitz.Rect | None:
+    try:
+        x = float(area["pdfX"])
+        pdf_y = float(area["pdfY"])
+        width = float(area["pdfW"])
+        height = float(area["pdfH"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if width <= 0 or height <= 0:
+        return None
+    y = page_height - pdf_y - height
+    return fitz.Rect(x, y, x + width, y + height)
+
+
+def apply_edit_areas(document: fitz.Document, edit_areas: list[dict[str, Any]]) -> None:
+    for area in edit_areas:
+        if not isinstance(area, dict):
+            continue
+        page_index = int(area.get("pageNum") or 0) - 1
+        if page_index < 0 or page_index >= document.page_count:
+            continue
+
+        page = document.load_page(page_index)
+        rect = get_edit_rect(area, page.rect.height)
+        if rect is None:
+            continue
+
+        if area.get("originalPdfX") is not None:
+            mask_rect = get_edit_rect({
+                "pdfX": area.get("originalPdfX"),
+                "pdfY": area.get("originalPdfY"),
+                "pdfW": area.get("pdfW"),
+                "pdfH": area.get("pdfH"),
+            }, page.rect.height) or rect
+            page.draw_rect(mask_rect, color=None, fill=(1, 1, 1), overlay=True)
+
+        if area.get("hasBg") and area.get("bgColor"):
+            page.draw_rect(rect, color=None, fill=parse_hex_color(area.get("bgColor"), (1, 1, 1)), overlay=True)
+        if area.get("hasBorder") and area.get("borderColor"):
+            page.draw_rect(rect, color=parse_hex_color(area.get("borderColor")), width=1, overlay=True)
+
+        text = str(area.get("text") or "")
+        if not text:
+            continue
+        font_size = float(area.get("fontSize") or 12)
+        page.insert_textbox(
+            rect,
+            text,
+            fontsize=max(font_size, 1),
+            color=parse_hex_color(area.get("color")),
+            fontname="helv",
+            overlay=True,
+        )
+
+
+def create_export_document(request: Request, source_document_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    if not has_export_edits(payload):
+        return create_document_from_existing(request, source_document_id, name_suffix="-exported")
+
+    source_metadata = load_document_metadata(source_document_id)
+    target_document_id = uuid.uuid4().hex
+    target_path = document_path(target_document_id)
+    source_name = source_metadata.get("name", "document.pdf")
+    stem = Path(source_name).stem or "document"
+
+    try:
+        with fitz.open(document_path(source_document_id)) as document:
+            edits = payload.get("edits") if isinstance(payload.get("edits"), dict) else {}
+            edit_areas = edits.get("editAreas") if isinstance(edits.get("editAreas"), list) else []
+            apply_edit_areas(document, edit_areas)
+            document.save(target_path, garbage=4, deflate=True)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Failed to export PDF: {exc}") from exc
+
+    metadata = {
+        "id": target_document_id,
+        "documentId": target_document_id,
+        "sourceDocumentId": source_document_id,
+        "name": f"{stem}-exported.pdf",
+        "bytesId": target_document_id,
+        "size": target_path.stat().st_size,
+        "createdAt": now_iso(),
+        "readUrl": public_url(request, f"/documents/{target_document_id}/file"),
+        "downloadUrl": public_url(request, f"/documents/{target_document_id}/file"),
+    }
+    write_json(metadata_path(target_document_id), metadata)
+    return metadata
+
+
 def summarize_draft(document_id: str, draft: dict[str, Any]) -> dict[str, Any]:
     edits = draft.get("edits") if isinstance(draft.get("edits"), dict) else {}
     return {
@@ -324,8 +432,9 @@ def create_completed_job(request: Request, document_id: str, kind: str, payload:
 
 @app.post("/documents/{document_id}/export", response_model=JobResponse, tags=["jobs"])
 def export_document(request: Request, document_id: str, payload: JsonPayload) -> dict[str, Any]:
-    export_metadata = create_document_from_existing(request, document_id, name_suffix="-exported")
-    job = create_completed_job(request, document_id, "export", payload.model_dump())
+    export_payload = payload.model_dump()
+    export_metadata = create_export_document(request, document_id, export_payload)
+    job = create_completed_job(request, document_id, "export", export_payload)
     job["exportedDocumentId"] = export_metadata["documentId"]
     job["downloadUrl"] = export_metadata["downloadUrl"]
     job["readUrl"] = export_metadata["readUrl"]

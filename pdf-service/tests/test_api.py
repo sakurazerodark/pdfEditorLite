@@ -1,6 +1,7 @@
 import sys
 from pathlib import Path
 
+import fitz
 import pytest
 from fastapi.testclient import TestClient
 
@@ -31,6 +32,25 @@ def upload_pdf(client):
         "/documents",
         data={"fileName": "sample.pdf"},
         files={"file": ("sample.pdf", b"%PDF-1.4\n%%EOF\n", "application/pdf")},
+    )
+    assert response.status_code == 200
+    return response.json()
+
+
+def make_pdf_bytes(text="Hello") -> bytes:
+    document = fitz.open()
+    page = document.new_page(width=300, height=200)
+    page.insert_text((36, 36), text, fontsize=12)
+    pdf_bytes = document.tobytes()
+    document.close()
+    return pdf_bytes
+
+
+def upload_valid_pdf(client, file_name="sample.pdf"):
+    response = client.post(
+        "/documents",
+        data={"fileName": file_name},
+        files={"file": (file_name, make_pdf_bytes(), "application/pdf")},
     )
     assert response.status_code == 200
     return response.json()
@@ -165,6 +185,51 @@ def test_export_job_and_download_url(client):
     download_response = client.get(f"/documents/{document_id}/download")
     assert download_response.status_code == 200
     assert download_response.json()["downloadUrl"].endswith(f"/documents/{document_id}/file")
+
+
+def test_export_applies_edit_area_text(client):
+    document_id = upload_valid_pdf(client)["documentId"]
+    payload = {
+        "schemaVersion": 1,
+        "edits": {
+            "editAreas": [
+                {
+                    "pageNum": 1,
+                    "pdfX": 40,
+                    "pdfY": 60,
+                    "pdfW": 160,
+                    "pdfH": 40,
+                    "text": "Backend export text",
+                    "fontSize": 12,
+                    "color": "#000000",
+                }
+            ]
+        },
+    }
+
+    export_response = client.post(f"/documents/{document_id}/export", json=payload)
+    assert export_response.status_code == 200
+    exported_document_id = export_response.json()["exportedDocumentId"]
+
+    file_response = client.get(f"/documents/{exported_document_id}/file")
+    assert file_response.status_code == 200
+    exported = fitz.open(stream=file_response.content, filetype="pdf")
+    try:
+        text = exported[0].get_text()
+        text_blocks = [
+            block
+            for block in exported[0].get_text("blocks")
+            if "Backend export text" in block[4]
+        ]
+    finally:
+        exported.close()
+    assert "Backend export text" in text
+    assert text_blocks
+    x0, y0, x1, y1, *_ = text_blocks[0]
+    assert 35 <= x0 <= 45
+    assert 95 <= y0 <= 105
+    assert x1 <= 210
+    assert y1 <= 125
 
 
 def test_region_ocr_job(client):

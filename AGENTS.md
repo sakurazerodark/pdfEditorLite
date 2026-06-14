@@ -31,7 +31,7 @@
 - H5 导出链路已优先走后端：
   - 本地 PDF 导出前会先上传到 `/documents`。
   - 然后调用 `/documents/{id}/export`，轮询 `/jobs/{id}`，再获取下载 URL。
-  - 后端 export job 已创建独立导出文档 ID 和下载 URL；当前文件内容仍是源 PDF 副本，后续逐步填充真实绘制逻辑。
+  - 后端 export job 已创建独立导出文档 ID 和下载 URL，并已用 PyMuPDF 应用 `editAreas` 文本绘制。
   - 前端 `pdf-lib` 导出只作为后端失败时的实验 fallback。
 - H5 草稿链路已分流：
   - 有 `documentId` 的文档保存到 `/documents/{id}/draft`，只发送结构化编辑元数据。
@@ -51,7 +51,8 @@
 
 ### 仍未完成
 
-- `pdf-service` 导出已有独立结果文档，但还没有真实批注绘制、中文/CJK 字体嵌入、表单扁平化、页面操作应用。
+- `pdf-service` 导出已有独立结果文档和 `editAreas` 文本绘制，但还没有真实批注绘制、表单扁平化、页面操作应用。
+- `pdf-service` 当前 `editAreas` 绘制使用 PyMuPDF 默认字体，中文/CJK 字体嵌入仍需单独实现和测试。
 - `pdf-service` 还没有真实 OCR 引擎集成；当前 OCR job 是联调 stub。
 - 后端 job 目前是同步完成，没有 Redis/Celery/RQ/Arq 队列。
 - 文件存储当前是本地 `.data/`，生产应迁移到 OSS/COS/S3 兼容对象存储或后端临时存储。
@@ -70,7 +71,7 @@
 推荐后端技术栈：
 
 - FastAPI：HTTP API 和 OpenAPI 契约
-- PyMuPDF：PDF 页面处理、绘制文本、绘制批注、坐标转换辅助
+- PyMuPDF：PDF 页面处理、绘制文本、绘制批注、坐标转换辅助。当前已作为后端依赖使用。
 - qpdf：PDF 结构修复、优化、线性化
 - OCRmyPDF/Tesseract 或云 OCR：OCR 任务
 - Redis + Celery/RQ/Arq：长任务队列
