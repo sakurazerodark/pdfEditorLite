@@ -31,6 +31,33 @@ const cloneJson = (value) => JSON.parse(JSON.stringify(value || []));
 
 const getCurrentTab = () => pdfState.tabs.find(f => f.id === pdfState.activeTabId) || null;
 
+const getBoxPdfRect = (wrapper, { x, y, width, height }) => {
+  const viewport = wrapper?.__pdfViewport;
+  if (viewport?.convertToPdfPoint) {
+    const [x1, y1] = viewport.convertToPdfPoint(x, y + height);
+    const [x2, y2] = viewport.convertToPdfPoint(x + width, y);
+    return {
+      pdfX: Math.min(x1, x2),
+      pdfY: Math.min(y1, y2),
+      pdfW: Math.abs(x2 - x1),
+      pdfH: Math.abs(y2 - y1)
+    };
+  }
+
+  return {
+    pdfX: x / 1.5,
+    pdfY: ((wrapper?.clientHeight || 0) - y - height) / 1.5,
+    pdfW: width / 1.5,
+    pdfH: height / 1.5
+  };
+};
+
+const updatePdfBoxMetrics = (data, wrapper) => {
+  if (!data || !wrapper) return data;
+  Object.assign(data, getBoxPdfRect(wrapper, data));
+  return data;
+};
+
 const buildExportPayload = (tab) => ({
   schemaVersion: 1,
   documentId: tab?.documentId || null,
@@ -255,9 +282,7 @@ export function setupDragAndResize(container, resizeHandle, propHandle, el, fiel
       
       const wrapper = container.closest('.page-wrapper');
       if (wrapper) {
-        fieldData.pdfW = fieldData.width / 1.5;
-        fieldData.pdfH = fieldData.height / 1.5;
-        fieldData.pdfY = (wrapper.clientHeight - fieldData.y - fieldData.height) / 1.5;
+        updatePdfBoxMetrics(fieldData, wrapper);
       }
     } else if (isDragging) {
       fieldData.x = coords.x / scale.x - startX;
@@ -267,8 +292,7 @@ export function setupDragAndResize(container, resizeHandle, propHandle, el, fiel
       
       const wrapper = container.closest('.page-wrapper');
       if (wrapper) {
-        fieldData.pdfX = fieldData.x / 1.5;
-        fieldData.pdfY = (wrapper.clientHeight - fieldData.y - fieldData.height) / 1.5;
+        updatePdfBoxMetrics(fieldData, wrapper);
       }
     }
   };
@@ -828,16 +852,12 @@ export const handleBoxMouseUp = async (e) => {
     }
     
     const id = `new_${window.pendingFormType}_${Date.now()}`;
-    const scale = 1.5;
-    const pdfW = width / scale;
-    const pdfH = height / scale;
-    const pdfX = left / scale;
-    const pdfY = (wrapper.clientHeight - top - height) / scale;
+    const pdfRect = getBoxPdfRect(wrapper, { x: left, y: top, width, height });
     
     const fieldData = {
       id, pageNum, type: window.pendingFormType,
       x: left, y: top, width, height,
-      pdfX, pdfY, pdfW, pdfH,
+      ...pdfRect,
       value: window.pendingFormType === 'checkbox' ? 'Off' : '',
       isNew: true,
       color: '#000000',
@@ -950,18 +970,14 @@ export const handleBoxMouseUp = async (e) => {
     }
 
     const id = `edit_area_${Date.now()}`;
-    const scale = 1.5;
-    const pdfW = width / scale;
-    const pdfH = height / scale;
-    const pdfX = left / scale;
-    const pdfY = (wrapper.clientHeight - top - height) / scale;
+    const pdfRect = getBoxPdfRect(wrapper, { x: left, y: top, width, height });
     
     const areaData = {
       id, pageNum, type: 'edit_area',
       x: left, y: top, width, height,
-      pdfX, pdfY, pdfW, pdfH,
+      ...pdfRect,
       originalX: left, originalY: top,
-      originalPdfX: pdfX, originalPdfY: pdfY,
+      originalPdfX: pdfRect.pdfX, originalPdfY: pdfRect.pdfY,
       text: extractedText,
       fontSize: extractedFontSize,
       fontFamily: extractedFontFamily,
@@ -2257,10 +2273,13 @@ export const editPaste = () => {
   if (wrapper) {
     const formOverlay = wrapper.querySelector('.form-overlay');
     if (formOverlay) {
-      newField.pdfX = newField.x / 1.5;
-      newField.pdfY = (wrapper.clientHeight - newField.y - newField.height) / 1.5;
+      updatePdfBoxMetrics(newField, wrapper);
       
       if (newField.type === 'edit_area') {
+        newField.originalX = newField.x;
+        newField.originalY = newField.y;
+        newField.originalPdfX = newField.pdfX;
+        newField.originalPdfY = newField.pdfY;
         pdfState.editAreasData.push(newField);
         if (window.renderEditArea) window.renderEditArea(formOverlay, newField);
       } else {

@@ -33,6 +33,7 @@
   - 然后调用 `/documents/{id}/export`，轮询 `/jobs/{id}`，再获取下载 URL。
   - 后端 export job 已创建独立导出文档 ID 和下载 URL，并已用 PyMuPDF 应用 `editAreas` 文本绘制。
   - `editAreas` 导出已支持通过 `PDF_SERVICE_CJK_FONT` 或常见系统字体自动嵌入中文/CJK 字体。
+  - H5 创建、拖拽、缩放、粘贴编辑区/表单字段时，会使用当前页 `viewport.convertToPdfPoint(...)` 生成 PDF 坐标元数据。
   - 前端 `pdf-lib` 导出只作为后端失败时的实验 fallback。
 - H5 草稿链路已分流：
   - 有 `documentId` 的文档保存到 `/documents/{id}/draft`，只发送结构化编辑元数据。
@@ -236,6 +237,7 @@ GET /documents/{id}/download
 PDF 坐标通常以页面左下角为原点；浏览器/canvas 坐标通常以左上角为原点。修改元素定位、导出和绘制逻辑时：
 
 - 优先使用 `pdf.js` 的 `viewport.convertToPdfPoint(...)`。
+- 编辑区和表单字段的 `pdfX/pdfY/pdfW/pdfH` 应由当前页 viewport 计算，不要重新引入固定 `scale=1.5` 作为主路径。
 - 测试旋转页面。
 - 测试不同缩放比例。
 - 测试同一文档中页面尺寸不一致的情况。
