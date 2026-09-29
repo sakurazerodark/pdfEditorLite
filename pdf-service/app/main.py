@@ -2,17 +2,19 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import fitz
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import Response
 from pydantic import BaseModel
+
+from .storage import StorageBackend, build_storage
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -30,10 +32,6 @@ CJK_FONT_CANDIDATES = [
     "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/truetype/noto/NotoSansSC-Regular.otf",
 ]
-
-for directory in (DOCUMENTS_DIR, DRAFTS_DIR, JOBS_DIR):
-    directory.mkdir(parents=True, exist_ok=True)
-
 
 app = FastAPI(
     title="PDF Editor Lite Service",
@@ -140,30 +138,67 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def document_path(document_id: str) -> Path:
-    return DOCUMENTS_DIR / f"{document_id}.pdf"
+_STORAGE_OVERRIDE: StorageBackend | None = None
+_STORAGE_CACHE: tuple[str, StorageBackend] | None = None
 
 
-def metadata_path(document_id: str) -> Path:
-    return DOCUMENTS_DIR / f"{document_id}.json"
+def set_storage_backend(storage: StorageBackend | None) -> None:
+    """Override storage for application wiring and focused tests."""
+    global _STORAGE_OVERRIDE, _STORAGE_CACHE
+    _STORAGE_OVERRIDE = storage
+    _STORAGE_CACHE = None
 
 
-def draft_path(document_id: str) -> Path:
-    return DRAFTS_DIR / f"{document_id}.json"
+def get_storage() -> StorageBackend:
+    global _STORAGE_CACHE
+    if _STORAGE_OVERRIDE is not None:
+        return _STORAGE_OVERRIDE
+    backend_name = os.environ.get("PDF_SERVICE_STORAGE_BACKEND", "local").strip().lower()
+    if backend_name in {"local", "filesystem", "file"}:
+        # Resolve directories on every call so local tests and embedding apps
+        # can replace their data directories without rebuilding the app.
+        return build_storage(
+            backend_name=backend_name,
+            namespace_dirs={
+                "documents": DOCUMENTS_DIR,
+                "drafts": DRAFTS_DIR,
+                "jobs": JOBS_DIR,
+            },
+        )
+    if _STORAGE_CACHE is None or _STORAGE_CACHE[0] != backend_name:
+        _STORAGE_CACHE = (backend_name, build_storage(backend_name=backend_name))
+    return _STORAGE_CACHE[1]
 
 
-def job_path(job_id: str) -> Path:
-    return JOBS_DIR / f"{job_id}.json"
+def document_key(document_id: str) -> str:
+    return f"documents/{document_id}.pdf"
 
 
-def read_json(path: Path) -> dict[str, Any]:
-    if not path.exists():
+def metadata_key(document_id: str) -> str:
+    return f"documents/{document_id}.json"
+
+
+def draft_key(document_id: str) -> str:
+    return f"drafts/{document_id}.json"
+
+
+def job_key(job_id: str) -> str:
+    return f"jobs/{job_id}.json"
+
+
+def read_json(key: str) -> dict[str, Any]:
+    storage = get_storage()
+    if not storage.exists(key):
         raise HTTPException(status_code=404, detail="Not found")
-    return json.loads(path.read_text(encoding="utf-8"))
+    return json.loads(storage.read(key).decode("utf-8"))
 
 
-def write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+def write_json(key: str, payload: dict[str, Any]) -> None:
+    get_storage().put(
+        key,
+        json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"),
+        content_type="application/json",
+    )
 
 
 def public_url(request: Request, path: str) -> str:
@@ -171,8 +206,8 @@ def public_url(request: Request, path: str) -> str:
 
 
 def load_document_metadata(document_id: str) -> dict[str, Any]:
-    metadata = read_json(metadata_path(document_id))
-    if not document_path(document_id).exists():
+    metadata = read_json(metadata_key(document_id))
+    if not get_storage().exists(document_key(document_id)):
         raise HTTPException(status_code=404, detail="Document file not found")
     return metadata
 
@@ -185,8 +220,8 @@ def create_document_from_existing(
 ) -> dict[str, Any]:
     source_metadata = load_document_metadata(source_document_id)
     target_document_id = uuid.uuid4().hex
-    target_path = document_path(target_document_id)
-    shutil.copyfile(document_path(source_document_id), target_path)
+    target_key = document_key(target_document_id)
+    stored = get_storage().copy(document_key(source_document_id), target_key)
 
     source_name = source_metadata.get("name", "document.pdf")
     stem = Path(source_name).stem or "document"
@@ -196,12 +231,12 @@ def create_document_from_existing(
         "sourceDocumentId": source_document_id,
         "name": f"{stem}{name_suffix}.pdf",
         "bytesId": target_document_id,
-        "size": target_path.stat().st_size,
+        "size": stored.size,
         "createdAt": now_iso(),
         "readUrl": public_url(request, f"/documents/{target_document_id}/file"),
         "downloadUrl": public_url(request, f"/documents/{target_document_id}/file"),
     }
-    write_json(metadata_path(target_document_id), metadata)
+    write_json(metadata_key(target_document_id), metadata)
     return metadata
 
 
@@ -316,16 +351,17 @@ def create_export_document(request: Request, source_document_id: str, payload: d
 
     source_metadata = load_document_metadata(source_document_id)
     target_document_id = uuid.uuid4().hex
-    target_path = document_path(target_document_id)
+    target_key = document_key(target_document_id)
     source_name = source_metadata.get("name", "document.pdf")
     stem = Path(source_name).stem or "document"
 
     try:
-        with fitz.open(document_path(source_document_id)) as document:
+        with fitz.open(stream=get_storage().read(document_key(source_document_id)), filetype="pdf") as document:
             edits = payload.get("edits") if isinstance(payload.get("edits"), dict) else {}
             edit_areas = edits.get("editAreas") if isinstance(edits.get("editAreas"), list) else []
             apply_edit_areas(document, edit_areas)
-            document.save(target_path, garbage=4, deflate=True)
+            exported_bytes = document.tobytes(garbage=4, deflate=True)
+            stored = get_storage().put(target_key, exported_bytes, content_type="application/pdf")
     except Exception as exc:
         raise HTTPException(status_code=422, detail=f"Failed to export PDF: {exc}") from exc
 
@@ -335,12 +371,12 @@ def create_export_document(request: Request, source_document_id: str, payload: d
         "sourceDocumentId": source_document_id,
         "name": f"{stem}-exported.pdf",
         "bytesId": target_document_id,
-        "size": target_path.stat().st_size,
+        "size": stored.size,
         "createdAt": now_iso(),
         "readUrl": public_url(request, f"/documents/{target_document_id}/file"),
         "downloadUrl": public_url(request, f"/documents/{target_document_id}/file"),
     }
-    write_json(metadata_path(target_document_id), metadata)
+    write_json(metadata_key(target_document_id), metadata)
     return metadata
 
 
@@ -373,21 +409,19 @@ async def upload_document(
         raise HTTPException(status_code=400, detail="Only PDF uploads are supported")
 
     document_id = uuid.uuid4().hex
-    path = document_path(document_id)
-    with path.open("wb") as output:
-        shutil.copyfileobj(file.file, output)
+    stored = get_storage().put(document_key(document_id), file.file, content_type="application/pdf")
 
     metadata = {
         "id": document_id,
         "documentId": document_id,
         "name": fileName or file.filename or "document.pdf",
         "bytesId": document_id,
-        "size": path.stat().st_size,
+        "size": stored.size,
         "createdAt": now_iso(),
         "readUrl": public_url(request, f"/documents/{document_id}/file"),
         "downloadUrl": public_url(request, f"/documents/{document_id}/file"),
     }
-    write_json(metadata_path(document_id), metadata)
+    write_json(metadata_key(document_id), metadata)
     return metadata
 
 
@@ -402,12 +436,17 @@ def get_document(request: Request, document_id: str) -> dict[str, Any]:
 
 
 @app.get("/documents/{document_id}/file", tags=["documents"])
-def read_document_file(document_id: str) -> FileResponse:
+def read_document_file(document_id: str) -> Response:
     metadata = load_document_metadata(document_id)
-    return FileResponse(
-        document_path(document_id),
+    return Response(
+        content=get_storage().read(document_key(document_id)),
         media_type="application/pdf",
-        filename=metadata.get("name", "document.pdf"),
+        headers={
+            "Content-Disposition": (
+                "inline; filename*=UTF-8''"
+                + quote(str(metadata.get("name", "document.pdf")))
+            )
+        },
     )
 
 
@@ -417,33 +456,31 @@ def save_draft(document_id: str, payload: DraftPayload) -> dict[str, Any]:
     draft = payload.model_dump()
     draft["documentId"] = document_id
     draft["updatedAt"] = now_iso()
-    write_json(draft_path(document_id), draft)
+    write_json(draft_key(document_id), draft)
     return {"documentId": document_id, "status": "saved", "updatedAt": draft["updatedAt"]}
 
 
 @app.get("/documents/{document_id}/draft", response_model=DraftPayload, tags=["drafts"])
 def get_draft(document_id: str) -> dict[str, Any]:
     load_document_metadata(document_id)
-    return read_json(draft_path(document_id))
+    return read_json(draft_key(document_id))
 
 
 @app.delete("/documents/{document_id}/draft", response_model=DraftDeleteResponse, tags=["drafts"])
 def delete_draft(document_id: str) -> dict[str, Any]:
     load_document_metadata(document_id)
-    path = draft_path(document_id)
-    if path.exists():
-        path.unlink()
+    get_storage().delete(draft_key(document_id))
     return {"documentId": document_id, "status": "deleted"}
 
 
 @app.get("/documents/{document_id}/drafts", response_model=DraftListResponse, tags=["drafts"])
 def list_document_drafts(document_id: str) -> dict[str, Any]:
     load_document_metadata(document_id)
-    path = draft_path(document_id)
-    if not path.exists():
+    storage = get_storage()
+    if not storage.exists(draft_key(document_id)):
         return {"documentId": document_id, "drafts": [], "hasDraft": False}
 
-    draft = read_json(path)
+    draft = read_json(draft_key(document_id))
     return {
         "documentId": document_id,
         "drafts": [summarize_draft(document_id, draft)],
@@ -469,7 +506,7 @@ def create_completed_job(request: Request, document_id: str, kind: str, payload:
     if kind == "ocr" and payload.get("scope") == "region":
         job["text"] = ""
         job["resultText"] = ""
-    write_json(job_path(job_id), job)
+    write_json(job_key(job_id), job)
     return job
 
 
@@ -481,7 +518,7 @@ def export_document(request: Request, document_id: str, payload: JsonPayload) ->
     job["exportedDocumentId"] = export_metadata["documentId"]
     job["downloadUrl"] = export_metadata["downloadUrl"]
     job["readUrl"] = export_metadata["readUrl"]
-    write_json(job_path(job["jobId"]), job)
+    write_json(job_key(job["jobId"]), job)
     return job
 
 
@@ -492,7 +529,7 @@ def ocr_document(request: Request, document_id: str, payload: JsonPayload) -> di
 
 @app.get("/jobs/{job_id}", response_model=JobResponse, tags=["jobs"])
 def get_job(job_id: str) -> dict[str, Any]:
-    return read_json(job_path(job_id))
+    return read_json(job_key(job_id))
 
 
 @app.get("/documents/{document_id}/download", response_model=DownloadResponse, tags=["documents"])

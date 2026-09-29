@@ -57,7 +57,7 @@
 - `pdf-service` 导出已有独立结果文档、`editAreas` 文本绘制和 CJK 字体嵌入测试，但还没有真实批注绘制、表单扁平化、页面操作应用。
 - `pdf-service` 还没有真实 OCR 引擎集成；当前 OCR job 是联调 stub。
 - 后端 job 目前是同步完成，没有 Redis/Celery/RQ/Arq 队列。
-- 文件存储当前是本地 `.data/`，生产应迁移到 OSS/COS/S3 兼容对象存储或后端临时存储。
+- 文件存储已抽象为后端接口，默认使用本地 `.data/`；可通过 `PDF_SERVICE_STORAGE_BACKEND=s3` 切换到 S3 兼容对象存储，生产仍应配置合适的对象存储生命周期和临时文件策略。
 - `uniapp-h5/src/utils/pdfManager.js` 仍然职责过重，包含大量 DOM 级操作，后续应渐进拆分。
 - 后端草稿目前只有单文档摘要/删除能力，还没有跨文档草稿列表、搜索、批量删除或用户隔离。
 

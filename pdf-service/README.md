@@ -16,10 +16,28 @@ Optional CJK font override for export:
 set PDF_SERVICE_CJK_FONT=C:\Windows\Fonts\NotoSansSC-VF.ttf
 ```
 
+Storage defaults to local files under `pdf-service/.data/`. The service uses a
+storage backend interface for documents, metadata, drafts, and jobs. To use an
+S3-compatible object store, install the `boto3` dependency and configure:
+
+```bash
+set PDF_SERVICE_STORAGE_BACKEND=s3
+set PDF_SERVICE_S3_BUCKET=pdf-editor
+set PDF_SERVICE_S3_PREFIX=pdf-editor-lite
+set PDF_SERVICE_S3_ENDPOINT_URL=https://s3.example.com
+set AWS_DEFAULT_REGION=us-east-1
+```
+
+The endpoint URL is optional for AWS S3 and useful for MinIO, COS, and other
+S3-compatible providers. API download URLs remain served by this service, so
+the bucket can stay private.
+
 Run smoke tests:
 
 ```bash
 pytest
 ```
 
-Files are stored under `.data/` for local development. Jobs are still synchronous. Export currently creates a separate result document and applies `editAreas` text with PyMuPDF; OCR remains a stub until the production OCR pipeline is added.
+Jobs are still synchronous. Export currently creates a separate result document
+and applies `editAreas` text with PyMuPDF; OCR remains a stub until the
+production OCR pipeline is added.
