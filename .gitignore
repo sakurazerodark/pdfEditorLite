@@ -21,7 +21,6 @@ vendor/
 __pycache__/
 *.py[cod]
 *$py.class
-/pyproject.toml
 .venv/
 venv/
 ENV/
