@@ -1,2 +1,0 @@
-# Compatibility entry point. Canonical dependencies live in pyproject.toml.
--e .[dev,s3]

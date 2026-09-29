@@ -6,13 +6,12 @@ Development FastAPI service for the H5 editor.
 cd pdf-service
 python -m venv .venv
 .venv\Scripts\activate
-pip install -r requirements.txt
+python -m pip install -e ".[dev,s3]"
 uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 ```
 
-Dependency metadata is maintained in `pyproject.toml`. The requirements file
-above remains a compatibility entry point and installs the development and S3
-extras together.
+Dependency metadata and optional development/S3 extras are maintained in
+`pyproject.toml`.
 
 Optional CJK font override for export:
 

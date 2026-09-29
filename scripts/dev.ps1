@@ -9,8 +9,8 @@ $root = Split-Path -Parent $PSScriptRoot
 $apiDir = Join-Path $root "pdf-service"
 $h5Dir = Join-Path $root "uniapp-h5"
 
-if (-not (Test-Path (Join-Path $apiDir "requirements.txt"))) {
-  throw "Missing pdf-service/requirements.txt"
+if (-not (Test-Path (Join-Path $apiDir "pyproject.toml"))) {
+  throw "Missing pdf-service/pyproject.toml"
 }
 
 if (-not (Test-Path (Join-Path $h5Dir "package.json"))) {

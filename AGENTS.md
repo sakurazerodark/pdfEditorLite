@@ -107,7 +107,7 @@ npm run dev
 cd pdf-service
 python -m venv .venv
 .venv\Scripts\activate
-pip install -r requirements.txt
+python -m pip install -e ".[dev,s3]"
 uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 pytest
 ```
