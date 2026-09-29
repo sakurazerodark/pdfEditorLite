@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import uuid
+import importlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -148,6 +149,13 @@ def now_iso() -> str:
 _STORAGE_OVERRIDE: StorageBackend | None = None
 _STORAGE_CACHE: tuple[str, StorageBackend] | None = None
 _JSON_STORAGE_LOCK = RLock()
+JOB_BACKEND_ENV = "PDF_SERVICE_JOB_BACKEND"
+REDIS_URL_ENV = "PDF_SERVICE_REDIS_URL"
+RQ_QUEUE_ENV = "PDF_SERVICE_RQ_QUEUE"
+
+
+class JobQueueUnavailable(RuntimeError):
+    """Raised when the selected queue backend cannot accept a job."""
 
 
 def set_storage_backend(storage: StorageBackend | None) -> None:
@@ -688,6 +696,28 @@ def _job_worker_count() -> int:
 JOB_EXECUTOR = ThreadPoolExecutor(max_workers=_job_worker_count(), thread_name_prefix="pdf-service-job")
 
 
+def get_rq_dependencies() -> tuple[Any, Any]:
+    try:
+        rq_module = importlib.import_module("rq")
+        redis_module = importlib.import_module("redis")
+    except ImportError as exc:
+        raise JobQueueUnavailable(
+            "RQ backend dependencies are missing; install them with uv sync --extra rq."
+        ) from exc
+    return rq_module, redis_module
+
+
+def enqueue_rq_job(job_id: str, base_url: str) -> None:
+    redis_url = os.environ.get(REDIS_URL_ENV, "").strip()
+    if not redis_url:
+        raise JobQueueUnavailable(f"{REDIS_URL_ENV} is required when {JOB_BACKEND_ENV}=rq.")
+    rq_module, redis_module = get_rq_dependencies()
+    connection = redis_module.Redis.from_url(redis_url)
+    queue_name = os.environ.get(RQ_QUEUE_ENV, "pdf-service").strip() or "pdf-service"
+    queue = rq_module.Queue(name=queue_name, connection=connection)
+    queue.enqueue("app.main.run_queued_job", job_id, base_url, job_id=job_id)
+
+
 def create_queued_job(request: Request, document_id: str, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
     load_document_metadata(document_id)
     job_id = uuid.uuid4().hex
@@ -707,8 +737,17 @@ def create_queued_job(request: Request, document_id: str, kind: str, payload: di
     }
     write_json(job_key(job_id), job)
     try:
-        JOB_EXECUTOR.submit(run_queued_job, job_id, str(request.base_url).rstrip("/"))
-    except RuntimeError as exc:
+        backend = os.environ.get(JOB_BACKEND_ENV, "thread").strip().lower() or "thread"
+        base_url = str(request.base_url).rstrip("/")
+        if backend == "thread":
+            JOB_EXECUTOR.submit(run_queued_job, job_id, base_url)
+        elif backend == "rq":
+            enqueue_rq_job(job_id, base_url)
+        else:
+            raise JobQueueUnavailable(
+                f"Unsupported {JOB_BACKEND_ENV}={backend!r}; use thread or rq."
+            )
+    except Exception as exc:
         job.update(status="failed", completedAt=now_iso(), error=f"Job queue unavailable: {exc}")
         write_json(job_key(job_id), job)
     return job

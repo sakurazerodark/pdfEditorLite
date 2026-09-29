@@ -570,6 +570,44 @@ def test_ocr_engine_detection_never_returns_success_without_runtime(monkeypatch)
         ocr.run_ocr(b"not a pdf", {"scope": "full"})
 
 
+def test_rq_backend_enqueues_without_running_in_api_process(client, monkeypatch):
+    document_id = upload_valid_pdf(client)["documentId"]
+    calls = []
+
+    def fake_enqueue(job_id, base_url):
+        calls.append((job_id, base_url))
+
+    monkeypatch.setenv(main.JOB_BACKEND_ENV, "rq")
+    monkeypatch.setenv(main.REDIS_URL_ENV, "redis://localhost:6379/0")
+    monkeypatch.setattr(main, "enqueue_rq_job", fake_enqueue)
+    response = client.post(f"/documents/{document_id}/ocr", json={"scope": "full"})
+    assert response.status_code == 200
+    job = response.json()
+    assert job["status"] == "queued"
+    assert calls == [(job["jobId"], "http://testserver")]
+
+
+def test_rq_backend_missing_configuration_persists_failure(client, monkeypatch):
+    document_id = upload_valid_pdf(client)["documentId"]
+    monkeypatch.setenv(main.JOB_BACKEND_ENV, "rq")
+    monkeypatch.delenv(main.REDIS_URL_ENV, raising=False)
+    response = client.post(f"/documents/{document_id}/ocr", json={"scope": "full"})
+    assert response.status_code == 200
+    job = response.json()
+    assert job["status"] == "failed"
+    assert main.REDIS_URL_ENV in job["error"]
+
+
+def test_unknown_job_backend_persists_failure(client, monkeypatch):
+    document_id = upload_valid_pdf(client)["documentId"]
+    monkeypatch.setenv(main.JOB_BACKEND_ENV, "not-a-backend")
+    response = client.post(f"/documents/{document_id}/ocr", json={"scope": "full"})
+    assert response.status_code == 200
+    job = response.json()
+    assert job["status"] == "failed"
+    assert "Unsupported" in job["error"]
+
+
 def test_region_ocr_job(client, monkeypatch):
     document_id = upload_pdf(client)["documentId"]
     payload = {

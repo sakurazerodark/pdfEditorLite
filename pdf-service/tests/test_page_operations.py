@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 
 import fitz
+import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
@@ -21,6 +22,20 @@ def make_pdf(page_sizes=((200, 300), (300, 200), (250, 350), (350, 250))):
 
 def open_pdf(data):
     return fitz.open(stream=data, filetype="pdf")
+
+
+def make_mixed_geometry_pdf():
+    document = fitz.open()
+    first = document.new_page(width=400, height=600)
+    first.set_cropbox(fitz.Rect(50, 70, 350, 520))
+    first.set_rotation(90)
+    first.insert_text((80, 100), "rotated-crop")
+    second = document.new_page(width=612, height=792)
+    second.set_cropbox(fitz.Rect(20, 30, 580, 740))
+    second.insert_text((40, 60), "letter-crop")
+    data = document.tobytes()
+    document.close()
+    return data
 
 
 def test_insert_delete_rotate_and_reorder_preserve_expected_page_maps():
@@ -85,6 +100,62 @@ def test_edit_metadata_remapping_drops_deleted_pages():
     }
 
 
+def test_mixed_sizes_rotation_and_cropbox_survive_structure_operations():
+    source = make_mixed_geometry_pdf()
+    original = open_pdf(source)
+    original_geometry = [
+        (page.rect, page.cropbox, page.rotation, page.mediabox)
+        for page in original
+    ]
+    original.close()
+
+    reordered = apply_page_operation(source, "reorder", {"order": [1, 0]})
+    reordered_pdf = open_pdf(reordered["documentBytes"])
+    assert reordered["pageMap"] == [2, 1]
+    assert reordered_pdf[0].rotation == original_geometry[1][2]
+    assert reordered_pdf[0].cropbox == original_geometry[1][1]
+    assert reordered_pdf[1].rotation == original_geometry[0][2]
+    assert reordered_pdf[1].cropbox == original_geometry[0][1]
+    reordered_pdf.close()
+
+    split = apply_page_operation(source, "split", {"startPage": 2, "count": 1})
+    remaining_pdf = open_pdf(split["documentBytes"])
+    extracted_pdf = open_pdf(split["splitDocumentBytes"])
+    assert remaining_pdf.page_count == 1
+    assert extracted_pdf.page_count == 1
+    assert extracted_pdf[0].rotation == original_geometry[1][2]
+    assert extracted_pdf[0].cropbox == original_geometry[1][1]
+    assert remaining_pdf[0].rotation == original_geometry[0][2]
+    assert remaining_pdf[0].cropbox == original_geometry[0][1]
+    remaining_pdf.close()
+    extracted_pdf.close()
+
+    inserted = apply_page_operation(source, "insert", {"afterPage": 0, "count": 1, "size": "auto"})
+    inserted_pdf = open_pdf(inserted["documentBytes"])
+    assert inserted["pageMap"] == [2, 3]
+    # Auto insertion follows the visible (rotation-aware) page rectangle.
+    assert inserted_pdf[0].rect.width == pytest.approx(original_geometry[0][0].width)
+    assert inserted_pdf[0].rect.height == pytest.approx(original_geometry[0][0].height)
+    inserted_pdf.close()
+
+
+def test_page_range_edges_reject_empty_or_all_page_results_and_clamp_tail():
+    source = make_pdf(((200, 300), (300, 200), (250, 350)))
+
+    with pytest.raises(ValueError, match="At least one page"):
+        apply_page_operation(source, "delete", {"startPage": 1, "count": 99})
+    with pytest.raises(ValueError, match="At least one page"):
+        apply_page_operation(source, "split", {"startPage": 1, "count": 99})
+    with pytest.raises(ValueError, match="outside"):
+        apply_page_operation(source, "delete", {"startPage": 0, "count": 1})
+    with pytest.raises(ValueError, match="outside"):
+        apply_page_operation(source, "split", {"startPage": 4, "count": 1})
+
+    deleted = apply_page_operation(source, "delete", {"startPage": 3, "count": 99})
+    deleted_pdf = open_pdf(deleted["documentBytes"])
+    assert deleted_pdf.page_count == 2
+    assert deleted["pageMap"] == [1, 2, None]
+    deleted_pdf.close()
 def test_router_persists_result_document_job_and_mapped_draft(tmp_path: Path):
     storage = LocalFileStorage({name: tmp_path / name for name in ("documents", "drafts", "jobs")})
     source_bytes = make_pdf()

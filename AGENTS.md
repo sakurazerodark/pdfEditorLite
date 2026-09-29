@@ -63,7 +63,7 @@
 ### 仍未完成
 
 - OCR 引擎由系统提供：当前开发环境未安装 Tesseract/OCRmyPDF，缺少引擎时任务会明确进入 failed；部署环境仍需安装引擎及语言数据并执行真实 PDF 集成验证。
-- 导出/OCR worker 目前是进程内线程池，无法在服务重启后恢复执行，也不适合多进程生产部署；需迁移到 Redis + Celery/RQ/Arq 等持久队列。页面操作目前在 HTTP 请求内同步执行。
+- 默认导出/OCR worker 使用进程内线程池；可通过 PDF_SERVICE_JOB_BACKEND=rq、PDF_SERVICE_REDIS_URL 和可选 PDF_SERVICE_RQ_QUEUE 切换到 RQ/Redis。页面操作目前在 HTTP 请求内同步执行。
 - 页面操作的 AcroForm 控件保留、跨文档合并后的表单行为、旋转/CropBox/异尺寸页面等边界仍需补充验证。
 - S3 兼容存储实现已完成，但尚未对真实云端兼容存储验证凭证、生命周期、临时文件和故障恢复策略。
 - pdfManager.js 仍然职责过重；页面结构操作已后端化，但渲染、导出、OCR、表单和 UI 编排仍需渐进拆分。
@@ -201,6 +201,8 @@ POST /drafts/bulk-delete：批量删除草稿，payload 为 documentIds。
 POST /documents/{id}/export：创建导出任务，worker 更新 queued/running/succeeded/failed 状态。
 POST /documents/{id}/ocr：创建全文或局部 OCR 任务。
 POST /documents/{id}/page-operations：执行 insert/delete/rotate/reorder/merge/split 并返回结果文档及页码映射。
+
+RQ worker：uv run --extra rq rq worker pdf-service（在 pdf-service 目录执行）。
 GET /jobs/{id}：查询导出/OCR/page-operation 任务状态及结果字段。
 GET /documents/{id}/download：获取下载 URL JSON。
 
@@ -210,7 +212,7 @@ GET /documents/{id}/download：获取下载 URL JSON。
 
 已完成前后端协同 MVP、可切换存储抽象、真实 OCR/导出处理代码、页面操作迁移和跨文档草稿管理。后续按以下顺序收尾：
 
-1. 将导出/OCR worker 迁移到可恢复的持久队列，并让页面操作任务异步执行。
+1. 在生产环境启用 RQ/Redis 或其他可恢复队列，并让页面操作任务异步执行；本地开发可继续使用默认 thread 后端。
 2. 在装有 OCRmyPDF/Tesseract 的目标环境验证全文/局部 OCR、中文语言包、超时和失败恢复。
 3. 补齐导出及页面操作边界测试：旋转/CropBox、异尺寸页面、表单控件、CJK 文本及合并/拆分后的内容映射。
 4. 接入用户身份与权限，按用户隔离文档及跨文档草稿的列表、搜索和删除。

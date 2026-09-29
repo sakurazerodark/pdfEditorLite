@@ -3,7 +3,7 @@ import { PDFDocument, PDFName, degrees, StandardFonts, rgb, BlendMode } from 'pd
 import { pdfState, pdfDocRef } from './pdfState.js';
 import { markRaw } from 'vue';
 import { createPdfTab } from './pdfRuntimeStore.js';
-import { runPageOperation } from './pageOperationsApi.js';
+import { createPageOperationManager } from './pageOperationManager.js';
 import {
   assertBackendReady,
   createExportJob,
@@ -59,7 +59,7 @@ const getPageOperationEdits = () => ({
   editAreas: cloneJson(pdfState.editAreasData)
 });
 
-const runCurrentPageOperation = async (operation, options = {}, additionalDocumentIds = []) => {
+const runCurrentPageOperationLegacy = async (operation, options = {}, additionalDocumentIds = []) => {
   const tab = getCurrentTab();
   if (!tab) throw new Error('No active PDF tab');
   const sourceDocumentId = await ensureBackendDocument(tab, () => {
@@ -83,6 +83,13 @@ const runCurrentPageOperation = async (operation, options = {}, additionalDocume
   if (window.saveHistoryState) window.saveHistoryState(`Page ${operation}`);
   return { tab, result };
 };
+
+// Page-operation state transitions live in pageOperationManager; this wrapper
+// preserves the existing internal call sites and public behavior.
+const runCurrentPageOperation = (...args) => createPageOperationManager({
+  ensureBackendDocument,
+  renderPdfFromBytes
+})(...args);
 
 const getBoxPdfRect = (wrapper, { x, y, width, height }) => {
   const viewport = wrapper?.__pdfViewport;
