@@ -1,0 +1,278 @@
+"""Reusable PDF page structure operations and their API router.
+
+The router is intentionally independent from ``main``. The application wires
+its existing storage and metadata helpers into ``create_page_operations_router``.
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+from copy import deepcopy
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+import fitz
+from fastapi import APIRouter, HTTPException, Request
+
+from app.storage import StorageBackend
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def map_edit_metadata(edits: dict[str, Any], page_map: list[int | None]) -> dict[str, Any]:
+    """Remap one-based pageNum values while preserving each edit payload."""
+    mapped = deepcopy(edits)
+    for key in ("annotations", "formFields", "editAreas"):
+        items = edits.get(key)
+        if not isinstance(items, list):
+            continue
+        output = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            try:
+                source_page_num = int(item.get("pageNum"))
+            except (TypeError, ValueError):
+                continue
+            if source_page_num < 1 or source_page_num > len(page_map):
+                continue
+            target_page_num = page_map[source_page_num - 1]
+            if target_page_num is not None:
+                output.append({**item, "pageNum": target_page_num})
+        mapped[key] = output
+    return mapped
+
+
+def _page_count(document: fitz.Document) -> int:
+    return document.page_count
+
+
+def _validated_range(start_page: Any, count: Any, page_count: int) -> tuple[int, int]:
+    try:
+        start = int(start_page)
+        requested_count = int(count)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("startPage and count must be integers") from exc
+    if start < 1 or requested_count < 1 or start > page_count:
+        raise ValueError("Page range is outside the document")
+    actual_count = min(requested_count, page_count - start + 1)
+    if actual_count >= page_count:
+        raise ValueError("At least one page must remain in the document")
+    return start - 1, actual_count
+
+
+def _serialize(document: fitz.Document) -> bytes:
+    return document.tobytes(garbage=4, deflate=True)
+
+
+def apply_page_operation(
+    source_bytes: bytes,
+    operation: str,
+    options: dict[str, Any] | None = None,
+    additional_sources: list[bytes] | None = None,
+) -> dict[str, Any]:
+    """Apply an operation and return PDFs plus source-page to result mappings.
+
+    Mapping arrays are indexed by source page (zero based); values are result
+    page numbers (one based), or ``None`` when a page was removed/extracted.
+    """
+    options = options or {}
+    additional_sources = additional_sources or []
+    try:
+        with fitz.open(stream=source_bytes, filetype="pdf") as document:
+            original_count = _page_count(document)
+            if not original_count:
+                raise ValueError("The source PDF contains no pages")
+
+            if operation == "insert":
+                try:
+                    after_page = int(options.get("afterPage", 0))
+                    count = int(options.get("count", 1))
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("afterPage and count must be integers") from exc
+                if after_page < 0 or after_page > original_count or count < 1 or count > 100:
+                    raise ValueError("Invalid insert position or page count")
+                sizes = {
+                    "a4": (595.28, 841.89), "a3": (841.89, 1190.55),
+                    "a5": (419.53, 595.28), "b5": (498.90, 708.66),
+                    "letter": (612.0, 792.0),
+                }
+                size = str(options.get("size", "auto")).lower()
+                if size == "auto":
+                    ref_index = max(0, min(after_page - 1, original_count - 1))
+                    rect = document.load_page(ref_index).rect
+                    width, height = rect.width, rect.height
+                elif size in sizes:
+                    width, height = sizes[size]
+                else:
+                    raise ValueError("Unsupported page size")
+                for offset in range(count):
+                    document.new_page(pno=after_page + offset, width=width, height=height)
+                return {"documentBytes": _serialize(document), "pageMap": [i + 1 if i < after_page else i + count + 1 for i in range(original_count)]}
+
+            if operation == "delete":
+                start_index, count = _validated_range(options.get("startPage"), options.get("count"), original_count)
+                end_index = start_index + count
+                for index in range(end_index - 1, start_index - 1, -1):
+                    document.delete_page(index)
+                page_map = [
+                    None if start_index <= i < end_index else (i + 1 if i < start_index else i - count + 1)
+                    for i in range(original_count)
+                ]
+                return {"documentBytes": _serialize(document), "pageMap": page_map}
+
+            if operation == "rotate":
+                try:
+                    page_num = int(options.get("pageNum"))
+                    rotation = int(options.get("degrees", 90))
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("pageNum and degrees must be integers") from exc
+                if page_num < 1 or page_num > original_count or rotation % 90:
+                    raise ValueError("Rotation requires a valid page and a multiple of 90 degrees")
+                page = document.load_page(page_num - 1)
+                page.set_rotation((page.rotation + rotation) % 360)
+                return {"documentBytes": _serialize(document), "pageMap": list(range(1, original_count + 1))}
+
+            if operation == "reorder":
+                order = options.get("order")
+                if not isinstance(order, list) or len(order) != original_count:
+                    raise ValueError("order must contain every page index")
+                try:
+                    order = [int(index) for index in order]
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("order must contain integer page indexes") from exc
+                if sorted(order) != list(range(original_count)):
+                    raise ValueError("order must be a permutation of zero-based page indexes")
+                document.select(order)
+                page_map = [0] * original_count
+                for new_index, old_index in enumerate(order):
+                    page_map[old_index] = new_index + 1
+                return {"documentBytes": _serialize(document), "pageMap": page_map}
+
+            if operation == "merge":
+                for extra_bytes in additional_sources:
+                    with fitz.open(stream=extra_bytes, filetype="pdf") as extra_document:
+                        if extra_document.page_count == 0:
+                            continue
+                        document.insert_pdf(extra_document, links=True, annots=True)
+                return {"documentBytes": _serialize(document), "pageMap": list(range(1, original_count + 1))}
+
+            if operation == "split":
+                start_index, count = _validated_range(options.get("startPage"), options.get("count"), original_count)
+                end_index = start_index + count - 1
+                extracted = fitz.open()
+                try:
+                    extracted.insert_pdf(document, from_page=start_index, to_page=end_index, links=True, annots=True)
+                    for index in range(end_index, start_index - 1, -1):
+                        document.delete_page(index)
+                    remaining_map = [
+                        None if start_index <= i <= end_index else (i + 1 if i < start_index else i - count + 1)
+                        for i in range(original_count)
+                    ]
+                    extracted_map = [i - start_index + 1 if start_index <= i <= end_index else None for i in range(original_count)]
+                    return {"documentBytes": _serialize(document), "pageMap": remaining_map, "splitDocumentBytes": _serialize(extracted), "splitPageMap": extracted_map}
+                finally:
+                    extracted.close()
+
+            raise ValueError(f"Unsupported page operation: {operation}")
+    except (fitz.FileDataError, fitz.EmptyFileError) as exc:
+        raise ValueError(f"Invalid or unreadable PDF: {exc}") from exc
+
+
+def create_page_operations_router(
+    *,
+    get_storage: Callable[[], StorageBackend],
+    load_document_metadata: Callable[[str], dict[str, Any]],
+    public_url: Callable[[Request, str], str],
+) -> APIRouter:
+    """Build routes using the host service's established storage wiring."""
+    router = APIRouter(tags=["page operations"])
+
+    @router.post("/documents/{document_id}/page-operations")
+    def run_page_operation(request: Request, document_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        source_metadata = load_document_metadata(document_id)
+        operation = str(payload.get("operation") or "").lower()
+        options = payload.get("options") if isinstance(payload.get("options"), dict) else {}
+        edits = payload.get("edits") if isinstance(payload.get("edits"), dict) else {}
+        extra_ids = payload.get("additionalDocumentIds") if isinstance(payload.get("additionalDocumentIds"), list) else []
+        if operation != "merge" and extra_ids:
+            raise HTTPException(status_code=422, detail="additionalDocumentIds are only valid for merge")
+
+        storage = get_storage()
+        try:
+            source_bytes = storage.read(f"documents/{document_id}.pdf")
+            additional_sources: list[bytes] = []
+            additional_names: list[str] = []
+            for extra_id in extra_ids:
+                extra_id = str(extra_id)
+                if extra_id == document_id:
+                    raise ValueError("A document cannot be merged into itself")
+                extra_metadata = load_document_metadata(extra_id)
+                additional_sources.append(storage.read(f"documents/{extra_id}.pdf"))
+                additional_names.append(str(extra_metadata.get("name") or "document.pdf"))
+            result = apply_page_operation(source_bytes, operation, options, additional_sources)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"Page operation failed: {exc}") from exc
+
+        def store_result(data: bytes, name_suffix: str) -> dict[str, Any]:
+            result_id = uuid.uuid4().hex
+            key = f"documents/{result_id}.pdf"
+            stored = storage.put(key, data, content_type="application/pdf")
+            original_name = str(source_metadata.get("name") or "document.pdf")
+            stem = Path(original_name).stem or "document"
+            metadata = {
+                "id": result_id, "documentId": result_id,
+                "sourceDocumentId": document_id, "name": f"{stem}{name_suffix}.pdf",
+                "bytesId": result_id, "size": stored.size, "createdAt": now_iso(),
+                "readUrl": public_url(request, f"/documents/{result_id}/file"),
+                "downloadUrl": public_url(request, f"/documents/{result_id}/file"),
+            }
+            storage.put(f"documents/{result_id}.json", json.dumps(metadata, ensure_ascii=False, indent=2).encode("utf-8"), content_type="application/json")
+            return metadata
+
+        def store_mapped_draft(metadata: dict[str, Any], page_map: list[int | None]) -> None:
+            if not edits:
+                return
+            draft = {
+                "schemaVersion": payload.get("schemaVersion", 1),
+                "documentId": metadata["documentId"],
+                "sourceDocumentId": document_id,
+                "updatedAt": now_iso(),
+                "edits": map_edit_metadata(edits, page_map),
+            }
+            storage.put(f"drafts/{metadata['documentId']}.json", json.dumps(draft, ensure_ascii=False, indent=2).encode("utf-8"), content_type="application/json")
+
+        target = store_result(result["documentBytes"], f"-{operation}")
+        store_mapped_draft(target, result["pageMap"])
+        job_id = uuid.uuid4().hex
+        job: dict[str, Any] = {
+            "id": job_id, "jobId": job_id, "documentId": document_id,
+            "kind": "page_operation", "operation": operation, "status": "succeeded",
+            "createdAt": now_iso(), "completedAt": now_iso(),
+            "payload": payload, "resultDocumentId": target["documentId"],
+            "document": target, "readUrl": target["readUrl"],
+            "downloadUrl": target["downloadUrl"], "pageMap": result["pageMap"],
+        }
+        if operation == "split":
+            extracted = store_result(result["splitDocumentBytes"], "-split")
+            store_mapped_draft(extracted, result["splitPageMap"])
+            job.update({
+                "splitDocumentId": extracted["documentId"],
+                "splitDocument": extracted,
+                "splitReadUrl": extracted["readUrl"],
+                "splitDownloadUrl": extracted["downloadUrl"],
+                "splitPageMap": result["splitPageMap"],
+            })
+        if operation == "merge":
+            job["additionalDocumentIds"] = extra_ids
+            job["additionalDocumentNames"] = additional_names
+        storage.put(f"jobs/{job_id}.json", json.dumps(job, ensure_ascii=False, indent=2).encode("utf-8"), content_type="application/json")
+        return job
+
+    return router

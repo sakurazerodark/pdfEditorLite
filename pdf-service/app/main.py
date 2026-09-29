@@ -3,8 +3,10 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import RLock
 from typing import Any
 from urllib.parse import quote
 
@@ -15,6 +17,9 @@ from fastapi.responses import Response
 from pydantic import BaseModel
 
 from .storage import StorageBackend, build_storage
+from .ocr import run_ocr
+from .drafts_api import create_drafts_router
+from .page_operations import create_page_operations_router
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -119,7 +124,9 @@ class JobResponse(BaseModel):
     kind: str
     status: str
     createdAt: str
+    startedAt: str | None = None
     completedAt: str | None = None
+    error: str | None = None
     payload: dict[str, Any]
     readUrl: str | None = None
     downloadUrl: str | None = None
@@ -140,6 +147,7 @@ def now_iso() -> str:
 
 _STORAGE_OVERRIDE: StorageBackend | None = None
 _STORAGE_CACHE: tuple[str, StorageBackend] | None = None
+_JSON_STORAGE_LOCK = RLock()
 
 
 def set_storage_backend(storage: StorageBackend | None) -> None:
@@ -187,22 +195,28 @@ def job_key(job_id: str) -> str:
 
 
 def read_json(key: str) -> dict[str, Any]:
-    storage = get_storage()
-    if not storage.exists(key):
-        raise HTTPException(status_code=404, detail="Not found")
-    return json.loads(storage.read(key).decode("utf-8"))
+    with _JSON_STORAGE_LOCK:
+        storage = get_storage()
+        if not storage.exists(key):
+            raise HTTPException(status_code=404, detail="Not found")
+        return json.loads(storage.read(key).decode("utf-8"))
 
 
 def write_json(key: str, payload: dict[str, Any]) -> None:
-    get_storage().put(
-        key,
-        json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"),
-        content_type="application/json",
-    )
+    with _JSON_STORAGE_LOCK:
+        get_storage().put(
+            key,
+            json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"),
+            content_type="application/json",
+        )
 
 
 def public_url(request: Request, path: str) -> str:
     return str(request.base_url).rstrip("/") + path
+
+
+def public_url_from_base(base_url: str, path: str) -> str:
+    return base_url.rstrip("/") + path
 
 
 def load_document_metadata(document_id: str) -> dict[str, Any]:
@@ -213,10 +227,11 @@ def load_document_metadata(document_id: str) -> dict[str, Any]:
 
 
 def create_document_from_existing(
-    request: Request,
+    request: Request | None,
     source_document_id: str,
     *,
     name_suffix: str,
+    base_url: str | None = None,
 ) -> dict[str, Any]:
     source_metadata = load_document_metadata(source_document_id)
     target_document_id = uuid.uuid4().hex
@@ -233,8 +248,8 @@ def create_document_from_existing(
         "bytesId": target_document_id,
         "size": stored.size,
         "createdAt": now_iso(),
-        "readUrl": public_url(request, f"/documents/{target_document_id}/file"),
-        "downloadUrl": public_url(request, f"/documents/{target_document_id}/file"),
+        "readUrl": public_url_from_base(base_url or str(request.base_url), f"/documents/{target_document_id}/file"),
+        "downloadUrl": public_url_from_base(base_url or str(request.base_url), f"/documents/{target_document_id}/file"),
     }
     write_json(metadata_key(target_document_id), metadata)
     return metadata
@@ -505,9 +520,17 @@ def apply_form_fields(document: fitz.Document, fields: list[dict[str, Any]]) -> 
             widget.update()
 
 
-def create_export_document(request: Request, source_document_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+def create_export_document(
+    request: Request | None,
+    source_document_id: str,
+    payload: dict[str, Any],
+    *,
+    base_url: str | None = None,
+) -> dict[str, Any]:
     if not has_export_edits(payload):
-        return create_document_from_existing(request, source_document_id, name_suffix="-exported")
+        return create_document_from_existing(
+            request, source_document_id, name_suffix="-exported", base_url=base_url
+        )
 
     source_metadata = load_document_metadata(source_document_id)
     target_document_id = uuid.uuid4().hex
@@ -540,8 +563,8 @@ def create_export_document(request: Request, source_document_id: str, payload: d
         "bytesId": target_document_id,
         "size": stored.size,
         "createdAt": now_iso(),
-        "readUrl": public_url(request, f"/documents/{target_document_id}/file"),
-        "downloadUrl": public_url(request, f"/documents/{target_document_id}/file"),
+        "readUrl": public_url_from_base(base_url or str(request.base_url), f"/documents/{target_document_id}/file"),
+        "downloadUrl": public_url_from_base(base_url or str(request.base_url), f"/documents/{target_document_id}/file"),
     }
     write_json(metadata_key(target_document_id), metadata)
     return metadata
@@ -655,7 +678,17 @@ def list_document_drafts(document_id: str) -> dict[str, Any]:
     }
 
 
-def create_completed_job(request: Request, document_id: str, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+def _job_worker_count() -> int:
+    try:
+        return max(int(os.environ.get("PDF_SERVICE_JOB_WORKERS", "2")), 1)
+    except ValueError:
+        return 2
+
+
+JOB_EXECUTOR = ThreadPoolExecutor(max_workers=_job_worker_count(), thread_name_prefix="pdf-service-job")
+
+
+def create_queued_job(request: Request, document_id: str, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
     load_document_metadata(document_id)
     job_id = uuid.uuid4().hex
     job = {
@@ -663,35 +696,98 @@ def create_completed_job(request: Request, document_id: str, kind: str, payload:
         "jobId": job_id,
         "documentId": document_id,
         "kind": kind,
-        "status": "succeeded",
+        "status": "queued",
         "createdAt": now_iso(),
-        "completedAt": now_iso(),
+        "startedAt": None,
+        "completedAt": None,
+        "error": None,
         "payload": payload,
         "readUrl": public_url(request, f"/documents/{document_id}/file"),
         "downloadUrl": public_url(request, f"/documents/{document_id}/file"),
     }
-    if kind == "ocr" and payload.get("scope") == "region":
-        job["text"] = ""
-        job["resultText"] = ""
     write_json(job_key(job_id), job)
+    try:
+        JOB_EXECUTOR.submit(run_queued_job, job_id, str(request.base_url).rstrip("/"))
+    except RuntimeError as exc:
+        job.update(status="failed", completedAt=now_iso(), error=f"Job queue unavailable: {exc}")
+        write_json(job_key(job_id), job)
     return job
+
+
+def run_queued_job(job_id: str, base_url: str) -> None:
+    try:
+        job = read_json(job_key(job_id))
+        job.update(status="running", startedAt=now_iso(), error=None)
+        write_json(job_key(job_id), job)
+
+        document_id = job["documentId"]
+        if job["kind"] == "export":
+            metadata = create_export_document(
+                None, document_id, job.get("payload") or {}, base_url=base_url
+            )
+            job.update(
+                exportedDocumentId=metadata["documentId"],
+                readUrl=metadata["readUrl"],
+                downloadUrl=metadata["downloadUrl"],
+            )
+        elif job["kind"] == "ocr":
+            source_metadata = load_document_metadata(document_id)
+            result = run_ocr(
+                get_storage().read(document_key(document_id)),
+                job.get("payload") or {},
+            )
+            job["text"] = result.result_text
+            job["resultText"] = result.result_text
+            if result.pdf_bytes is not None:
+                ocr_document_id = uuid.uuid4().hex
+                stored = get_storage().put(
+                    document_key(ocr_document_id), result.pdf_bytes, content_type="application/pdf"
+                )
+                stem = Path(str(source_metadata.get("name") or "document.pdf")).stem or "document"
+                ocr_metadata = {
+                    "id": ocr_document_id,
+                    "documentId": ocr_document_id,
+                    "sourceDocumentId": document_id,
+                    "name": f"{stem}-ocr.pdf",
+                    "bytesId": ocr_document_id,
+                    "size": stored.size,
+                    "createdAt": now_iso(),
+                    "readUrl": public_url_from_base(base_url, f"/documents/{ocr_document_id}/file"),
+                    "downloadUrl": public_url_from_base(base_url, f"/documents/{ocr_document_id}/file"),
+                }
+                write_json(metadata_key(ocr_document_id), ocr_metadata)
+                job.update(
+                    ocrDocumentId=ocr_document_id,
+                    bytesId=ocr_document_id,
+                    readUrl=ocr_metadata["readUrl"],
+                    downloadUrl=ocr_metadata["downloadUrl"],
+                )
+        else:
+            raise RuntimeError(f"Unsupported job kind: {job['kind']}")
+
+        job.update(status="succeeded", completedAt=now_iso(), error=None)
+        write_json(job_key(job_id), job)
+    except Exception as exc:  # Persist worker failures for the polling client.
+        try:
+            job = read_json(job_key(job_id))
+            detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+            job.update(status="failed", completedAt=now_iso(), error=str(detail))
+            write_json(job_key(job_id), job)
+        except Exception:
+            # The job may be unreadable if storage itself failed; there is no
+            # durable channel left through which this worker can report more.
+            return
 
 
 @app.post("/documents/{document_id}/export", response_model=JobResponse, tags=["jobs"])
 def export_document(request: Request, document_id: str, payload: JsonPayload) -> dict[str, Any]:
     export_payload = payload.model_dump()
-    export_metadata = create_export_document(request, document_id, export_payload)
-    job = create_completed_job(request, document_id, "export", export_payload)
-    job["exportedDocumentId"] = export_metadata["documentId"]
-    job["downloadUrl"] = export_metadata["downloadUrl"]
-    job["readUrl"] = export_metadata["readUrl"]
-    write_json(job_key(job["jobId"]), job)
-    return job
+    return create_queued_job(request, document_id, "export", export_payload)
 
 
 @app.post("/documents/{document_id}/ocr", response_model=JobResponse, tags=["jobs"])
 def ocr_document(request: Request, document_id: str, payload: JsonPayload) -> dict[str, Any]:
-    return create_completed_job(request, document_id, "ocr", payload.model_dump())
+    return create_queued_job(request, document_id, "ocr", payload.model_dump())
 
 
 @app.get("/jobs/{job_id}", response_model=JobResponse, tags=["jobs"])
@@ -703,3 +799,13 @@ def get_job(job_id: str) -> dict[str, Any]:
 def get_download_url(request: Request, document_id: str) -> dict[str, str]:
     load_document_metadata(document_id)
     return {"documentId": document_id, "downloadUrl": public_url(request, f"/documents/{document_id}/file")}
+
+
+app.include_router(create_drafts_router(get_storage))
+app.include_router(
+    create_page_operations_router(
+        get_storage=get_storage,
+        load_document_metadata=load_document_metadata,
+        public_url=public_url,
+    )
+)

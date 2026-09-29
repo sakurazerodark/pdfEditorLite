@@ -54,14 +54,20 @@
   - 离屏页会取消 render task、清理 canvas 和 DOM。
 - `pdf-service/` 已提供本地开发 API 骨架、OpenAPI 契约、草稿摘要/删除接口和 smoke tests。
 
+- StorageBackend 已抽象为 Protocol，本地文件与 S3 兼容存储均支持对象列表；S3 通过 PDF_SERVICE_STORAGE_BACKEND=s3 配置。
+- 导出和 OCR job 已使用进程内线程池并持久化 queued、running、succeeded、failed 状态；失败详情保存在 job 的 error 字段。
+- 后端 OCR 已接入 OCRmyPDF/Tesseract 命令行引擎选择：全文优先 OCRmyPDF，Tesseract 可作为全文 fallback；局部 OCR 使用 Tesseract 和 PDF 坐标区域。
+- 页面结构操作已迁移到后端：插入、删除、旋转、重排、合并、拆分均返回结果文档和页码映射；H5 通过后端 API 执行并映射批注、表单字段和编辑区。
+- 后端已支持跨文档草稿搜索、分页、单条/批量删除；列表只返回名称、时间和编辑数量等摘要，H5 草稿弹窗可恢复远端文档。
+
 ### 仍未完成
 
-- `pdf-service` 导出已支持 `editAreas`、批注、已有表单值更新、新建静态表单字段和扁平化；页面操作应用仍未完成。
-- `pdf-service` 还没有真实 OCR 引擎集成；当前 OCR job 是联调 stub。
-- 后端 job 目前是同步完成，没有 Redis/Celery/RQ/Arq 队列。
-- 文件存储已抽象为后端接口，默认使用本地 `.data/`；可通过 `PDF_SERVICE_STORAGE_BACKEND=s3` 切换到 S3 兼容对象存储，生产仍应配置合适的对象存储生命周期和临时文件策略。
-- `uniapp-h5/src/utils/pdfManager.js` 仍然职责过重，包含大量 DOM 级操作，后续应渐进拆分。
-- 后端草稿目前只有单文档摘要/删除能力，还没有跨文档草稿列表、搜索、批量删除或用户隔离。
+- OCR 引擎由系统提供：当前开发环境未安装 Tesseract/OCRmyPDF，缺少引擎时任务会明确进入 failed；部署环境仍需安装引擎及语言数据并执行真实 PDF 集成验证。
+- 导出/OCR worker 目前是进程内线程池，无法在服务重启后恢复执行，也不适合多进程生产部署；需迁移到 Redis + Celery/RQ/Arq 等持久队列。页面操作目前在 HTTP 请求内同步执行。
+- 页面操作的 AcroForm 控件保留、跨文档合并后的表单行为、旋转/CropBox/异尺寸页面等边界仍需补充验证。
+- S3 兼容存储实现已完成，但尚未对真实云端兼容存储验证凭证、生命周期、临时文件和故障恢复策略。
+- pdfManager.js 仍然职责过重；页面结构操作已后端化，但渲染、导出、OCR、表单和 UI 编排仍需渐进拆分。
+- 文档和草稿还没有用户身份隔离；当前跨文档草稿列表/搜索/批量删除是全局范围，生产环境需先接入身份与授权约束。
 
 ## 协同架构原则
 
@@ -173,64 +179,43 @@ npm run build:mp-weixin
   - job ID 可返回 `jobId` 或 `id`。
   - job 成功状态应为 `succeeded`、`success`、`completed` 或 `done` 之一。
 - `/documents/{id}/draft` 的 payload 应以结构化 edits 为核心，不应要求前端重复提交 PDF bytes。
-- `/documents/{id}/export` 和 `/documents/{id}/ocr` 当前可保持 stub，但替换真实实现时不要破坏现有前端契约。
+- /documents/{id}/export 和 /documents/{id}/ocr 已接入后端处理代码及 job 状态；OCR 运行依赖 Tesseract/OCRmyPDF 系统命令。页面结构操作由后端 /page-operations 路由处理。
 - 后续引入 PyMuPDF、qpdf、OCRmyPDF、队列或对象存储时，应先保持 API 兼容，再替换内部实现。
 - 修改请求/响应结构时，必须同步更新 OpenAPI response/request models、`pdf-service/tests/test_api.py` 和 H5 API helper。
 
 ## 当前后端 API 契约
 
-```text
 GET /health
+POST /documents：上传 PDF，返回 DocumentMetadata 和 readUrl。
+GET /documents/{id}：获取 DocumentMetadata 和 readUrl。
+GET /documents/{id}/file：返回 PDF 文件内容，供 H5 fetch bytes。
 
-POST /documents
-  上传 PDF，返回 DocumentMetadata 和 readUrl。
+POST /documents/{id}/draft：保存结构化编辑元数据 JSON。
+GET /documents/{id}/draft：读取编辑元数据；未保存时返回 404。
+DELETE /documents/{id}/draft：幂等删除该文档草稿。
+GET /documents/{id}/drafts：返回该文档的草稿摘要列表，目前最多 1 条。
+GET /drafts?q={query}&offset={n}&limit={n}：跨文档搜索并分页返回安全摘要。
+DELETE /drafts/{document_id}：删除单个文档草稿。
+POST /drafts/bulk-delete：批量删除草稿，payload 为 documentIds。
 
-GET /documents/{id}
-  获取 DocumentMetadata 和 readUrl。
+POST /documents/{id}/export：创建导出任务，worker 更新 queued/running/succeeded/failed 状态。
+POST /documents/{id}/ocr：创建全文或局部 OCR 任务。
+POST /documents/{id}/page-operations：执行 insert/delete/rotate/reorder/merge/split 并返回结果文档及页码映射。
+GET /jobs/{id}：查询导出/OCR/page-operation 任务状态及结果字段。
+GET /documents/{id}/download：获取下载 URL JSON。
 
-GET /documents/{id}/file
-  返回 PDF 文件内容，供 H5 fetch bytes。
-
-POST /documents/{id}/draft
-  保存结构化编辑元数据 JSON。
-
-GET /documents/{id}/draft
-  读取结构化编辑元数据 JSON；未保存时返回 404。
-
-DELETE /documents/{id}/draft
-  删除该文档草稿；当前为幂等删除。
-
-GET /documents/{id}/drafts
-  返回该文档的草稿摘要列表；当前最多 1 条。
-
-POST /documents/{id}/export
-  根据编辑元数据创建导出任务。
-
-POST /documents/{id}/ocr
-  根据 scope=full 或 scope=region 创建 OCR 任务。
-
-GET /jobs/{id}
-  查询导出/OCR 任务状态。
-
-GET /documents/{id}/download
-  获取下载 URL JSON。
-```
-
-导出和 OCR 请求必须以编辑元数据为核心。前端发送页面操作、批注、表单字段、文本编辑区域、OCR 区域等 JSON，由后端生成最终 PDF 或 OCR 结果。
+导出、OCR 和页面结构操作请求以结构化编辑元数据为核心；前端通过轻量 documentId 发起任务并获取结果。
 
 ## 推荐重构顺序
 
-当前前端后端协同 MVP 已建立，后续优先继续推进：
+已完成前后端协同 MVP、可切换存储抽象、真实 OCR/导出处理代码、页面操作迁移和跨文档草稿管理。后续按以下顺序收尾：
 
-1. 扩展 `pdf-service` 后端导出：
-   - 已应用 annotations/formFields/editAreas，并支持中文/CJK 字体嵌入和表单扁平化。
-   - 后续补齐旋转页面、不同页面尺寸及更多表单控件的边界测试。
-2. 将页面插入、删除、重排、旋转、拆分、合并等结构性操作迁移到后端或形成后端任务。
-3. 将真实 OCR 接入后端队列，替换当前 stub。
-4. 为 `pdf-service` 增加真实 job 状态机和队列。
-5. 为后端 API 增加更完整的测试，包括坐标、旋转页面、不同页面尺寸、中文文本。
-6. 继续拆分 `pdfManager.js`，把渲染、交互、导出、OCR、表单逻辑拆成更小模块。
-7. 为后端草稿增加跨文档列表/删除 API，并让 `DraftModal.vue` 支持跨文档后端草稿列表。
+1. 将导出/OCR worker 迁移到可恢复的持久队列，并让页面操作任务异步执行。
+2. 在装有 OCRmyPDF/Tesseract 的目标环境验证全文/局部 OCR、中文语言包、超时和失败恢复。
+3. 补齐导出及页面操作边界测试：旋转/CropBox、异尺寸页面、表单控件、CJK 文本及合并/拆分后的内容映射。
+4. 接入用户身份与权限，按用户隔离文档及跨文档草稿的列表、搜索和删除。
+5. 渐进拆分 pdfManager.js，把渲染、导出、OCR、表单与交互编排迁移至独立模块。
+6. 在目标 S3 兼容服务验证存储、生命周期、清理和故障处理策略。
 
 ## PDF 坐标注意事项
 

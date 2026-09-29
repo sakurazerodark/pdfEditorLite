@@ -3,6 +3,7 @@ import { PDFDocument, PDFName, degrees, StandardFonts, rgb, BlendMode } from 'pd
 import { pdfState, pdfDocRef } from './pdfState.js';
 import { markRaw } from 'vue';
 import { createPdfTab } from './pdfRuntimeStore.js';
+import { runPageOperation } from './pageOperationsApi.js';
 import {
   assertBackendReady,
   createExportJob,
@@ -30,6 +31,58 @@ const pageRenderStates = new Map();
 const cloneJson = (value) => JSON.parse(JSON.stringify(value || []));
 
 const getCurrentTab = () => pdfState.tabs.find(f => f.id === pdfState.activeTabId) || null;
+
+const mapPageEdits = (items, pageMap) => (items || [])
+  .map(item => {
+    const sourcePage = Number(item?.pageNum);
+    const targetPage = Number.isInteger(sourcePage) ? pageMap[sourcePage - 1] : null;
+    return Number.isInteger(targetPage) && targetPage > 0 ? { ...item, pageNum: targetPage } : null;
+  })
+  .filter(Boolean);
+
+const setMappedPageEdits = (tab, pageMap) => {
+  const annotations = mapPageEdits(pdfState.annotations, pageMap);
+  const formFieldsData = mapPageEdits(pdfState.formFieldsData, pageMap);
+  const editAreasData = mapPageEdits(pdfState.editAreasData, pageMap);
+  pdfState.annotations = annotations;
+  pdfState.formFieldsData = formFieldsData;
+  pdfState.editAreasData = editAreasData;
+  tab.annotations = cloneJson(annotations);
+  tab.formFieldsData = cloneJson(formFieldsData);
+  tab.editAreasData = cloneJson(editAreasData);
+  return { annotations, formFieldsData, editAreasData };
+};
+
+const getPageOperationEdits = () => ({
+  annotations: cloneJson(pdfState.annotations),
+  formFields: cloneJson(pdfState.formFieldsData),
+  editAreas: cloneJson(pdfState.editAreasData)
+});
+
+const runCurrentPageOperation = async (operation, options = {}, additionalDocumentIds = []) => {
+  const tab = getCurrentTab();
+  if (!tab) throw new Error('No active PDF tab');
+  const sourceDocumentId = await ensureBackendDocument(tab, () => {
+    const loadingEl = document.getElementById('loading');
+    if (loadingEl) loadingEl.innerText = '正在上传 PDF...';
+  });
+  const result = await runPageOperation(sourceDocumentId, {
+    operation, options, additionalDocumentIds, edits: getPageOperationEdits()
+  });
+  const previousSelection = Number.isInteger(window.selectedPageIndex) ? window.selectedPageIndex : -1;
+  tab.documentId = result.document?.documentId || result.document?.id || result.resultDocumentId;
+  tab.name = result.document?.name || tab.name;
+  tab.bytesId = result.document?.bytesId || tab.documentId;
+  tab.bytes = markRaw(result.bytes);
+  setMappedPageEdits(tab, result.pageMap || []);
+  await renderPdfFromBytes(result.bytes, tab.bytesId);
+  const mappedSelection = previousSelection >= 0 ? result.pageMap?.[previousSelection] : null;
+  window.selectedPageIndex = Number.isInteger(mappedSelection) && mappedSelection > 0
+    ? mappedSelection - 1
+    : Math.min(Math.max(previousSelection, 0), pdfState.numPages - 1);
+  if (window.saveHistoryState) window.saveHistoryState(`Page ${operation}`);
+  return { tab, result };
+};
 
 const getBoxPdfRect = (wrapper, { x, y, width, height }) => {
   const viewport = wrapper?.__pdfViewport;
@@ -1720,81 +1773,21 @@ export const insertPage = async () => {
 
 export const confirmInsertPage = async () => {
   document.getElementById('insert-page-modal').style.display = 'none';
-  const insertAfter = parseInt(document.getElementById('insert-after-input').value, 10);
+  const afterPage = parseInt(document.getElementById('insert-after-input').value, 10);
   const count = parseInt(document.getElementById('insert-count-input').value, 10);
-  const sizeSelect = document.getElementById('insert-size-input').value;
-
-  if (isNaN(insertAfter) || isNaN(count) || count < 1) {
-    if (window.showToast) window.showToast('无效的参数');
+  const size = document.getElementById('insert-size-input').value;
+  if (!Number.isInteger(afterPage) || !Number.isInteger(count) || count < 1) {
+    if (window.showToast) window.showToast('无效的插入参数');
     return;
   }
-
   const loadingEl = document.getElementById('loading');
-  if (loadingEl) {
-    loadingEl.innerText = '正在插入页面...';
-    loadingEl.style.display = 'block';
-  }
-
+  if (loadingEl) { loadingEl.innerText = '正在通过后端插入页面...'; loadingEl.style.display = 'block'; }
   try {
-    let targetWidth, targetHeight;
-    const pageCount = pdfDocRef.value.getPageCount();
-
-    if (sizeSelect === 'auto') {
-      const refPageIdx = Math.max(0, Math.min(insertAfter - 1, pageCount - 1));
-      const refPage = pdfDocRef.value.getPage(refPageIdx);
-      const { width, height } = refPage.getSize();
-      targetWidth = width;
-      targetHeight = height;
-    } else {
-      const sizes = {
-        'a4': [595.28, 841.89],
-        'a3': [841.89, 1190.55],
-        'a5': [419.53, 595.28],
-        'b5': [498.90, 708.66],
-        'letter': [612, 792]
-      };
-      [targetWidth, targetHeight] = sizes[sizeSelect] || sizes['a4'];
-    }
-
-    const insertIndex = Math.min(insertAfter, pageCount);
-
-    for (let i = 0; i < count; i++) {
-      pdfDocRef.value.insertPage(insertIndex + i, [targetWidth, targetHeight]);
-    }
-
-    // Shift annotations
-    const processEdits = (arr, oldArr) => {
-      arr.forEach(item => {
-        if (item.pageNum <= insertIndex) {
-          oldArr.push({ ...item });
-        } else {
-          oldArr.push({ ...item, pageNum: item.pageNum + count });
-        }
-      });
-    };
-
-    const newAnnotations = [];
-    processEdits(pdfState.annotations, newAnnotations);
-    pdfState.annotations = newAnnotations;
-    
-    const newFormFields = [];
-    processEdits(pdfState.formFieldsData, newFormFields);
-    pdfState.formFieldsData = newFormFields;
-    
-    const newEditAreas = [];
-    processEdits(pdfState.editAreasData, newEditAreas);
-    pdfState.editAreasData = newEditAreas;
-
-    pdfState.currentPdfBytesId = Date.now();
-    await updateAndRender();
-    if (window.saveHistoryState) {
-      window.saveHistoryState('Insert Page');
-    }
-    
+    await runCurrentPageOperation('insert', { afterPage, count, size });
     if (window.showToast) window.showToast(`成功插入 ${count} 页`);
   } catch (err) {
-    console.error('Error inserting pages:', err);
-    if (window.showToast) window.showToast('插入页面失败: ' + err.message);
+    console.error('[Pages] Insert operation failed:', err);
+    if (window.showToast) window.showToast(`插入页面失败: ${err.message}`);
   } finally {
     if (loadingEl) loadingEl.style.display = 'none';
   }
@@ -1823,69 +1816,18 @@ export const confirmDeletePage = async () => {
   document.getElementById('delete-page-modal').style.display = 'none';
   const startPage = parseInt(document.getElementById('delete-start-input').value, 10);
   const count = parseInt(document.getElementById('delete-count-input').value, 10);
-
-  if (isNaN(startPage) || isNaN(count) || startPage < 1 || count < 1) {
+  if (!Number.isInteger(startPage) || !Number.isInteger(count) || startPage < 1 || count < 1) {
     if (window.showToast) window.showToast('无效的页面范围');
     return;
   }
-
   const loadingEl = document.getElementById('loading');
-  if (loadingEl) {
-    loadingEl.innerText = '正在删除页面...';
-    loadingEl.style.display = 'block';
-  }
-
+  if (loadingEl) { loadingEl.innerText = '正在通过后端删除页面...'; loadingEl.style.display = 'block'; }
   try {
-    const totalPages = pdfDocRef.value.getPageCount();
-    let actualDeleteCount = 0;
-    
-    for (let i = 0; i < count; i++) {
-      const pageIndex = startPage - 1 + i - actualDeleteCount;
-      if (pageIndex < pdfDocRef.value.getPageCount()) {
-        pdfDocRef.value.removePage(pageIndex);
-        actualDeleteCount++;
-      }
-    }
-    
-    if (actualDeleteCount === 0) {
-      if (window.showToast) window.showToast('没有找到可删除的页面');
-      return;
-    }
-    
-    // Shift annotations
-    const deleteEnd = startPage + actualDeleteCount - 1;
-    const processEdits = (arr, oldArr) => {
-      arr.forEach(item => {
-        if (item.pageNum < startPage) {
-          oldArr.push({ ...item });
-        } else if (item.pageNum > deleteEnd) {
-          oldArr.push({ ...item, pageNum: item.pageNum - actualDeleteCount });
-        }
-      });
-    };
-    
-    const newAnnotations = [];
-    processEdits(pdfState.annotations, newAnnotations);
-    pdfState.annotations = newAnnotations;
-    
-    const newFormFields = [];
-    processEdits(pdfState.formFieldsData, newFormFields);
-    pdfState.formFieldsData = newFormFields;
-    
-    const newEditAreas = [];
-    processEdits(pdfState.editAreasData, newEditAreas);
-    pdfState.editAreasData = newEditAreas;
-
-    pdfState.currentPdfBytesId = Date.now();
-    await updateAndRender();
-    if (window.saveHistoryState) {
-      window.saveHistoryState('Delete Page');
-    }
-    
-    if (window.showToast) window.showToast(`成功删除 ${actualDeleteCount} 页`);
+    await runCurrentPageOperation('delete', { startPage, count });
+    if (window.showToast) window.showToast(`已删除 ${count} 页`);
   } catch (err) {
-    console.error('Error deleting pages:', err);
-    if (window.showToast) window.showToast('删除页面失败: ' + err.message);
+    console.error('[Pages] Delete operation failed:', err);
+    if (window.showToast) window.showToast(`删除页面失败: ${err.message}`);
   } finally {
     if (loadingEl) loadingEl.style.display = 'none';
   }
@@ -1897,27 +1839,25 @@ export const rotatePage = async () => {
     return;
   }
   if (window.selectedPageIndex === undefined || window.selectedPageIndex === -1) {
-    if (window.showToast) window.showToast('请选择需旋转的页面');
+    if (window.showToast) window.showToast('请选择需要旋转的页面');
     return;
   }
-  
-  // Keep track of the selected page index so we can restore it after re-rendering
-  const targetIndex = window.selectedPageIndex;
-  
-  const page = pdfDocRef.value.getPage(targetIndex);
-  const currentRotation = page.getRotation().angle;
-  page.setRotation(degrees(currentRotation + 90));
-  await updateAndRender();
-  
-  // Restore selection
-  window.selectedPageIndex = targetIndex;
-  document.querySelectorAll('.page-wrapper').forEach(wrapper => {
-    if (parseInt(wrapper.dataset.pageNum, 10) - 1 === targetIndex) {
-      wrapper.classList.add('selected');
-    }
-  });
-  
-  if (window.saveHistoryState) window.saveHistoryState('Rotate Page');
+  const loadingEl = document.getElementById('loading');
+  if (loadingEl) { loadingEl.innerText = '正在通过后端旋转页面...'; loadingEl.style.display = 'block'; }
+  try {
+    const targetIndex = window.selectedPageIndex;
+    await runCurrentPageOperation('rotate', { pageNum: targetIndex + 1, degrees: 90 });
+    window.selectedPageIndex = targetIndex;
+    document.querySelectorAll('.page-wrapper').forEach(wrapper => {
+      if (parseInt(wrapper.dataset.pageNum, 10) - 1 === targetIndex) wrapper.classList.add('selected');
+    });
+    if (window.showToast) window.showToast('页面已旋转');
+  } catch (err) {
+    console.error('[Pages] Rotate operation failed:', err);
+    if (window.showToast) window.showToast(`旋转页面失败: ${err.message}`);
+  } finally {
+    if (loadingEl) loadingEl.style.display = 'none';
+  }
 };
 
 export const cropPage = async () => {
@@ -2001,49 +1941,19 @@ export const reorderPage = async () => {
 };
 
 export const confirmReorderPage = async () => {
-  console.log('[Pages] confirm reorder');
   if (!pdfDocRef.value) return;
-  
   const container = document.getElementById('reorder-thumbnails');
-  const wrappers = container.querySelectorAll('.thumbnail-wrapper');
-  
-  const newOrder = Array.from(wrappers).map(w => parseInt(w.dataset.originalIndex, 10));
-  console.log('[Pages] New page order:', newOrder);
-  
+  const wrappers = container?.querySelectorAll('.thumbnail-wrapper') || [];
+  const order = Array.from(wrappers).map(wrapper => parseInt(wrapper.dataset.originalIndex, 10));
   document.getElementById('reorder-page-modal').style.display = 'none';
-  
   const loadingEl = document.getElementById('loading');
-  if (loadingEl) {
-    loadingEl.style.display = 'block';
-    loadingEl.innerText = '正在重新排列页面...';
-  }
-  
+  if (loadingEl) { loadingEl.style.display = 'block'; loadingEl.innerText = '正在通过后端调整页面顺序...'; }
   try {
-    const newDoc = await PDFDocument.create();
-    const copiedPages = await newDoc.copyPages(pdfDocRef.value, newOrder);
-    copiedPages.forEach(page => newDoc.addPage(page));
-
-    const pageMap = new Map(newOrder.map((oldIndex, newIndex) => [oldIndex + 1, newIndex + 1]));
-    const remapPageData = (items) => (items || [])
-      .map(item => ({
-        ...item,
-        pageNum: pageMap.get(item.pageNum)
-      }))
-      .filter(item => Number.isInteger(item.pageNum));
-
-    pdfState.annotations = remapPageData(pdfState.annotations);
-    pdfState.formFieldsData = remapPageData(pdfState.formFieldsData);
-    pdfState.editAreasData = remapPageData(pdfState.editAreasData);
-    
-    pdfDocRef.value = newDoc;
-    await updateAndRender();
-    if (window.saveHistoryState) {
-      window.saveHistoryState('Reorder Page');
-    }
-    if (window.showToast) window.showToast('调序成功');
+    await runCurrentPageOperation('reorder', { order });
+    if (window.showToast) window.showToast('页面调序成功');
   } catch (err) {
-    console.error('[Pages] Reorder error:', err);
-    if (window.showToast) window.showToast('调序失败');
+    console.error('[Pages] Reorder operation failed:', err);
+    if (window.showToast) window.showToast(`页面调序失败: ${err.message}`);
   } finally {
     if (loadingEl) loadingEl.style.display = 'none';
   }
@@ -2059,35 +1969,23 @@ export const mergeFiles = async () => {
 };
 
 export const handleMergeFileSelect = async (e) => {
-  const files = e.target.files;
-  if (!files || files.length === 0) return;
-  if (!pdfDocRef.value) return;
-  
+  const files = Array.from(e.target.files || []);
+  if (!files.length || !pdfDocRef.value) return;
   const loadingEl = document.getElementById('loading');
-  if (loadingEl) {
-    loadingEl.style.display = 'block';
-    loadingEl.innerText = '正在合并文件...';
-  }
-  
+  if (loadingEl) { loadingEl.style.display = 'block'; loadingEl.innerText = '正在上传并合并 PDF...'; }
   try {
-    for (let i = 0; i < files.length; i++) {
-      const file = files[i];
-      const arrayBuffer = await file.arrayBuffer();
-      const bytes = new Uint8Array(arrayBuffer);
-      
-      const docToMerge = await PDFDocument.load(bytes, { ignoreEncryption: true });
-      const copiedPages = await pdfDocRef.value.copyPages(docToMerge, docToMerge.getPageIndices());
-      copiedPages.forEach(p => pdfDocRef.value.addPage(p));
+    const additionalDocumentIds = [];
+    for (const file of files) {
+      const upload = await uploadDocument(new Uint8Array(await file.arrayBuffer()), file.name || 'document.pdf');
+      const documentId = getDocumentId(upload);
+      if (!documentId) throw new Error(`上传 ${file.name || 'PDF'} 后未返回 documentId`);
+      additionalDocumentIds.push(documentId);
     }
-    
-    if (window.showToast) window.showToast('合并成功');
-    await updateAndRender();
-    if (window.saveHistoryState) {
-      window.saveHistoryState('Merge Files');
-    }
+    await runCurrentPageOperation('merge', {}, additionalDocumentIds);
+    if (window.showToast) window.showToast(`已合并 ${files.length} 个 PDF 文件`);
   } catch (err) {
-    console.error('[Pages] Error merging files:', err);
-    if (window.showToast) window.showToast('合并文件失败');
+    console.error('[Pages] Merge operation failed:', err);
+    if (window.showToast) window.showToast(`合并文件失败: ${err.message}`);
   } finally {
     if (loadingEl) loadingEl.style.display = 'none';
     e.target.value = '';
@@ -2136,89 +2034,36 @@ export const confirmSplitPage = async () => {
   document.getElementById('split-page-modal').style.display = 'none';
   const startPage = parseInt(document.getElementById('split-start-input').value, 10);
   const count = parseInt(document.getElementById('split-count-input').value, 10);
-
-  if (isNaN(startPage) || isNaN(count) || startPage < 1 || count < 1 || startPage + count - 1 > pdfState.numPages) {
+  if (!Number.isInteger(startPage) || !Number.isInteger(count) || startPage < 1 || count < 1) {
     if (window.showToast) window.showToast('无效的页面范围');
     return;
   }
-
+  const sourceEdits = getPageOperationEdits();
   const loadingEl = document.getElementById('loading');
-  if (loadingEl) {
-    loadingEl.innerText = '正在拆分页面...';
-    loadingEl.style.display = 'block';
-  }
-
+  if (loadingEl) { loadingEl.innerText = '正在通过后端拆分页面...'; loadingEl.style.display = 'block'; }
   try {
-    const pageCount = pdfDocRef.value.getPageCount();
-    const splitEnd = Math.min(startPage + count - 1, pageCount);
-    const actualSplitCount = splitEnd - startPage + 1;
-
-    if (actualSplitCount >= pageCount) {
-      if (window.showToast) window.showToast('不能拆分所有页面，至少保留一页');
-      return;
-    }
-
-    const newDoc = await PDFDocument.create();
-    const copiedPages = await newDoc.copyPages(pdfDocRef.value, Array.from({ length: actualSplitCount }, (_, i) => startPage - 1 + i));
-    copiedPages.forEach(p => newDoc.addPage(p));
-    
-    for (let i = actualSplitCount - 1; i >= 0; i--) {
-      pdfDocRef.value.removePage(startPage - 1 + i);
-    }
-    
-    const newAnnotations = [];
-    const newFormFields = [];
-    const newEditAreas = [];
-
-    const oldAnnotations = [];
-    const oldFormFields = [];
-    const oldEditAreas = [];
-
-    const processEdits = (arr, newArr, oldArr) => {
-      arr.forEach(item => {
-        if (item.pageNum < startPage) {
-          oldArr.push({ ...item });
-        } else if (item.pageNum >= startPage && item.pageNum <= splitEnd) {
-          newArr.push({ ...item, pageNum: item.pageNum - startPage + 1 });
-        } else {
-          oldArr.push({ ...item, pageNum: item.pageNum - actualSplitCount });
-        }
-      });
-    };
-    
-    processEdits(pdfState.annotations, newAnnotations, oldAnnotations);
-    pdfState.annotations = oldAnnotations;
-    
-    processEdits(pdfState.formFieldsData, newFormFields, oldFormFields);
-    pdfState.formFieldsData = oldFormFields;
-    
-    processEdits(pdfState.editAreasData, newEditAreas, oldEditAreas);
-    pdfState.editAreasData = oldEditAreas;
-
-    await updateAndRender();
-    if (window.saveHistoryState) {
-      window.saveHistoryState('Split Page (Remove)');
-    }
-
-    const newPdfBytes = await newDoc.save();
-    
-    const id = `file_${Date.now()}`;
-    pdfState.tabs.push(createPdfTab({
-      id,
-      name: `拆分文件_${startPage}-${splitEnd}.pdf`,
-      bytes: newPdfBytes,
-      annotations: newAnnotations,
-      formFieldsData: newFormFields,
-      editAreasData: newEditAreas
-    }));
-    
-    pdfState.activeTabId = id;
-    await renderPdfFromBytes(newPdfBytes);
-
-    if (window.showToast) window.showToast('页面已拆分并新建页签');
+    const { result } = await runCurrentPageOperation('split', { startPage, count });
+    if (!result.splitBytes || !result.splitDocument) throw new Error('拆分任务未返回提取文档');
+    const splitMap = result.splitPageMap || [];
+    const splitTab = createPdfTab({
+      id: `document_${result.splitDocument.documentId || result.splitDocument.id}`,
+      name: result.splitDocument.name || `split_${startPage}.pdf`,
+      bytes: markRaw(result.splitBytes),
+      bytesId: result.splitDocument.bytesId || result.splitDocument.documentId,
+      documentId: result.splitDocument.documentId || result.splitDocument.id,
+      annotations: mapPageEdits(sourceEdits.annotations, splitMap),
+      formFieldsData: mapPageEdits(sourceEdits.formFields, splitMap),
+      editAreasData: mapPageEdits(sourceEdits.editAreas, splitMap)
+    });
+    pdfState.tabs.push(splitTab);
+    pdfState.activeTabId = splitTab.id;
+    await renderPdfFromBytes(result.splitBytes, splitTab.bytesId);
+    if (window.selectedPageIndex !== undefined) window.selectedPageIndex = -1;
+    if (window.saveHistoryState) window.saveHistoryState('Split Pages');
+    if (window.showToast) window.showToast('页面已拆分并新增文档标签');
   } catch (err) {
-    console.error('Error splitting pages:', err);
-    if (window.showToast) window.showToast('拆分页面失败: ' + err.message);
+    console.error('[Pages] Split operation failed:', err);
+    if (window.showToast) window.showToast(`拆分页面失败: ${err.message}`);
   } finally {
     if (loadingEl) loadingEl.style.display = 'none';
   }

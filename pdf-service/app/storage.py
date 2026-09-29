@@ -40,12 +40,23 @@ class StorageBackend(Protocol):
     def size(self, key: str) -> int:
         ...
 
+    def list_keys(self, prefix: str) -> list[str]:
+        """Return logical object keys below a namespace prefix."""
+        ...
+
 
 def _normalise_key(key: str) -> str:
     normalised = key.replace("\\", "/").lstrip("/")
     if not normalised or any(part in {"", ".", ".."} for part in normalised.split("/")):
         raise ValueError(f"Invalid storage key: {key!r}")
     return normalised
+
+
+def _normalise_prefix(prefix: str) -> str:
+    normalised = prefix.replace("\\", "/").lstrip("/").rstrip("/")
+    if not normalised or any(part in {"", ".", ".."} for part in normalised.split("/")):
+        raise ValueError(f"Invalid storage prefix: {prefix!r}")
+    return normalised + "/"
 
 
 class LocalFileStorage:
@@ -101,6 +112,30 @@ class LocalFileStorage:
 
     def size(self, key: str) -> int:
         return self._path(key).stat().st_size
+
+    def list_keys(self, prefix: str) -> list[str]:
+        normalised_prefix = _normalise_prefix(prefix)
+        namespace, _, relative_prefix = normalised_prefix[:-1].partition("/")
+        if namespace not in self.namespace_dirs:
+            raise ValueError(f"Unknown storage namespace: {prefix!r}")
+        root = self.namespace_dirs[namespace].resolve()
+        search_root = (root / relative_prefix).resolve() if relative_prefix else root
+        if root != search_root and root not in search_root.parents:
+            raise ValueError(f"Storage prefix escapes namespace: {prefix!r}")
+        if not search_root.exists():
+            return []
+        if search_root.is_file():
+            candidates = [search_root]
+        else:
+            candidates = search_root.rglob("*")
+        keys = []
+        for path in candidates:
+            if path.is_file():
+                relative = path.relative_to(root).as_posix()
+                key = f"{namespace}/{relative}"
+                if key.startswith(normalised_prefix):
+                    keys.append(key)
+        return sorted(keys)
 
 
 class S3Storage:
@@ -165,6 +200,22 @@ class S3Storage:
 
     def size(self, key: str) -> int:
         return int(self.client.head_object(Bucket=self.bucket, Key=self._key(key))["ContentLength"])
+
+    def list_keys(self, prefix: str) -> list[str]:
+        logical_prefix = _normalise_prefix(prefix)
+        remote_prefix = f"{self.prefix}/{logical_prefix}" if self.prefix else logical_prefix
+        paginator = self.client.get_paginator("list_objects_v2")
+        keys: list[str] = []
+        for page in paginator.paginate(Bucket=self.bucket, Prefix=remote_prefix):
+            for item in page.get("Contents", []):
+                remote_key = item.get("Key", "")
+                if not remote_key.startswith(remote_prefix):
+                    continue
+                logical_key = remote_key[len(self.prefix) + 1:] if self.prefix else remote_key
+                # Ignore directory markers and malformed keys returned by the provider.
+                if logical_key and not logical_key.endswith("/"):
+                    keys.append(_normalise_key(logical_key))
+        return sorted(keys)
 
 
 def build_storage(

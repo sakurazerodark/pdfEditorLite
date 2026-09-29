@@ -1,4 +1,6 @@
 import sys
+import threading
+import time
 from pathlib import Path
 
 import fitz
@@ -9,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from app import main  # noqa: E402
+from app import ocr  # noqa: E402
 
 
 @pytest.fixture()
@@ -68,6 +71,19 @@ def upload_valid_pdf(client, file_name="sample.pdf"):
     )
     assert response.status_code == 200
     return response.json()
+
+
+def wait_for_job(client, job_or_response, *, timeout=5):
+    job = job_or_response.json() if hasattr(job_or_response, "json") else job_or_response
+    deadline = time.monotonic() + timeout
+    while job.get("status") not in {"succeeded", "failed"}:
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"Job did not finish: {job}")
+        time.sleep(0.01)
+        response = client.get(f"/jobs/{job['jobId']}")
+        assert response.status_code == 200
+        job = response.json()
+    return job
 
 
 def find_test_cjk_font() -> str | None:
@@ -196,7 +212,7 @@ def test_export_job_and_download_url(client):
         json={"schemaVersion": 1, "edits": {"annotations": []}},
     )
     assert export_response.status_code == 200
-    job = export_response.json()
+    job = wait_for_job(client, export_response)
     assert job["status"] == "succeeded"
     exported_document_id = job["exportedDocumentId"]
     assert exported_document_id != document_id
@@ -239,7 +255,9 @@ def test_export_applies_edit_area_text(client):
 
     export_response = client.post(f"/documents/{document_id}/export", json=payload)
     assert export_response.status_code == 200
-    exported_document_id = export_response.json()["exportedDocumentId"]
+    job = wait_for_job(client, export_response)
+    assert job["status"] == "succeeded"
+    exported_document_id = job["exportedDocumentId"]
 
     file_response = client.get(f"/documents/{exported_document_id}/file")
     assert file_response.status_code == 200
@@ -287,7 +305,9 @@ def test_export_uses_original_edit_area_size_for_mask(client):
 
     export_response = client.post(f"/documents/{document_id}/export", json=payload)
     assert export_response.status_code == 200
-    exported_document_id = export_response.json()["exportedDocumentId"]
+    job = wait_for_job(client, export_response)
+    assert job["status"] == "succeeded"
+    exported_document_id = job["exportedDocumentId"]
 
     file_response = client.get(f"/documents/{exported_document_id}/file")
     assert file_response.status_code == 200
@@ -345,7 +365,9 @@ def test_export_draws_annotations_in_pdf_coordinates(client):
 
     export_response = client.post(f"/documents/{document_id}/export", json=payload)
     assert export_response.status_code == 200
-    exported_id = export_response.json()["exportedDocumentId"]
+    job = wait_for_job(client, export_response)
+    assert job["status"] == "succeeded"
+    exported_id = job["exportedDocumentId"]
     response = client.get(f"/documents/{exported_id}/file")
     assert response.status_code == 200
     exported = fitz.open(stream=response.content, filetype="pdf")
@@ -385,7 +407,9 @@ def test_export_draws_annotations_on_rotated_pages(client):
 
     export_response = client.post(f"/documents/{document_id}/export", json=payload)
     assert export_response.status_code == 200
-    exported_id = export_response.json()["exportedDocumentId"]
+    job = wait_for_job(client, export_response)
+    assert job["status"] == "succeeded"
+    exported_id = job["exportedDocumentId"]
     response = client.get(f"/documents/{exported_id}/file")
     assert response.status_code == 200
     exported = fitz.open(stream=response.content, filetype="pdf")
@@ -431,7 +455,9 @@ def test_export_updates_and_flattens_forms_and_draws_new_fields(client):
 
     export_response = client.post(f"/documents/{document_id}/export", json=payload)
     assert export_response.status_code == 200
-    exported_id = export_response.json()["exportedDocumentId"]
+    job = wait_for_job(client, export_response)
+    assert job["status"] == "succeeded"
+    exported_id = job["exportedDocumentId"]
     response = client.get(f"/documents/{exported_id}/file")
     assert response.status_code == 200
     exported = fitz.open(stream=response.content, filetype="pdf")
@@ -477,7 +503,9 @@ def test_export_applies_cjk_edit_area_text(client, monkeypatch):
 
     export_response = client.post(f"/documents/{document_id}/export", json=payload)
     assert export_response.status_code == 200
-    exported_document_id = export_response.json()["exportedDocumentId"]
+    job = wait_for_job(client, export_response)
+    assert job["status"] == "succeeded"
+    exported_document_id = job["exportedDocumentId"]
 
     file_response = client.get(f"/documents/{exported_document_id}/file")
     assert file_response.status_code == 200
@@ -489,7 +517,60 @@ def test_export_applies_cjk_edit_area_text(client, monkeypatch):
     assert cjk_text in text
 
 
-def test_region_ocr_job(client):
+def test_job_records_queued_running_and_succeeded(client, monkeypatch):
+    document_id = upload_valid_pdf(client)["documentId"]
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocking_ocr(pdf_bytes, payload):
+        started.set()
+        assert release.wait(3)
+        return ocr.OCRResult(pdf_bytes=make_pdf_bytes("Recognized text"), result_text="Recognized text")
+
+    monkeypatch.setattr(main, "run_ocr", blocking_ocr)
+    response = client.post(f"/documents/{document_id}/ocr", json={"scope": "full"})
+    assert response.status_code == 200
+    initial = response.json()
+    assert initial["status"] == "queued"
+    assert initial["startedAt"] is None
+    assert started.wait(2)
+
+    running = client.get(f"/jobs/{initial['jobId']}").json()
+    assert running["status"] == "running"
+    assert running["startedAt"]
+    release.set()
+    job = wait_for_job(client, initial)
+    assert job["status"] == "succeeded"
+    assert job["completedAt"]
+    assert job["resultText"] == "Recognized text"
+    assert job["ocrDocumentId"]
+    ocr_file = client.get(f"/documents/{job['ocrDocumentId']}/file")
+    assert ocr_file.status_code == 200
+    assert ocr_file.headers["content-type"].startswith("application/pdf")
+
+
+def test_ocr_job_fails_clearly_without_runtime(client, monkeypatch):
+    document_id = upload_pdf(client)["documentId"]
+    monkeypatch.setattr(ocr.shutil, "which", lambda _: None)
+    monkeypatch.delenv(ocr.OCR_ENGINE_ENV, raising=False)
+    response = client.post(f"/documents/{document_id}/ocr", json={"scope": "region", "pageNum": 1})
+    assert response.status_code == 200
+    job = wait_for_job(client, response)
+    assert job["status"] == "failed"
+    assert job["completedAt"]
+    assert "No OCR engine is installed" in job["error"]
+    assert job["resultText"] is None
+
+
+def test_ocr_engine_detection_never_returns_success_without_runtime(monkeypatch):
+    monkeypatch.setattr(ocr.shutil, "which", lambda _: None)
+    monkeypatch.delenv(ocr.OCR_ENGINE_ENV, raising=False)
+
+    with pytest.raises(ocr.OCRRuntimeUnavailable, match="No OCR engine is installed"):
+        ocr.run_ocr(b"not a pdf", {"scope": "full"})
+
+
+def test_region_ocr_job(client, monkeypatch):
     document_id = upload_pdf(client)["documentId"]
     payload = {
         "scope": "region",
@@ -497,9 +578,10 @@ def test_region_ocr_job(client):
         "rectPdf": {"x1": 0, "y1": 0, "x2": 100, "y2": 100},
     }
 
+    monkeypatch.setattr(main, "run_ocr", lambda pdf_bytes, payload: ocr.OCRResult(None, "recognized region"))
     ocr_response = client.post(f"/documents/{document_id}/ocr", json=payload)
     assert ocr_response.status_code == 200
-    job = ocr_response.json()
+    job = wait_for_job(client, ocr_response)
     assert job["kind"] == "ocr"
     assert job["status"] == "succeeded"
-    assert "resultText" in job
+    assert job["resultText"] == "recognized region"

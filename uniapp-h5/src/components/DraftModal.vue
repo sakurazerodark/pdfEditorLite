@@ -7,6 +7,21 @@
       </div>
       
       <div class="modal-body">
+        <div class="draft-toolbar">
+          <input
+            v-model="searchQuery"
+            class="draft-search"
+            type="search"
+            placeholder="搜索文档草稿"
+            aria-label="搜索草稿"
+            @input="fetchDrafts"
+          />
+          <button
+            v-if="selectedBackendIds.length"
+            class="action-btn delete-btn"
+            @click="handleBulkDelete"
+          >删除所选 ({{ selectedBackendIds.length }})</button>
+        </div>
         <div v-if="loading" class="loading-state">加载中...</div>
         <div v-else-if="drafts.length === 0" class="empty-state">
           <span>暂无保存的草稿</span>
@@ -15,12 +30,21 @@
         
         <div v-else class="draft-list">
           <div v-for="draft in drafts" :key="draft.id" class="draft-item">
+            <input
+              v-if="draft.source === 'backend'"
+              v-model="selectedBackendIds"
+              class="draft-checkbox"
+              type="checkbox"
+              :value="draft.documentId"
+              :aria-label="`选择 ${draft.name}`"
+            />
             <div class="draft-info">
               <div class="draft-name">{{ draft.name }}</div>
               <div class="draft-meta">
                 <span>{{ formatTime(draft.timestamp) }}</span>
                 <span class="dot">•</span>
-                <span>{{ formatSize(draft.size) }}</span>
+                <span v-if="draft.source === 'backend'">{{ draft.annotationCount + draft.formFieldCount + draft.editAreaCount }} 项编辑</span>
+                <span v-else>{{ formatSize(draft.size) }}</span>
               </div>
             </div>
             <div class="draft-actions">
@@ -29,19 +53,25 @@
             </div>
           </div>
         </div>
+        <button v-if="backendHasMore && !loading" class="load-more-btn" @click="loadMoreBackendDrafts">加载更多后端草稿</button>
       </div>
     </div>
   </div>
 </template>
 
 <script setup>
-import { ref, onMounted, watch } from 'vue';
+import { ref, watch } from 'vue';
 import {
   deleteDraftByListItem,
-  getActiveBackendDraft,
   getDraftByListItem,
   getDraftsList
 } from '../utils/draftManager.js';
+import {
+  deleteBackendDraft,
+  deleteBackendDrafts,
+  fetchBackendDocumentForDraft,
+  listBackendDrafts
+} from '../utils/draftApi.js';
 import { pdfState } from '../utils/pdfState.js';
 import { redrawAllOverlays, renderPdfFromBytes } from '../utils/pdfManager.js';
 import { createPdfTab, bindTabBytes } from '../utils/pdfRuntimeStore.js';
@@ -54,16 +84,38 @@ const emit = defineEmits(['close']);
 
 const drafts = ref([]);
 const loading = ref(false);
+const searchQuery = ref('');
+const selectedBackendIds = ref([]);
+const backendDrafts = ref([]);
+const backendOffset = ref(0);
+const backendHasMore = ref(false);
+const PAGE_SIZE = 50;
 
 const fetchDrafts = async () => {
   loading.value = true;
   try {
-    const localDrafts = await getDraftsList();
-    const backendDraft = await getActiveBackendDraft().catch((err) => {
-      console.warn('Failed to fetch backend draft', err);
-      return null;
-    });
-    drafts.value = backendDraft ? [backendDraft, ...localDrafts] : localDrafts;
+    const [localDrafts, backendPage] = await Promise.all([
+      getDraftsList(),
+      listBackendDrafts({ query: searchQuery.value, offset: 0, limit: PAGE_SIZE }).catch((err) => {
+        console.warn('Failed to fetch backend drafts', err);
+        return { drafts: [], hasMore: false };
+      })
+    ]);
+    backendDrafts.value = (backendPage.drafts || []).map((draft) => ({
+      ...draft,
+      id: `backend:${draft.documentId}`,
+      timestamp: Date.parse(draft.updatedAt || '') || draft.timestamp || Date.now(),
+      size: 0,
+      source: 'backend'
+    }));
+    backendOffset.value = backendDrafts.value.length;
+    backendHasMore.value = Boolean(backendPage.hasMore);
+    selectedBackendIds.value = [];
+    const query = searchQuery.value.trim().toLocaleLowerCase();
+    const filteredLocalDrafts = query
+      ? localDrafts.filter((draft) => String(draft.name || '').toLocaleLowerCase().includes(query))
+      : localDrafts;
+    drafts.value = [...backendDrafts.value, ...filteredLocalDrafts];
   } catch (err) {
     console.error('Failed to fetch drafts', err);
   } finally {
@@ -94,6 +146,27 @@ const close = () => {
   emit('close');
 };
 
+const loadMoreBackendDrafts = async () => {
+  loading.value = true;
+  try {
+    const page = await listBackendDrafts({ query: searchQuery.value, offset: backendOffset.value, limit: PAGE_SIZE });
+    const items = (page.drafts || []).map((draft) => ({
+      ...draft, id: `backend:${draft.documentId}`, timestamp: Date.parse(draft.updatedAt || '') || draft.timestamp || Date.now(), size: 0, source: 'backend'
+    }));
+    backendDrafts.value = [...backendDrafts.value, ...items];
+    backendOffset.value += items.length;
+    backendHasMore.value = Boolean(page.hasMore);
+    const query = searchQuery.value.trim().toLocaleLowerCase();
+    const localDrafts = await getDraftsList();
+    const filteredLocalDrafts = query ? localDrafts.filter((draft) => String(draft.name || '').toLocaleLowerCase().includes(query)) : localDrafts;
+    drafts.value = [...backendDrafts.value, ...filteredLocalDrafts];
+  } catch (err) {
+    console.error('Failed to load more backend drafts', err);
+  } finally {
+    loading.value = false;
+  }
+};
+
 const getDraftListItem = (id) => drafts.value.find(draft => draft.id === id) || id;
 
 const cloneJson = (value) => JSON.parse(JSON.stringify(value || []));
@@ -105,11 +178,18 @@ const normalizeDraftEdits = (draft) => ({
 });
 
 const restoreBackendDraft = async (draft) => {
-  const currentTab = pdfState.tabs.find(tab => tab.id === pdfState.activeTabId);
-  if (!currentTab || currentTab.documentId !== draft.documentId) {
-    throw new Error('Backend draft can only be restored for the active document');
+  let currentTab = pdfState.tabs.find(tab => tab.documentId === draft.documentId);
+  let shouldRender = false;
+  if (!currentTab) {
+    const { metadata, bytes } = await fetchBackendDocumentForDraft(draft.documentId);
+    const tabId = `backend:${draft.documentId}`;
+    currentTab = createPdfTab({
+      id: tabId, name: metadata.name || draft.name, bytes, bytesId: metadata.bytesId || draft.documentId,
+      documentId: draft.documentId
+    });
+    pdfState.tabs.push(currentTab);
+    shouldRender = true;
   }
-
   const edits = normalizeDraftEdits(draft);
   currentTab.annotations = cloneJson(edits.annotations);
   currentTab.formFieldsData = cloneJson(edits.formFieldsData);
@@ -117,7 +197,12 @@ const restoreBackendDraft = async (draft) => {
   pdfState.annotations = cloneJson(edits.annotations);
   pdfState.formFieldsData = cloneJson(edits.formFieldsData);
   pdfState.editAreasData = cloneJson(edits.editAreasData);
-  redrawAllOverlays();
+  pdfState.activeTabId = currentTab.id;
+  if (shouldRender) {
+    await renderPdfFromBytes(currentTab.bytes, currentTab.bytesId || Date.now().toString());
+  } else {
+    redrawAllOverlays();
+  }
 };
 
 const handleDelete = async (id) => {
@@ -130,8 +215,23 @@ const handleDelete = async (id) => {
   
   if (!isConfirmed) return;
   
-  await deleteDraftByListItem(getDraftListItem(id));
+  const item = getDraftListItem(id);
+  if (item?.source === 'backend') await deleteBackendDraft(item.documentId);
+  else await deleteDraftByListItem(item);
   if (window.showToast) window.showToast('草稿已删除');
+  await fetchDrafts();
+};
+
+const handleBulkDelete = async () => {
+  if (!selectedBackendIds.value.length) return;
+  const isConfirmed = window.showConfirm ? await window.showConfirm({
+    title: '批量删除草稿', message: `确定删除选中的 ${selectedBackendIds.value.length} 份后端草稿吗？`,
+    confirmText: '删除', isDanger: true
+  }) : confirm(`确定删除选中的 ${selectedBackendIds.value.length} 份后端草稿吗？`);
+  if (!isConfirmed) return;
+  await deleteBackendDrafts(selectedBackendIds.value);
+  selectedBackendIds.value = [];
+  if (window.showToast) window.showToast('所选草稿已删除');
   await fetchDrafts();
 };
 
@@ -242,6 +342,29 @@ const handleRestore = async (id) => {
   padding: 16px 20px;
   overflow-y: auto;
   flex: 1;
+}
+.draft-toolbar {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 14px;
+}
+.draft-search {
+  min-width: 0;
+  flex: 1;
+  padding: 9px 12px;
+  border: 1px solid rgba(0,0,0,0.12);
+  border-radius: 10px;
+  font: inherit;
+}
+.draft-checkbox { margin-right: 4px; }
+.load-more-btn {
+  display: block;
+  margin: 14px auto 0;
+  border: 0;
+  background: transparent;
+  color: #007aff;
+  cursor: pointer;
 }
 .loading-state, .empty-state {
   text-align: center;
