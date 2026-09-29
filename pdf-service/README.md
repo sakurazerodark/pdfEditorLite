@@ -4,14 +4,13 @@ Development FastAPI service for the H5 editor.
 
 ```bash
 cd pdf-service
-python -m venv .venv
-.venv\Scripts\activate
-python -m pip install -e ".[dev,s3]"
-uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+uv sync --extra dev --extra s3
+uv run uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 ```
 
-Dependency metadata and optional development/S3 extras are maintained in
-`pyproject.toml`.
+Dependency metadata is maintained in `pyproject.toml` and pinned in `uv.lock`.
+The `dev` extra installs test tools, and the `s3` extra installs the optional
+S3-compatible storage client.
 
 Optional CJK font override for export:
 
@@ -38,7 +37,7 @@ the bucket can stay private.
 Run smoke tests:
 
 ```bash
-pytest
+uv run pytest
 ```
 
 Jobs are still synchronous. Export currently creates a separate result document

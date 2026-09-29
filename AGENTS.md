@@ -105,11 +105,9 @@ npm run dev
 
 ```bash
 cd pdf-service
-python -m venv .venv
-.venv\Scripts\activate
-python -m pip install -e ".[dev,s3]"
-uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
-pytest
+uv sync --extra dev --extra s3
+uv run uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+uv run pytest
 ```
 
 如需指定中文/CJK 导出字体：
