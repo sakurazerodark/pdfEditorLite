@@ -1,8 +1,2 @@
-fastapi==0.116.1
-httpx==0.28.1
-PyMuPDF==1.24.14
-pytest==8.4.1
-python-multipart==0.0.20
-uvicorn[standard]==0.35.0
-# Required only when PDF_SERVICE_STORAGE_BACKEND=s3.
-boto3>=1.35,<2
+# Compatibility entry point. Canonical dependencies live in pyproject.toml.
+-e .[dev,s3]

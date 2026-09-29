@@ -10,6 +10,10 @@ pip install -r requirements.txt
 uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 ```
 
+Dependency metadata is maintained in `pyproject.toml`. The requirements file
+above remains a compatibility entry point and installs the development and S3
+extras together.
+
 Optional CJK font override for export:
 
 ```bash

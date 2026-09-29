@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pdf-editor-lite-service"
+version = "0.2.0"
+description = "FastAPI backend service for PDF Editor Lite"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi==0.116.1",
+    "PyMuPDF==1.24.14",
+    "python-multipart==0.0.20",
+    "uvicorn[standard]==0.35.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "httpx==0.28.1",
+    "pytest==8.4.1",
+]
+s3 = [
+    "boto3>=1.35,<2",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.setuptools.packages.find]
+include = ["app*"]
