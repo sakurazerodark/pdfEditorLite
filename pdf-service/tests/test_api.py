@@ -46,6 +46,20 @@ def make_pdf_bytes(text="Hello") -> bytes:
     return pdf_bytes
 
 
+def make_pdf_with_text_widget() -> bytes:
+    document = fitz.open()
+    page = document.new_page(width=300, height=200)
+    widget = fitz.Widget()
+    widget.field_name = "customer_name"
+    widget.field_type = fitz.PDF_WIDGET_TYPE_TEXT
+    widget.rect = fitz.Rect(30, 40, 180, 70)
+    widget.field_value = "Original value"
+    page.add_widget(widget)
+    pdf_bytes = document.tobytes()
+    document.close()
+    return pdf_bytes
+
+
 def upload_valid_pdf(client, file_name="sample.pdf"):
     response = client.post(
         "/documents",
@@ -296,6 +310,143 @@ def test_export_uses_original_edit_area_size_for_mask(client):
         rect.x0 == 40 and rect.y0 == 100 and rect.x1 == 200 and rect.y1 == 140
         for rect in white_fills
     )
+
+
+def test_export_draws_annotations_in_pdf_coordinates(client):
+    document_id = upload_valid_pdf(client)["documentId"]
+    payload = {
+        "edits": {
+            "annotations": [
+                {
+                    "type": "brush",
+                    "pageNum": 1,
+                    "pointsPdf": [[30, 150], [60, 120]],
+                    "sizePdf": 2,
+                    "color": "#ff0000",
+                },
+                {
+                    "type": "highlight",
+                    "pageNum": 1,
+                    "rectPdf": [[80, 150], [120, 150], [80, 130], [120, 130]],
+                    "color": "#ffff00",
+                    "opacity": 0.4,
+                },
+                {
+                    "type": "underline",
+                    "pageNum": 1,
+                    "pointsPdf": [[130, 130], [190, 130]],
+                    "sizePdf": 1,
+                    "color": "#0000ff",
+                },
+            ]
+        },
+        "options": {"flatten": True, "preserveForms": False},
+    }
+
+    export_response = client.post(f"/documents/{document_id}/export", json=payload)
+    assert export_response.status_code == 200
+    exported_id = export_response.json()["exportedDocumentId"]
+    response = client.get(f"/documents/{exported_id}/file")
+    assert response.status_code == 200
+    exported = fitz.open(stream=response.content, filetype="pdf")
+    try:
+        drawings = exported[0].get_drawings()
+    finally:
+        exported.close()
+
+    assert len(drawings) >= 3
+    assert any(drawing.get("fill") == (1.0, 1.0, 0.0) for drawing in drawings)
+    assert any(drawing.get("color") == (1.0, 0.0, 0.0) for drawing in drawings)
+    assert any(drawing.get("color") == (0.0, 0.0, 1.0) for drawing in drawings)
+
+
+def test_export_draws_annotations_on_rotated_pages(client):
+    document = fitz.open()
+    page = document.new_page(width=300, height=200)
+    page.set_rotation(90)
+    rotated_pdf = document.tobytes()
+    document.close()
+    upload_response = client.post(
+        "/documents",
+        data={"fileName": "rotated.pdf"},
+        files={"file": ("rotated.pdf", rotated_pdf, "application/pdf")},
+    )
+    assert upload_response.status_code == 200
+    document_id = upload_response.json()["documentId"]
+    payload = {
+        "edits": {
+            "annotations": [{
+                "type": "brush", "pageNum": 1,
+                "pointsPdf": [[30, 150], [60, 120]], "sizePdf": 2, "color": "#ff0000",
+            }]
+        },
+        "options": {"flatten": True},
+    }
+
+    export_response = client.post(f"/documents/{document_id}/export", json=payload)
+    assert export_response.status_code == 200
+    exported_id = export_response.json()["exportedDocumentId"]
+    response = client.get(f"/documents/{exported_id}/file")
+    assert response.status_code == 200
+    exported = fitz.open(stream=response.content, filetype="pdf")
+    try:
+        page = exported[0]
+        drawings = page.get_drawings()
+        line_rects = [drawing["rect"] for drawing in drawings if drawing.get("color") == (1.0, 0.0, 0.0)]
+        rotation = page.rotation
+    finally:
+        exported.close()
+
+    assert rotation == 90
+    assert any(rect.x0 <= 30 and rect.x1 >= 60 and rect.y0 <= 50 and rect.y1 >= 80 for rect in line_rects)
+
+
+def test_export_updates_and_flattens_forms_and_draws_new_fields(client):
+    file_name = "forms.pdf"
+    upload_response = client.post(
+        "/documents",
+        data={"fileName": file_name},
+        files={"file": (file_name, make_pdf_with_text_widget(), "application/pdf")},
+    )
+    assert upload_response.status_code == 200
+    document_id = upload_response.json()["documentId"]
+    payload = {
+        "edits": {
+            "formFields": [
+                {"id": "customer_name", "pageNum": 1, "type": "text", "value": "Updated value", "isNew": False},
+                {
+                    "id": "new_text", "pageNum": 1, "type": "text", "value": "Added field",
+                    "isNew": True, "pdfX": 40, "pdfY": 100, "pdfW": 120, "pdfH": 24,
+                    "fontSizePdf": 12, "color": "#000000", "hasBorder": True, "borderColor": "#000000",
+                },
+                {
+                    "id": "new_check", "pageNum": 1, "type": "checkbox", "value": "Yes",
+                    "isNew": True, "pdfX": 200, "pdfY": 100, "pdfW": 18, "pdfH": 18,
+                    "hasBorder": True, "borderColor": "#000000",
+                },
+            ]
+        },
+        "options": {"flatten": True, "preserveForms": False},
+    }
+
+    export_response = client.post(f"/documents/{document_id}/export", json=payload)
+    assert export_response.status_code == 200
+    exported_id = export_response.json()["exportedDocumentId"]
+    response = client.get(f"/documents/{exported_id}/file")
+    assert response.status_code == 200
+    exported = fitz.open(stream=response.content, filetype="pdf")
+    try:
+        page = exported[0]
+        text = page.get_text()
+        widgets = list(page.widgets() or [])
+        drawings = page.get_drawings()
+    finally:
+        exported.close()
+
+    assert "Updated value" in text
+    assert "Added field" in text
+    assert widgets == []
+    assert drawings
 
 
 def test_export_applies_cjk_edit_area_text(client, monkeypatch):

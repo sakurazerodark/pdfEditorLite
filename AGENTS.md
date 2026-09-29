@@ -32,6 +32,8 @@
   - 本地 PDF 导出前会先上传到 `/documents`。
   - 然后调用 `/documents/{id}/export`，轮询 `/jobs/{id}`，再获取下载 URL。
   - 后端 export job 已创建独立导出文档 ID 和下载 URL，并已用 PyMuPDF 应用 `editAreas` 文本绘制。
+  - 后端导出已应用画笔/高亮/下划线批注、更新已有 AcroForm 字段值，并绘制新建表单字段。
+  - `options.flatten` 已通过 PyMuPDF bake 扁平化 PDF 批注和表单控件；H5 导出会按当前页 viewport 发送 PDF 坐标。
   - `editAreas` 导出已支持通过 `PDF_SERVICE_CJK_FONT` 或常见系统字体自动嵌入中文/CJK 字体。
   - H5 创建、拖拽、缩放、粘贴编辑区/表单字段时，会使用当前页 `viewport.convertToPdfPoint(...)` 生成 PDF 坐标元数据。
   - 编辑文字区会保存 `originalPdfX/originalPdfY/originalPdfW/originalPdfH`，后端白底遮罩按原选区绘制，不随用户后续缩放改变。
@@ -54,7 +56,7 @@
 
 ### 仍未完成
 
-- `pdf-service` 导出已有独立结果文档、`editAreas` 文本绘制和 CJK 字体嵌入测试，但还没有真实批注绘制、表单扁平化、页面操作应用。
+- `pdf-service` 导出已支持 `editAreas`、批注、已有表单值更新、新建静态表单字段和扁平化；页面操作应用仍未完成。
 - `pdf-service` 还没有真实 OCR 引擎集成；当前 OCR job 是联调 stub。
 - 后端 job 目前是同步完成，没有 Redis/Celery/RQ/Arq 队列。
 - 文件存储已抽象为后端接口，默认使用本地 `.data/`；可通过 `PDF_SERVICE_STORAGE_BACKEND=s3` 切换到 S3 兼容对象存储，生产仍应配置合适的对象存储生命周期和临时文件策略。
@@ -220,10 +222,9 @@ GET /documents/{id}/download
 
 当前前端后端协同 MVP 已建立，后续优先继续推进：
 
-1. 在 `pdf-service` 中实现真实后端导出：
-   - 应用 annotations/formFields/editAreas。
-   - 处理中文/CJK 字体嵌入。
-   - 支持表单扁平化。
+1. 扩展 `pdf-service` 后端导出：
+   - 已应用 annotations/formFields/editAreas，并支持中文/CJK 字体嵌入和表单扁平化。
+   - 后续补齐旋转页面、不同页面尺寸及更多表单控件的边界测试。
 2. 将页面插入、删除、重排、旋转、拆分、合并等结构性操作迁移到后端或形成后端任务。
 3. 将真实 OCR 接入后端队列，替换当前 stub。
 4. 为 `pdf-service` 增加真实 job 状态机和队列。
@@ -276,6 +277,6 @@ PDF 相关改动完成前，至少确认：
 ## 已知风险点
 
 - `uniapp-h5/src/utils/pdfManager.js` 当前职责过多，包含大量 DOM 级操作。修改时要谨慎，优先渐进拆分。
-- `pdf-service` 当前导出/OCR 仍是 stub，不具备生产级 PDF 处理能力。
+- `pdf-service` 导出已应用编辑区、批注和表单值并支持扁平化；OCR 仍为 stub，页面操作也未实现。
 - 前端 OCR 和前端 `pdf-lib` 导出仍保留为 fallback，不应作为长期生产路径。
 - 当前 `README.md` 在本地显示存在乱码。除非用户明确要求修复文档编码，否则不要顺手改 README。
