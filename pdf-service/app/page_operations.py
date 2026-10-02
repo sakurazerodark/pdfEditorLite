@@ -184,6 +184,114 @@ def apply_page_operation(
         raise ValueError(f"Invalid or unreadable PDF: {exc}") from exc
 
 
+def execute_page_operation_job(
+    *,
+    document_id: str,
+    payload: dict[str, Any],
+    base_url: str,
+    get_storage: Callable[[], StorageBackend],
+    load_document_metadata: Callable[[str], dict[str, Any]],
+    get_capabilities: Callable[[], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Execute a queued page operation and persist all result documents.
+
+    This function contains no request or queue concerns, so it can run from
+    either the process thread pool or an RQ worker. It returns fields to merge
+    into the durable job record.
+    """
+    source_metadata = load_document_metadata(document_id)
+    operation = str(payload.get("operation") or "").lower()
+    options = payload.get("options") if isinstance(payload.get("options"), dict) else {}
+    edits = payload.get("edits") if isinstance(payload.get("edits"), dict) else {}
+    extra_ids = payload.get("additionalDocumentIds") if isinstance(payload.get("additionalDocumentIds"), list) else []
+    if operation != "merge" and extra_ids:
+        raise HTTPException(status_code=422, detail="additionalDocumentIds are only valid for merge")
+
+    storage = get_storage()
+    try:
+        source_bytes = storage.read(f"documents/{document_id}.pdf")
+        additional_sources: list[bytes] = []
+        additional_names: list[str] = []
+        for extra_id in extra_ids:
+            extra_id = str(extra_id)
+            if extra_id == document_id:
+                raise ValueError("A document cannot be merged into itself")
+            extra_metadata = load_document_metadata(extra_id)
+            additional_sources.append(storage.read(f"documents/{extra_id}.pdf"))
+            additional_names.append(str(extra_metadata.get("name") or "document.pdf"))
+        result = apply_page_operation(source_bytes, operation, options, additional_sources)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Page operation failed: {exc}") from exc
+
+    def store_result(data: bytes, name_suffix: str) -> dict[str, Any]:
+        result_id = uuid.uuid4().hex
+        key = f"documents/{result_id}.pdf"
+        stored = storage.put(key, data, content_type="application/pdf")
+        original_name = str(source_metadata.get("name") or "document.pdf")
+        stem = Path(original_name).stem or "document"
+        metadata = {
+            "id": result_id, "documentId": result_id,
+            "sourceDocumentId": document_id, "name": f"{stem}{name_suffix}.pdf",
+            "bytesId": result_id, "size": stored.size, "createdAt": now_iso(),
+            "revision": 1,
+            "contentVersion": hashlib.sha256(data).hexdigest(),
+            "capabilities": get_capabilities() if get_capabilities is not None else {},
+            "readUrl": f"{base_url.rstrip('/')}/documents/{result_id}/file",
+            "downloadUrl": f"{base_url.rstrip('/')}/documents/{result_id}/file",
+        }
+        storage.put(
+            f"documents/{result_id}.json",
+            json.dumps(metadata, ensure_ascii=False, indent=2).encode("utf-8"),
+            content_type="application/json",
+        )
+        return metadata
+
+    def store_mapped_draft(metadata: dict[str, Any], page_map: list[int | None]) -> None:
+        if not edits:
+            return
+        draft = {
+            "schemaVersion": payload.get("schemaVersion", 1),
+            "documentId": metadata["documentId"],
+            "sourceDocumentId": document_id,
+            "updatedAt": now_iso(),
+            "edits": map_edit_metadata(edits, page_map),
+        }
+        storage.put(
+            f"drafts/{metadata['documentId']}.json",
+            json.dumps(draft, ensure_ascii=False, indent=2).encode("utf-8"),
+            content_type="application/json",
+        )
+
+    target = store_result(result["documentBytes"], f"-{operation}")
+    store_mapped_draft(target, result["pageMap"])
+    output: dict[str, Any] = {
+        "operation": operation,
+        "resultDocumentId": target["documentId"],
+        "sourceRevision": payload.get("sourceRevision") if payload.get("sourceRevision") is not None else int(source_metadata.get("revision") or 1),
+        "draftRevision": payload.get("draftRevision"),
+        "document": target,
+        "readUrl": target["readUrl"],
+        "downloadUrl": target["downloadUrl"],
+        "pageMap": result["pageMap"],
+    }
+    if operation == "split":
+        extracted = store_result(result["splitDocumentBytes"], "-split")
+        store_mapped_draft(extracted, result["splitPageMap"])
+        output.update({
+            "splitDocumentId": extracted["documentId"],
+            "splitDocument": extracted,
+            "splitReadUrl": extracted["readUrl"],
+            "splitDownloadUrl": extracted["downloadUrl"],
+            "splitPageMap": result["splitPageMap"],
+        })
+    if operation == "merge":
+        output["additionalDocumentIds"] = [str(item) for item in extra_ids]
+        output["additionalDocumentNames"] = additional_names
+    return output
+
+
 def create_page_operations_router(
     *,
     get_storage: Callable[[], StorageBackend],
@@ -191,6 +299,7 @@ def create_page_operations_router(
     public_url: Callable[[Request, str], str],
     validate_source_revision: Callable[[dict[str, Any], dict[str, Any]], int] | None = None,
     get_capabilities: Callable[[], dict[str, Any]] | None = None,
+    create_job: Callable[[Request, str, str, dict[str, Any]], dict[str, Any]] | None = None,
 ) -> APIRouter:
     """Build routes using the host service's established storage wiring."""
     router = APIRouter(tags=["page operations"])
@@ -204,6 +313,17 @@ def create_page_operations_router(
             else int(source_metadata.get("revision") or 1)
         )
         request_id = str(payload.get("requestId") or "").strip() or None
+        operation = str(payload.get("operation") or "").lower()
+        extra_ids = payload.get("additionalDocumentIds") if isinstance(payload.get("additionalDocumentIds"), list) else []
+        if operation != "merge" and extra_ids:
+            raise HTTPException(status_code=422, detail="additionalDocumentIds are only valid for merge")
+
+        # The application supplies the shared job creator. Keeping this branch
+        # at the router boundary means page operations use the same durable
+        # queue, idempotency and status transitions as export/OCR.
+        if create_job is not None:
+            return create_job(request, document_id, "page_operation", payload)
+
         if request_id:
             for key in get_storage().list_keys("jobs/"):
                 if not key.endswith(".json"):
@@ -218,89 +338,26 @@ def create_page_operations_router(
                     and previous.get("requestId") == request_id
                 ):
                     return previous
-        operation = str(payload.get("operation") or "").lower()
-        options = payload.get("options") if isinstance(payload.get("options"), dict) else {}
-        edits = payload.get("edits") if isinstance(payload.get("edits"), dict) else {}
-        extra_ids = payload.get("additionalDocumentIds") if isinstance(payload.get("additionalDocumentIds"), list) else []
-        if operation != "merge" and extra_ids:
-            raise HTTPException(status_code=422, detail="additionalDocumentIds are only valid for merge")
-
         storage = get_storage()
-        try:
-            source_bytes = storage.read(f"documents/{document_id}.pdf")
-            additional_sources: list[bytes] = []
-            additional_names: list[str] = []
-            for extra_id in extra_ids:
-                extra_id = str(extra_id)
-                if extra_id == document_id:
-                    raise ValueError("A document cannot be merged into itself")
-                extra_metadata = load_document_metadata(extra_id)
-                additional_sources.append(storage.read(f"documents/{extra_id}.pdf"))
-                additional_names.append(str(extra_metadata.get("name") or "document.pdf"))
-            result = apply_page_operation(source_bytes, operation, options, additional_sources)
-        except HTTPException:
-            raise
-        except Exception as exc:
-            raise HTTPException(status_code=422, detail=f"Page operation failed: {exc}") from exc
-
-        def store_result(data: bytes, name_suffix: str) -> dict[str, Any]:
-            result_id = uuid.uuid4().hex
-            key = f"documents/{result_id}.pdf"
-            stored = storage.put(key, data, content_type="application/pdf")
-            original_name = str(source_metadata.get("name") or "document.pdf")
-            stem = Path(original_name).stem or "document"
-            metadata = {
-                "id": result_id, "documentId": result_id,
-                "sourceDocumentId": document_id, "name": f"{stem}{name_suffix}.pdf",
-                "bytesId": result_id, "size": stored.size, "createdAt": now_iso(),
-                "revision": 1,
-                "contentVersion": hashlib.sha256(data).hexdigest(),
-                "capabilities": get_capabilities() if get_capabilities is not None else {},
-                "readUrl": public_url(request, f"/documents/{result_id}/file"),
-                "downloadUrl": public_url(request, f"/documents/{result_id}/file"),
-            }
-            storage.put(f"documents/{result_id}.json", json.dumps(metadata, ensure_ascii=False, indent=2).encode("utf-8"), content_type="application/json")
-            return metadata
-
-        def store_mapped_draft(metadata: dict[str, Any], page_map: list[int | None]) -> None:
-            if not edits:
-                return
-            draft = {
-                "schemaVersion": payload.get("schemaVersion", 1),
-                "documentId": metadata["documentId"],
-                "sourceDocumentId": document_id,
-                "updatedAt": now_iso(),
-                "edits": map_edit_metadata(edits, page_map),
-            }
-            storage.put(f"drafts/{metadata['documentId']}.json", json.dumps(draft, ensure_ascii=False, indent=2).encode("utf-8"), content_type="application/json")
-
-        target = store_result(result["documentBytes"], f"-{operation}")
-        store_mapped_draft(target, result["pageMap"])
+        result = execute_page_operation_job(
+            document_id=document_id,
+            payload=payload,
+            base_url=str(request.base_url).rstrip("/"),
+            get_storage=get_storage,
+            load_document_metadata=load_document_metadata,
+            get_capabilities=get_capabilities,
+        )
         job_id = uuid.uuid4().hex
         job: dict[str, Any] = {
             "id": job_id, "jobId": job_id, "documentId": document_id,
             "kind": "page_operation", "operation": operation, "status": "succeeded",
             "createdAt": now_iso(), "completedAt": now_iso(),
-            "payload": payload, "resultDocumentId": target["documentId"],
+            "payload": payload,
             "sourceRevision": source_revision,
             "draftRevision": payload.get("draftRevision"),
             "requestId": request_id,
-            "document": target, "readUrl": target["readUrl"],
-            "downloadUrl": target["downloadUrl"], "pageMap": result["pageMap"],
+            **result,
         }
-        if operation == "split":
-            extracted = store_result(result["splitDocumentBytes"], "-split")
-            store_mapped_draft(extracted, result["splitPageMap"])
-            job.update({
-                "splitDocumentId": extracted["documentId"],
-                "splitDocument": extracted,
-                "splitReadUrl": extracted["readUrl"],
-                "splitDownloadUrl": extracted["downloadUrl"],
-                "splitPageMap": result["splitPageMap"],
-            })
-        if operation == "merge":
-            job["additionalDocumentIds"] = extra_ids
-            job["additionalDocumentNames"] = additional_names
         storage.put(f"jobs/{job_id}.json", json.dumps(job, ensure_ascii=False, indent=2).encode("utf-8"), content_type="application/json")
         return job
 

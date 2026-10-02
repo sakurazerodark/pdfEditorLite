@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field
 from .storage import StorageBackend, build_storage
 from .ocr import run_ocr
 from .drafts_api import create_drafts_router
-from .page_operations import create_page_operations_router
+from .page_operations import create_page_operations_router, execute_page_operation_job
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -944,6 +944,16 @@ def run_queued_job(job_id: str, base_url: str) -> None:
                     readUrl=ocr_metadata["readUrl"],
                     downloadUrl=ocr_metadata["downloadUrl"],
                 )
+        elif job["kind"] == "page_operation":
+            result = execute_page_operation_job(
+                document_id=document_id,
+                payload=job.get("payload") or {},
+                base_url=base_url,
+                get_storage=get_storage,
+                load_document_metadata=load_document_metadata,
+                get_capabilities=capabilities,
+            )
+            job.update(result)
         else:
             raise RuntimeError(f"Unsupported job kind: {job['kind']}")
 
@@ -991,5 +1001,6 @@ app.include_router(
         public_url=public_url,
         validate_source_revision=assert_source_revision,
         get_capabilities=capabilities,
+        create_job=create_queued_job,
     )
 )

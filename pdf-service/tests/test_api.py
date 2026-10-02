@@ -213,6 +213,43 @@ def test_job_request_id_is_idempotent_and_records_revisions(client):
     assert first.json()["requestId"] == "export-1"
 
 
+def test_page_operation_uses_shared_async_job_runner_and_is_idempotent(client):
+    document = fitz.open()
+    for index in range(3):
+        page = document.new_page(width=300, height=200)
+        page.insert_text((36, 36), f"page-{index + 1}")
+    pdf_bytes = document.tobytes()
+    document.close()
+    upload = client.post(
+        "/documents",
+        data={"fileName": "pages.pdf"},
+        files={"file": ("pages.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert upload.status_code == 200
+    document_id = upload.json()["documentId"]
+    payload = {
+        "operation": "delete",
+        "options": {"startPage": 2, "count": 1},
+        "sourceRevision": 1,
+        "requestId": "page-op-1",
+        "edits": {"annotations": [{"pageNum": 1}, {"pageNum": 2}, {"pageNum": 3}]},
+    }
+    first = client.post(f"/documents/{document_id}/page-operations", json=payload)
+    assert first.status_code == 200
+    assert first.json()["kind"] == "page_operation"
+    assert first.json()["status"] in {"queued", "running", "succeeded"}
+    second = client.post(f"/documents/{document_id}/page-operations", json=payload)
+    assert second.status_code == 200
+    assert second.json()["jobId"] == first.json()["jobId"]
+
+    job = wait_for_job(client, first)
+    assert job["status"] == "succeeded"
+    assert job["pageMap"] == [1, None, 2]
+    assert job["resultDocumentId"]
+    assert job["document"]["readUrl"].endswith(f"/documents/{job['resultDocumentId']}/file")
+    assert client.get(f"/documents/{job['resultDocumentId']}/file").status_code == 200
+
+
 def test_draft_summary_empty_for_document_without_draft(client):
     document_id = upload_pdf(client)["documentId"]
 
