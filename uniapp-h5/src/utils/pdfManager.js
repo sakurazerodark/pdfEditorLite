@@ -2594,7 +2594,7 @@ const exportPdfWithBackend = async (tab) => {
 const fullOcrWithBackend = async (tab, progressText) => {
   await assertBackendCapability({
     document: tab,
-    capability: 'ocr',
+    capability: 'ocrFull',
     label: 'Full OCR'
   });
   await ensureBackendDocument(tab, () => {
@@ -2654,7 +2654,7 @@ const fullOcrWithBackend = async (tab, progressText) => {
 const runRegionOcrWithBackend = async ({ tab, pageNum, left, top, width, height, wrapper }) => {
   await assertBackendCapability({
     document: tab,
-    capability: 'ocr',
+    capability: 'ocrRegion',
     label: 'Region OCR'
   });
   await ensureBackendDocument(tab);

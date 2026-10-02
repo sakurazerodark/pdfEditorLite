@@ -113,6 +113,20 @@ def test_health(client):
     assert "ocr" in body["capabilities"]
 
 
+def test_health_reports_ocr_scopes_for_selected_engine(client, monkeypatch):
+    monkeypatch.setenv(ocr.OCR_ENGINE_ENV, "ocrmypdf")
+    monkeypatch.setattr(
+        ocr.shutil,
+        "which",
+        lambda name: "/bin/ocrmypdf" if name == "ocrmypdf" else None,
+    )
+    capabilities = client.get("/health").json()["capabilities"]
+    assert capabilities["ocr"] is True
+    assert capabilities["ocrFull"] is True
+    assert capabilities["ocrRegion"] is False
+    assert capabilities["ocrEngines"] == ["ocrmypdf"]
+
+
 def test_openapi_exposes_frontend_contract(client):
     response = client.get("/openapi.json")
     assert response.status_code == 200
@@ -651,6 +665,12 @@ def test_job_records_queued_running_and_succeeded(client, monkeypatch):
     assert job["completedAt"]
     assert job["resultText"] == "Recognized text"
     assert job["ocrDocumentId"]
+    result_metadata = client.get(f"/documents/{job['ocrDocumentId']}").json()
+    assert result_metadata["sourceDocumentId"] == document_id
+    assert result_metadata["name"] == "sample-ocr.pdf"
+    assert result_metadata["revision"] == 1
+    assert result_metadata["contentVersion"]
+    assert isinstance(result_metadata["capabilities"], dict)
     ocr_file = client.get(f"/documents/{job['ocrDocumentId']}/file")
     assert ocr_file.status_code == 200
     assert ocr_file.headers["content-type"].startswith("application/pdf")
@@ -667,6 +687,22 @@ def test_ocr_job_fails_clearly_without_runtime(client, monkeypatch):
     assert job["completedAt"]
     assert "No OCR engine is installed" in job["error"]
     assert job["resultText"] is None
+    assert job["retryable"] is False
+
+
+def test_ocr_execution_failure_is_retryable(client, monkeypatch):
+    document_id = upload_pdf(client)["documentId"]
+
+    def fail_ocr(pdf_bytes, payload):
+        raise ocr.OCRExecutionError("Tesseract region OCR exceeded the 1s timeout.")
+
+    monkeypatch.setattr(main, "run_ocr", fail_ocr)
+    response = client.post(f"/documents/{document_id}/ocr", json={"scope": "full"})
+    assert response.status_code == 200
+    job = wait_for_job(client, response)
+    assert job["status"] == "failed"
+    assert job["retryable"] is True
+    assert "timeout" in job["error"]
 
 
 def test_ocr_engine_detection_never_returns_success_without_runtime(monkeypatch):
@@ -1100,3 +1136,51 @@ def test_region_ocr_job(client, monkeypatch):
     assert job["kind"] == "ocr"
     assert job["status"] == "succeeded"
     assert job["resultText"] == "recognized region"
+
+
+def test_ocr_engine_selection_respects_scope_and_configuration(monkeypatch):
+    monkeypatch.delenv(ocr.OCR_ENGINE_ENV, raising=False)
+    monkeypatch.setattr(
+        ocr.shutil,
+        "which",
+        lambda name: {"ocrmypdf": "/bin/ocrmypdf", "tesseract": "/bin/tesseract"}.get(name),
+    )
+    assert ocr._configured_engine("full") == ("ocrmypdf", "/bin/ocrmypdf")
+    assert ocr._configured_engine("region") == ("tesseract", "/bin/tesseract")
+
+    monkeypatch.setenv(ocr.OCR_ENGINE_ENV, "ocrmypdf")
+    with pytest.raises(ocr.OCRRuntimeUnavailable, match="full-document OCR only"):
+        ocr._configured_engine("region")
+
+
+def test_region_ocr_converts_pdf_coordinates_and_clips_to_page(monkeypatch):
+    captured = {}
+    monkeypatch.setenv(ocr.OCR_ENGINE_ENV, "tesseract")
+    monkeypatch.setattr(ocr.shutil, "which", lambda name: "/bin/tesseract" if name == "tesseract" else None)
+
+    def capture_render(page, image_path, *, clip=None):
+        captured["clip"] = clip
+
+    def capture_run(command, *, timeout, description):
+        captured["command"] = command
+        captured["timeout"] = timeout
+        return ocr.subprocess.CompletedProcess(command, 0, stdout=b"region text", stderr=b"")
+
+    monkeypatch.setattr(ocr, "_render_page", capture_render)
+    monkeypatch.setattr(ocr, "_run", capture_run)
+    result = ocr.run_ocr(
+        make_pdf_bytes(),
+        {
+            "scope": "region",
+            "pageNum": 1,
+            # PDF user-space origin is at bottom-left; PyMuPDF page space is
+            # top-left, so this maps to x=10..110 and y=80..180 on the
+            # 300x200 fixture page.
+            "rectPdf": {"x1": 10, "y1": 20, "x2": 110, "y2": 120},
+        },
+    )
+
+    assert result.pdf_bytes is None
+    assert result.result_text == "region text"
+    assert captured["clip"] == fitz.Rect(10, 80, 110, 180)
+    assert captured["timeout"] == ocr._timeout_seconds()

@@ -20,7 +20,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from .storage import StorageBackend, build_storage
-from .ocr import run_ocr
+from .ocr import OCRExecutionError, OCRRuntimeUnavailable, run_ocr
 from .drafts_api import create_drafts_router
 from .page_operations import create_page_operations_router, execute_page_operation_job
 
@@ -233,12 +233,35 @@ def assert_source_revision(metadata: dict[str, Any], payload: dict[str, Any]) ->
 
 def capabilities() -> dict[str, Any]:
     backend = os.environ.get(JOB_BACKEND_ENV, "thread").strip().lower() or "thread"
-    ocr_available = bool(shutil.which("tesseract") or shutil.which("ocrmypdf"))
+    requested_engine = os.environ.get("PDF_SERVICE_OCR_ENGINE", "auto").strip().lower() or "auto"
+    has_tesseract = bool(shutil.which("tesseract"))
+    has_ocrmypdf = bool(shutil.which("ocrmypdf"))
+    if requested_engine == "tesseract":
+        ocr_full = has_tesseract
+        ocr_region = has_tesseract
+    elif requested_engine == "ocrmypdf":
+        ocr_full = has_ocrmypdf
+        ocr_region = False
+    elif requested_engine == "auto":
+        ocr_full = has_ocrmypdf or has_tesseract
+        ocr_region = has_tesseract
+    else:
+        ocr_full = False
+        ocr_region = False
     return {
         "upload": True,
         "draft": True,
         "export": True,
-        "ocr": ocr_available,
+        # Keep the legacy aggregate flag for older clients while exposing the
+        # operation scopes supported by the selected engine configuration.
+        "ocr": ocr_full or ocr_region,
+        "ocrFull": ocr_full,
+        "ocrRegion": ocr_region,
+        "ocrEngines": [
+            engine
+            for engine, installed in (("tesseract", has_tesseract), ("ocrmypdf", has_ocrmypdf))
+            if installed
+        ],
         "pageOperations": True,
         "queue": backend,
     }
@@ -1338,15 +1361,34 @@ def run_queued_job(job_id: str, base_url: str, delivery_token: str | None = None
         try:
             job = read_json(job_key(job_id))
             detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+            # Keep OCR failures actionable for clients. Missing engine or
+            # unsupported engine configuration is a permanent capability
+            # failure; process errors and timeouts can be retried with the
+            # same requestId after the runtime is repaired.
+            retryable: bool | None = None
+            if isinstance(exc, OCRRuntimeUnavailable):
+                retryable = False
+            elif isinstance(exc, OCRExecutionError):
+                retryable = True
             lease_token = locals().get("lease_token")
             if lease_token:
                 _write_job_if_lease(
                     job_id,
                     lease_token,
-                    {"status": "failed", "completedAt": now_iso(), "error": str(detail)},
+                    {
+                        "status": "failed",
+                        "completedAt": now_iso(),
+                        "error": str(detail),
+                        "retryable": retryable,
+                    },
                 )
             else:
-                job.update(status="failed", completedAt=now_iso(), error=str(detail))
+                job.update(
+                    status="failed",
+                    completedAt=now_iso(),
+                    error=str(detail),
+                    retryable=retryable,
+                )
                 write_json(job_key(job_id), job)
         except Exception:
             # The job may be unreadable if storage itself failed; there is no
