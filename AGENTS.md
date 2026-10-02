@@ -59,14 +59,16 @@
 - 后端 OCR 已接入 OCRmyPDF/Tesseract 命令行引擎选择：全文优先 OCRmyPDF，Tesseract 可作为全文 fallback；局部 OCR 使用 Tesseract 和 PDF 坐标区域。
 - 页面结构操作已迁移到后端：插入、删除、旋转、重排、合并、拆分均返回结果文档和页码映射；H5 通过后端 API 执行并映射批注、表单字段和编辑区。
 - 页面操作 merge/split 已补充 AcroForm widget 保留和编辑映射回归测试；本地存储写入使用唯一临时文件和 fsync，S3 配置缓存按连接参数隔离，RQ 入队前检查 Redis 可达性，worker 可恢复已有结果文档。
+- job 支持可选 stale lease 恢复：配置 `PDF_SERVICE_JOB_STALE_SECONDS` 后，running worker 持续写入 `heartbeatAt`；`GET /jobs/{id}` 会将无心跳的 queued/running 任务幂等标记为 `failed`、`retryable=true`，默认关闭以避免误判正常长 OCR。
+- `/documents/{id}/file` 始终通过 API 流式读取 PDF；`/documents/{id}/download` 在 S3 且 `PDF_SERVICE_S3_PRESIGN_SECONDS>0` 时返回短期 presigned URL，签名失败时回退服务 URL。
 - 后端已支持跨文档草稿搜索、分页、单条/批量删除；列表只返回名称、时间和编辑数量等摘要，H5 草稿弹窗可恢复远端文档。
 
 ### 仍未完成
 
 - OCR 引擎由系统提供：当前开发环境未安装 Tesseract/OCRmyPDF，缺少引擎时任务会明确进入 failed；部署环境仍需安装引擎及语言数据并执行真实 PDF 集成验证。
-- 默认导出/OCR/page-operation worker 使用进程内线程池；可通过 PDF_SERVICE_JOB_BACKEND=rq、PDF_SERVICE_REDIS_URL 和可选 PDF_SERVICE_RQ_QUEUE 切换到 RQ/Redis。页面操作主服务已通过共享 job 异步执行，独立 router 测试模式仍保留同步兼容路径。
+- 默认导出/OCR/page-operation worker 使用进程内线程池；可通过 PDF_SERVICE_JOB_BACKEND=rq、PDF_SERVICE_REDIS_URL 和可选 PDF_SERVICE_RQ_QUEUE 切换到 RQ/Redis。页面操作主服务已通过共享 job 异步执行，独立 router 测试模式仍保留同步兼容路径。stale heartbeat 恢复已实现，但生产 RQ/Redis 的断电恢复、重投递和租约参数仍需验证。
 - 页面操作的 AcroForm 控件保留、跨文档合并后的表单行为、旋转/CropBox/异尺寸页面等边界仍需补充验证。
-- S3 兼容存储实现已完成，但尚未对真实云端兼容存储验证凭证、生命周期、临时文件和故障恢复策略。
+- S3 兼容存储、presigned URL 和服务端回退实现已完成，但尚未对真实云端兼容存储验证凭证、生命周期、临时文件、签名过期和故障恢复策略。
 - pdfManager.js 仍然职责过重；页面结构操作已后端化，但渲染、导出、OCR、表单和 UI 编排仍需渐进拆分。
 - 文档和草稿还没有用户身份隔离；当前跨文档草稿列表/搜索/批量删除是全局范围，生产环境需先接入身份与授权约束。
 
@@ -205,13 +207,13 @@ POST /documents/{id}/page-operations：执行 insert/delete/rotate/reorder/merge
 
 RQ worker：uv run --extra rq rq worker pdf-service（在 pdf-service 目录执行）。
 GET /jobs/{id}：查询导出/OCR/page-operation 任务状态及结果字段。
-GET /documents/{id}/download：获取下载 URL JSON。
+GET /documents/{id}/download：获取下载 URL JSON；S3 且 `PDF_SERVICE_S3_PRESIGN_SECONDS>0` 时优先返回短期 presigned URL，签名失败回退服务 URL。
 
 导出、OCR 和页面结构操作请求以结构化编辑元数据为核心；前端通过轻量 documentId 发起任务并获取结果。
 
 ## 推荐重构顺序
 
-阶段 A/B（入口上传、文档版本字段、后端结果生成唯一入口）和阶段 C 的页面操作异步 job 已完成并通过 H5 build 与后端契约测试；生产队列恢复、OCR 环境和边界验证仍未完成。后续按以下顺序收尾：
+阶段 A/B（入口上传、文档版本字段、后端结果生成唯一入口）和阶段 C 的页面操作异步 job、stale heartbeat 恢复、流式文件读取已完成并通过 H5 build 与后端契约测试；生产队列恢复、OCR 环境、真实 S3 和边界验证仍未完成。后续按以下顺序收尾：
 
 1. 在生产环境启用 RQ/Redis 或其他可恢复队列，并让页面操作任务异步执行；本地开发可继续使用默认 thread 后端。
 2. 在装有 OCRmyPDF/Tesseract 的目标环境验证全文/局部 OCR、中文语言包、超时和失败恢复。
@@ -265,12 +267,12 @@ PDF 相关改动完成前，至少确认：
 ## 已知风险点
 
 - `uniapp-h5/src/utils/pdfManager.js` 当前职责过多，包含大量 DOM 级操作。修改时要谨慎，优先渐进拆分。
-- `pdf-service` 导出已应用编辑区、批注和表单值并支持扁平化；OCR 已接入 OCRmyPDF/Tesseract 命令行但依赖部署环境；页面操作主服务已迁移到共享异步 job，仍需补齐边界验证。
+- `pdf-service` 导出已应用编辑区、批注和表单值并支持扁平化；OCR 已接入 OCRmyPDF/Tesseract 命令行但依赖部署环境；页面操作主服务已迁移到共享异步 job，并具备可选 stale heartbeat 恢复，仍需补齐边界验证。
 - 前端 OCR 和前端 `pdf-lib` 导出仍保留为 fallback；按新的协同设计，二者只能用于显式离线实验模式，不应作为后端失败时的静默生产回退。
 - 当前 `README.md` 在本地显示存在乱码。除非用户明确要求修复文档编码，否则不要顺手改 README。
 
 ## 2026-10-03 协同设计校正
 
-现有代码已经接通上传、草稿、导出、OCR 和页面操作 API，阶段 A/B/C 主链路已完成：正式编辑入口先创建后端文档，任务统一携带版本和幂等字段，页面操作主服务通过共享 job 执行。因此当前状态可描述为“后端主导的协同主链路”，但生产队列恢复、OCR 环境、身份和存储治理仍未完成。
+现有代码已经接通上传、草稿、导出、OCR 和页面操作 API，阶段 A/B/C 主链路已完成：正式编辑入口先创建后端文档，任务统一携带版本和幂等字段，页面操作主服务通过共享 job 执行，任务支持可选 stale heartbeat 恢复，文件下载支持流式传输和 S3 presigned URL 回退。因此当前状态可描述为“后端主导的协同主链路”，但生产队列恢复、OCR 环境、身份和真实 S3 存储治理仍未完成。
 
-新的设计基线见 [`docs/backend-collaboration-design.md`](docs/backend-collaboration-design.md)。后续实现必须遵循：正式编辑会话在入口处创建后端 `documentId`；H5 只保留渲染缓存和结构化 edits；生产导出、OCR、页面操作统一由后端 job 生成结果文档；服务失败只能重试或报告错误，不得静默切换另一套 PDF 引擎。阶段 A/B/C 主链路已完成；生产 RQ/Redis 恢复、OCR 引擎部署、身份隔离和真实对象存储验证仍属于后续阶段。
+新的设计基线见 [`docs/backend-collaboration-design.md`](docs/backend-collaboration-design.md)。后续实现必须遵循：正式编辑会话在入口处创建后端 `documentId`；H5 只保留渲染缓存和结构化 edits；生产导出、OCR、页面操作统一由后端 job 生成结果文档；服务失败只能重试或报告错误，不得静默切换另一套 PDF 引擎。阶段 A/B/C 主链路、stale heartbeat 恢复、流式文件读取和 S3 URL 回退已完成；生产 RQ/Redis 恢复、OCR 引擎部署、身份隔离和真实对象存储凭证/生命周期验证仍属于后续阶段。

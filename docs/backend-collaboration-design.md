@@ -13,6 +13,8 @@
 - OCR 真实引擎依赖部署环境。
 - 生产队列恢复、身份隔离和对象存储治理尚未完成。
 - 页面操作主服务已进入统一 job 生命周期；独立 router 的同步分支仅用于兼容性测试，不是生产入口。
+- job 已支持可选的 stale lease 检测：设置 `PDF_SERVICE_JOB_STALE_SECONDS` 后，worker 会持续写入 `heartbeatAt`，轮询发现 queued/running 长时间无心跳时返回 `failed`、`retryable=true`；默认关闭以避免误判正常长 OCR。
+- `/documents/{id}/file` 始终通过 API 流式读取 PDF；`/documents/{id}/download` 仅在 S3 且 `PDF_SERVICE_S3_PRESIGN_SECONDS>0` 时返回短期 presigned URL，签名失败时回退服务 URL。真实云端凭证、生命周期和故障恢复仍需验证。
 
 ## 2. 设计目标
 
@@ -127,7 +129,9 @@ source document A / revision 7
 
 `GET /documents/{id}/file`
 
-- 只用于 H5 渲染或服务端内部读取；生产环境优先返回短期签名 URL。
+- 只用于 H5 渲染或服务端内部读取；`/documents/{id}/file` 保持 API 流式读取，生产下载优先通过 `/documents/{id}/download` 返回短期签名 URL。
+
+`GET /documents/{id}/download` 返回下载 URL JSON；仅在配置 S3 且 `PDF_SERVICE_S3_PRESIGN_SECONDS>0` 时优先返回短期 presigned URL，签名失败回退服务 URL。
 
 ### 5.2 草稿
 
@@ -177,6 +181,8 @@ source document A / revision 7
 
 页面操作也应使用同一 job 模型。开发环境可以由线程池执行，但 HTTP handler 不应同步执行 PDF 处理。
 
+任务可选配置 stale lease 恢复：`PDF_SERVICE_JOB_STALE_SECONDS` 大于 0 时，running worker 通过 `heartbeatAt` 续租；`GET /jobs/{id}` 在 queued/running 超过租约且无新心跳时将任务幂等标记为 `failed`，并返回 `retryable=true` 与可读 `error`。默认值为空（关闭），因为 OCR 和复杂 PDF 操作可能正常运行较长时间。
+
 ### 5.4 能力和健康检查
 
 `GET /health` 只说明服务存活；新增或扩展为：
@@ -209,7 +215,7 @@ H5 在打开文档和显示重型操作入口时使用能力结果。OCR 引擎�
 | OCR | 后端失败回退浏览器 Tesseract | 能力检查后只走后端 job | P1 |
 | 页面操作 | 主服务通过共享 thread/RQ job 执行，独立 router 保留同步兼容 | 生产队列恢复和取消策略 | P1 |
 | 版本控制 | `bytesId`/时间戳混用 | 明确 `revision`、`contentVersion`、`draftRevision` | P0 |
-| 任务幂等 | job 有持久化状态，缺少客户端 requestId 约束 | 相同 requestId 不重复创建结果 | P1 |
+| 任务幂等 | job 有持久化状态和 requestId 约束，支持 stale heartbeat 恢复 | 相同 requestId 不重复创建结果，并在生产队列中可恢复 | P1 |
 | 权限 | 跨文档草稿全局可见 | 按用户/租户隔离文档和草稿 | P1 |
 
 ## 7. 分阶段迁移
@@ -235,7 +241,7 @@ H5 在打开文档和显示重型操作入口时使用能力结果。OCR 引擎�
 ### 阶段 C：统一任务和版本（P1）
 
 - 页面操作改为队列任务，thread 只作为开发 worker。
-- 增加过期版本检测、幂等键、任务取消和清理策略。
+- 增加过期版本检测、幂等键、stale heartbeat、任务取消和清理策略。
 - 真实 S3、RQ/Redis、OCRmyPDF/Tesseract 环境完成集成验证。
 
 ### 阶段 D：身份和生产治理（P1）
@@ -260,7 +266,9 @@ H5 在打开文档和显示重型操作入口时使用能力结果。OCR 引擎�
 - 上传后得到稳定 `documentId`，重复打开不重复创建文档。
 - 草稿保存、刷新恢复、跨页面操作使用同一 `sourceRevision`。
 - 导出/OCR/页面操作的 job 能经历 `queued -> running -> succeeded/failed`，失败含可读 `error`。
+- 配置 stale lease 时，worker 的 `heartbeatAt` 能避免正常长 OCR 被误判；失联任务会进入 `failed` 且明确标记 `retryable=true`。
 - 成功任务产生可再次打开的结果文档，不覆盖源文档。
+- 大文件读取使用流式响应；`/documents/{id}/download` 在配置 S3 presign 时优先返回短期 URL，签名不可用时仍能通过服务端读取 URL 下载。
 - 后端关闭、任务失败、版本过期时，H5 不静默执行另一套引擎。
 - 多页、旋转页、不同尺寸页面、CJK 文本、AcroForm 和合并/拆分后的 edits 映射均有验证。
 - 日志至少包含 `requestId`、`documentId`、`sourceRevision`、`draftRevision`、`jobId`。
@@ -276,4 +284,4 @@ H5 在打开文档和显示重型操作入口时使用能力结果。OCR 引擎�
 5. `pdf-service/app/page_operations.py`：改为统一异步任务并返回结果文档版本。
 6. `pdf-service/tests/`：增加跨请求、失败回退、版本冲突和结果文档集成测试。
 
-阶段 A、B 和 C 已落地：本地入口上传、文档版本字段、请求幂等字段、后端唯一生产结果路径以及页面操作共享异步 job 已接入并验证。生产 RQ/Redis 恢复、OCR 环境、身份隔离和真实对象存储验证仍未完成，因此项目状态应描述为“协同主链路已完成，生产治理仍在进行”。
+阶段 A、B 和 C 已落地：本地入口上传、文档版本字段、请求幂等字段、后端唯一生产结果路径、页面操作共享异步 job、stale heartbeat 恢复、流式文件读取和 S3 presigned URL 回退已接入并验证。生产 RQ/Redis 恢复、OCR 环境、身份隔离和真实对象存储凭证/生命周期验证仍未完成，因此项目状态应描述为“协同主链路已完成，生产治理仍在进行”。
