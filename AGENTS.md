@@ -71,7 +71,7 @@
 - 页面操作的 AcroForm 控件保留、跨文档合并后的表单行为、旋转/CropBox/异尺寸页面等边界仍需补充验证。
 - S3 兼容存储、presigned URL 和服务端回退实现已完成，但尚未对真实云端兼容存储验证凭证、生命周期、临时文件、签名过期和故障恢复策略。
 - requestId 幂等查找与失败重试已在单进程内串行化；多实例生产部署仍需用 Redis/数据库唯一约束或分布式锁保证 `(documentId, kind, requestId)` 不重复创建。
-- stale lease 轮询可以标记失联任务，但迟到 worker 仍缺少 lease token/CAS 保护；生产实现需阻止旧 worker 覆盖 stale 后的新状态。
+- stale lease 轮询已通过内部 `leaseToken` CAS 阻止迟到 worker 覆盖 stale 或重试后的状态；多实例生产仍需在共享存储中验证原子 CAS 与唯一约束。
 - pdfManager.js 仍然职责过重；页面结构操作已后端化，但渲染、导出、OCR、表单和 UI 编排仍需渐进拆分。
 - 文档和草稿还没有用户身份隔离；当前跨文档草稿列表/搜索/批量删除是全局范围，生产环境需先接入身份与授权约束。
 
