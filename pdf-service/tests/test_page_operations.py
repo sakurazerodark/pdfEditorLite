@@ -90,6 +90,51 @@ def test_insert_delete_rotate_and_reorder_preserve_expected_page_maps():
     reordered_pdf.close()
 
 
+def test_rotate_preserves_cropbox_and_mediabox_geometry():
+    source = make_mixed_geometry_pdf()
+    original = open_pdf(source)
+    first = original[0]
+    original_cropbox = first.cropbox
+    original_mediabox = first.mediabox
+    original.close()
+
+    rotated = apply_page_operation(source, "rotate", {"pageNum": 1, "degrees": 270})
+    rotated_pdf = open_pdf(rotated["documentBytes"])
+    try:
+        page = rotated_pdf[0]
+        assert page.rotation == 0  # 90 + 270 wraps to a full turn.
+        assert page.cropbox == original_cropbox
+        assert page.mediabox == original_mediabox
+    finally:
+        rotated_pdf.close()
+
+
+def test_merge_preserves_mixed_page_geometry_and_additional_page_map():
+    source = make_mixed_geometry_pdf()
+    additional = make_mixed_geometry_pdf()
+    source_pdf = open_pdf(source)
+    additional_pdf = open_pdf(additional)
+    expected_geometry = [
+        (page.cropbox, page.mediabox, page.rotation)
+        for document in (source_pdf, additional_pdf)
+        for page in document
+    ]
+    source_pdf.close()
+    additional_pdf.close()
+
+    merged = apply_page_operation(source, "merge", additional_sources=[additional])
+    assert merged["pageMap"] == [1, 2]
+    assert merged["additionalPageMaps"] == [[3, 4]]
+    merged_pdf = open_pdf(merged["documentBytes"])
+    try:
+        actual_geometry = [
+            (page.cropbox, page.mediabox, page.rotation)
+            for page in merged_pdf
+        ]
+    finally:
+        merged_pdf.close()
+    assert actual_geometry == expected_geometry
+
 def test_merge_and_split_return_independent_outputs_and_page_maps():
     merged = apply_page_operation(make_pdf(((210, 297), (297, 210))), "merge", additional_sources=[make_pdf(((400, 500),))])
     merged_pdf = open_pdf(merged["documentBytes"])
@@ -153,6 +198,27 @@ def test_edit_metadata_remapping_drops_deleted_pages():
         "annotations": [{"pageNum": 1}, {"pageNum": 2}],
         "formFields": [],
         "editAreas": [{"pageNum": 2, "text": "updated"}],
+    }
+
+
+def test_edit_metadata_remapping_preserves_all_edit_collections_for_split():
+    edits = {
+        "annotations": [{"pageNum": 1, "id": "keep"}, {"pageNum": 2, "id": "extract"}],
+        "formFields": [{"pageNum": 2, "id": "field"}],
+        "editAreas": [{"pageNum": 3, "text": "keep"}],
+        "custom": {"preserve": True},
+    }
+    assert map_edit_metadata(edits, [1, None, 2]) == {
+        "annotations": [{"pageNum": 1, "id": "keep"}],
+        "formFields": [],
+        "editAreas": [{"pageNum": 2, "text": "keep"}],
+        "custom": {"preserve": True},
+    }
+    assert map_edit_metadata(edits, [None, 1, None]) == {
+        "annotations": [{"pageNum": 1, "id": "extract"}],
+        "formFields": [{"pageNum": 1, "id": "field"}],
+        "editAreas": [],
+        "custom": {"preserve": True},
     }
 
 
