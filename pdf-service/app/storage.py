@@ -29,6 +29,18 @@ class StorageBackend(Protocol):
     def read(self, key: str) -> bytes:
         ...
 
+    def open_stream(self, key: str) -> BinaryIO:
+        """Open an object for incremental reads.
+
+        The caller owns the returned stream and must close it after iteration.
+        Implementations should avoid buffering the complete object in memory.
+        """
+        ...
+
+    def presigned_get_url(self, key: str) -> str | None:
+        """Return an optional short-lived direct download URL."""
+        ...
+
     def exists(self, key: str) -> bool:
         ...
 
@@ -111,6 +123,13 @@ class LocalFileStorage:
 
     def read(self, key: str) -> bytes:
         return self._path(key).read_bytes()
+
+    def open_stream(self, key: str) -> BinaryIO:
+        return self._path(key).open("rb")
+
+    def presigned_get_url(self, key: str) -> str | None:
+        # Local files are served by the API so the URL remains stable.
+        return None
 
     def exists(self, key: str) -> bool:
         return self._path(key).is_file()
@@ -195,6 +214,7 @@ class S3Storage:
         prefix: str = "",
         endpoint_url: str | None = None,
         region_name: str | None = None,
+        presign_expires_seconds: int = 0,
     ):
         try:
             import boto3
@@ -202,6 +222,7 @@ class S3Storage:
             raise RuntimeError("S3 storage requires the optional boto3 dependency") from exc
         self.client = boto3.client("s3", endpoint_url=endpoint_url, region_name=region_name)
         self.bucket = bucket
+        self.presign_expires_seconds = max(int(presign_expires_seconds), 0)
         # Keep the optional namespace bounded to a normalised object prefix;
         # this prevents accidental empty or traversal-like path segments from
         # being mixed into every logical key.
@@ -221,6 +242,25 @@ class S3Storage:
 
     def read(self, key: str) -> bytes:
         return self.client.get_object(Bucket=self.bucket, Key=self._key(key))["Body"].read()
+
+    def open_stream(self, key: str) -> BinaryIO:
+        # boto3's StreamingBody implements read/close and does not buffer the
+        # object, which lets FastAPI stream large PDFs through the API.
+        return self.client.get_object(Bucket=self.bucket, Key=self._key(key))["Body"]
+
+    def presigned_get_url(self, key: str) -> str | None:
+        if self.presign_expires_seconds <= 0:
+            return None
+        try:
+            return self.client.generate_presigned_url(
+                "get_object",
+                Params={"Bucket": self.bucket, "Key": self._key(key)},
+                ExpiresIn=self.presign_expires_seconds,
+            )
+        except Exception:
+            # A provider may not support signing (or credentials may be
+            # unavailable). Keep the stable service URL as a safe fallback.
+            return None
 
     def exists(self, key: str) -> bool:
         try:
@@ -282,5 +322,14 @@ def build_storage(
             prefix=os.environ.get("PDF_SERVICE_S3_PREFIX", ""),
             endpoint_url=os.environ.get("PDF_SERVICE_S3_ENDPOINT_URL") or None,
             region_name=os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or None,
+            presign_expires_seconds=_presign_seconds_from_env(),
         )
     raise RuntimeError(f"Unsupported PDF_SERVICE_STORAGE_BACKEND: {backend}")
+
+
+def _presign_seconds_from_env() -> int:
+    raw = os.environ.get("PDF_SERVICE_S3_PRESIGN_SECONDS", "0").strip()
+    try:
+        return max(int(raw), 0)
+    except ValueError:
+        return 0

@@ -1,6 +1,7 @@
 import sys
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import fitz
@@ -122,6 +123,9 @@ def test_openapi_exposes_frontend_contract(client):
     assert schema["paths"]["/documents"]["post"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith("/DocumentMetadata")
     assert schema["paths"]["/documents/{document_id}/draft"]["post"]["requestBody"]["content"]["application/json"]["schema"]["$ref"].endswith("/DraftPayload")
     assert schema["paths"]["/documents/{document_id}/drafts"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith("/DraftListResponse")
+    file_response = schema["paths"]["/documents/{document_id}/file"]["get"]["responses"]["200"]
+    assert file_response["content"]["application/pdf"]["schema"]["type"] == "string"
+    assert file_response["content"]["application/pdf"]["schema"]["format"] == "binary"
     assert schema["paths"]["/jobs/{job_id}"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith("/JobResponse")
     page_operation_response = schema["paths"]["/documents/{document_id}/page-operations"]["post"]["responses"]["200"]["content"]["application/json"]["schema"]
     assert page_operation_response["$ref"].endswith("/JobResponse")
@@ -146,6 +150,7 @@ def test_document_lifecycle(client):
     file_response = client.get(f"/documents/{document_id}/file")
     assert file_response.status_code == 200
     assert file_response.headers["content-type"].startswith("application/pdf")
+    assert file_response.headers["content-length"] == str(len(b"%PDF-1.4\n%%EOF\n"))
 
 
 def test_missing_draft_returns_404(client):
@@ -753,6 +758,101 @@ def test_unknown_job_backend_persists_failure(client, monkeypatch):
     job = response.json()
     assert job["status"] == "failed"
     assert "Unsupported" in job["error"]
+
+
+def _write_test_job(job_id, document_id, *, status="queued", **overrides):
+    now = datetime.now(timezone.utc)
+    job = {
+        "id": job_id,
+        "jobId": job_id,
+        "documentId": document_id,
+        "kind": "ocr",
+        "status": status,
+        "createdAt": (now - timedelta(seconds=120)).isoformat(),
+        "startedAt": (now - timedelta(seconds=120)).isoformat() if status == "running" else None,
+        "heartbeatAt": None,
+        "completedAt": None,
+        "error": None,
+        "payload": {},
+        "retryable": None,
+        "resultDocumentId": None,
+    }
+    job.update(overrides)
+    main.write_json(main.job_key(job_id), job)
+    return job
+
+
+def test_stale_timeout_is_disabled_by_default(client, monkeypatch):
+    document_id = upload_valid_pdf(client)["documentId"]
+    monkeypatch.delenv(main.JOB_STALE_SECONDS_ENV, raising=False)
+    _write_test_job("stale-disabled", document_id)
+
+    response = client.get("/jobs/stale-disabled")
+    assert response.status_code == 200
+    assert response.json()["status"] == "queued"
+    assert response.json().get("retryable") is None
+
+
+def test_stale_queued_job_is_failed_and_retryable(client, monkeypatch):
+    document_id = upload_valid_pdf(client)["documentId"]
+    monkeypatch.setenv(main.JOB_STALE_SECONDS_ENV, "30")
+    _write_test_job("stale-queued", document_id)
+
+    response = client.get("/jobs/stale-queued")
+    assert response.status_code == 200
+    job = response.json()
+    assert job["status"] == "failed"
+    assert job["retryable"] is True
+    assert job["stale"] is True
+    assert "without a worker heartbeat" in job["error"]
+
+    # The reconciliation is idempotent and does not change the terminal job.
+    second = client.get("/jobs/stale-queued").json()
+    assert second["status"] == "failed"
+    assert second["completedAt"] == job["completedAt"]
+
+
+def test_running_job_heartbeat_prevents_false_stale_failure(client, monkeypatch):
+    document_id = upload_valid_pdf(client)["documentId"]
+    monkeypatch.setenv(main.JOB_STALE_SECONDS_ENV, "30")
+    now = datetime.now(timezone.utc)
+    _write_test_job(
+        "long-ocr",
+        document_id,
+        status="running",
+        startedAt=(now - timedelta(minutes=10)).isoformat(),
+        heartbeatAt=now.isoformat(),
+    )
+
+    response = client.get("/jobs/long-ocr")
+    assert response.status_code == 200
+    job = response.json()
+    assert job["status"] == "running"
+    assert job.get("retryable") is None
+
+
+def test_delayed_worker_does_not_execute_stale_job(client, monkeypatch):
+    document_id = upload_valid_pdf(client)["documentId"]
+    monkeypatch.setenv(main.JOB_STALE_SECONDS_ENV, "30")
+    _write_test_job("stale-delivery", document_id, status="failed", stale=True, retryable=True)
+
+    def should_not_run(*args, **kwargs):
+        raise AssertionError("stale job was executed")
+
+    monkeypatch.setattr(main, "run_ocr", should_not_run)
+    main.run_queued_job("stale-delivery", "http://testserver")
+
+    job = client.get("/jobs/stale-delivery").json()
+    assert job["status"] == "failed"
+    assert job["stale"] is True
+    assert job["retryable"] is True
+
+
+def test_invalid_stale_timeout_is_disabled(monkeypatch):
+    monkeypatch.setenv(main.JOB_STALE_SECONDS_ENV, "not-a-duration")
+    assert main.configured_job_stale_seconds() is None
+    monkeypatch.setenv(main.JOB_STALE_SECONDS_ENV, "0")
+    assert main.configured_job_stale_seconds() is None
 
 
 def test_region_ocr_job(client, monkeypatch):

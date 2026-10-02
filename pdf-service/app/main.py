@@ -9,14 +9,14 @@ import shutil
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import RLock
+from threading import Event, RLock, Thread
 from typing import Any
 from urllib.parse import quote
 
 import fitz
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from .storage import StorageBackend, build_storage
@@ -162,6 +162,9 @@ class JobResponse(BaseModel):
     draftRevision: int | None = None
     requestId: str | None = None
     resultDocumentId: str | None = None
+    heartbeatAt: str | None = None
+    retryable: bool | None = None
+    stale: bool | None = None
     # Page-operation results are returned on the same durable job envelope as
     # export and OCR. Keep these fields explicit in OpenAPI while allowing
     # older/newer workers to add compatible result metadata.
@@ -243,6 +246,7 @@ _JSON_STORAGE_LOCK = RLock()
 JOB_BACKEND_ENV = "PDF_SERVICE_JOB_BACKEND"
 REDIS_URL_ENV = "PDF_SERVICE_REDIS_URL"
 RQ_QUEUE_ENV = "PDF_SERVICE_RQ_QUEUE"
+JOB_STALE_SECONDS_ENV = "PDF_SERVICE_JOB_STALE_SECONDS"
 
 
 class JobQueueUnavailable(RuntimeError):
@@ -280,6 +284,7 @@ def get_storage() -> StorageBackend:
         os.environ.get("PDF_SERVICE_S3_BUCKET", ""),
         os.environ.get("PDF_SERVICE_S3_PREFIX", ""),
         os.environ.get("PDF_SERVICE_S3_ENDPOINT_URL", ""),
+        os.environ.get("PDF_SERVICE_S3_PRESIGN_SECONDS", ""),
         os.environ.get("AWS_REGION", "") or os.environ.get("AWS_DEFAULT_REGION", ""),
     )
     if _STORAGE_CACHE is None or _STORAGE_CACHE[0] != cache_key:
@@ -301,6 +306,89 @@ def draft_key(document_id: str) -> str:
 
 def job_key(job_id: str) -> str:
     return f"jobs/{job_id}.json"
+
+
+def configured_job_stale_seconds() -> float | None:
+    """Return the opt-in stale-job timeout, or ``None`` when disabled.
+
+    A disabled default is intentional: OCR and other PDF operations can be
+    legitimately long running. Deployments should set a conservative timeout
+    only when they also want polling to reconcile workers that disappeared.
+    Invalid and non-positive values are treated as disabled rather than
+    surprising an otherwise healthy service.
+    """
+    raw = os.environ.get(JOB_STALE_SECONDS_ENV, "").strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def parse_iso_timestamp(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        normalized = value.strip()
+        if normalized.endswith("Z"):
+            normalized = normalized[:-1] + "+00:00"
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def is_stale_job(job: dict[str, Any], *, now: datetime | None = None) -> bool:
+    timeout = configured_job_stale_seconds()
+    if timeout is None or job.get("status") not in {"queued", "running"}:
+        return False
+    # A worker heartbeat is authoritative for running jobs. Falling back to
+    # startedAt lets older job records still be recovered after a worker loss.
+    anchor_key = "heartbeatAt" if job.get("status") == "running" else "createdAt"
+    anchor = parse_iso_timestamp(job.get(anchor_key))
+    if anchor is None and job.get("status") == "running":
+        anchor = parse_iso_timestamp(job.get("startedAt"))
+    if anchor is None:
+        return False
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    else:
+        current = current.astimezone(timezone.utc)
+    return (current - anchor).total_seconds() > timeout
+
+
+def reconcile_stale_job(job_id: str, job: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Mark a queued/running job failed when its worker lease expired.
+
+    This is called from the polling endpoint, so no separate scheduler is
+    needed. The transition is idempotent and terminal jobs are untouched.
+    """
+    current = job if job is not None else read_json(job_key(job_id))
+    timeout = configured_job_stale_seconds()
+    if timeout is None or not is_stale_job(current):
+        return current
+    with _JSON_STORAGE_LOCK:
+        latest = read_json(job_key(job_id))
+        if not is_stale_job(latest):
+            return latest
+        age_anchor = latest.get("heartbeatAt") or latest.get("startedAt") or latest.get("createdAt")
+        latest.update(
+            status="failed",
+            completedAt=now_iso(),
+            error=(
+                f"Job became stale after {timeout:g}s without a worker heartbeat "
+                f"(last activity: {age_anchor or 'unknown'})."
+            ),
+            retryable=True,
+            stale=True,
+        )
+        write_json(job_key(job_id), latest)
+        return latest
 
 
 def read_json(key: str) -> dict[str, Any]:
@@ -326,6 +414,21 @@ def public_url(request: Request, path: str) -> str:
 
 def public_url_from_base(base_url: str, path: str) -> str:
     return base_url.rstrip("/") + path
+
+
+def document_file_url(base_url: str, document_id: str) -> str:
+    """Return an optional S3 signed URL, falling back to the service URL."""
+    service_url = public_url_from_base(base_url, f"/documents/{document_id}/file")
+    signer = getattr(get_storage(), "presigned_get_url", None)
+    if callable(signer):
+        signed_url = signer(document_key(document_id))
+        if signed_url:
+            return signed_url
+    return service_url
+
+
+def document_file_url_for_request(request: Request, document_id: str) -> str:
+    return document_file_url(str(request.base_url), document_id)
 
 
 def load_document_metadata(document_id: str) -> dict[str, Any]:
@@ -360,8 +463,8 @@ def create_document_from_existing(
         "contentVersion": content_version(get_storage().read(target_key)),
         "capabilities": capabilities(),
         "createdAt": now_iso(),
-        "readUrl": public_url_from_base(base_url or str(request.base_url), f"/documents/{target_document_id}/file"),
-        "downloadUrl": public_url_from_base(base_url or str(request.base_url), f"/documents/{target_document_id}/file"),
+        "readUrl": document_file_url(base_url or str(request.base_url), target_document_id),
+        "downloadUrl": document_file_url(base_url or str(request.base_url), target_document_id),
     }
     write_json(metadata_key(target_document_id), metadata)
     return metadata
@@ -678,8 +781,8 @@ def create_export_document(
         "contentVersion": content_version(get_storage().read(target_key)),
         "capabilities": capabilities(),
         "createdAt": now_iso(),
-        "readUrl": public_url_from_base(base_url or str(request.base_url), f"/documents/{target_document_id}/file"),
-        "downloadUrl": public_url_from_base(base_url or str(request.base_url), f"/documents/{target_document_id}/file"),
+        "readUrl": document_file_url(base_url or str(request.base_url), target_document_id),
+        "downloadUrl": document_file_url(base_url or str(request.base_url), target_document_id),
     }
     write_json(metadata_key(target_document_id), metadata)
     return metadata
@@ -726,8 +829,8 @@ async def upload_document(
         "contentVersion": content_version(get_storage().read(document_key(document_id))),
         "capabilities": capabilities(),
         "createdAt": now_iso(),
-        "readUrl": public_url(request, f"/documents/{document_id}/file"),
-        "downloadUrl": public_url(request, f"/documents/{document_id}/file"),
+        "readUrl": document_file_url_for_request(request, document_id),
+        "downloadUrl": document_file_url_for_request(request, document_id),
     }
     write_json(metadata_key(document_id), metadata)
     return metadata
@@ -746,18 +849,46 @@ def get_document(request: Request, document_id: str) -> dict[str, Any]:
         "revision": document_revision(metadata),
         "contentVersion": stored_content_version,
         "capabilities": metadata.get("capabilities") or capabilities(),
-        "readUrl": public_url(request, f"/documents/{document_id}/file"),
-        "downloadUrl": public_url(request, f"/documents/{document_id}/file"),
+        "readUrl": document_file_url_for_request(request, document_id),
+        "downloadUrl": document_file_url_for_request(request, document_id),
     }
 
 
-@app.get("/documents/{document_id}/file", tags=["documents"])
-def read_document_file(document_id: str) -> Response:
+def _stream_storage_object(storage: StorageBackend, key: str):
+    stream = storage.open_stream(key)
+    try:
+        while True:
+            chunk = stream.read(1024 * 1024)
+            if not chunk:
+                break
+            yield chunk
+    finally:
+        stream.close()
+
+
+@app.get(
+    "/documents/{document_id}/file",
+    response_class=StreamingResponse,
+    responses={
+        200: {
+            "content": {
+                "application/pdf": {
+                    "schema": {"type": "string", "format": "binary"}
+                }
+            }
+        }
+    },
+    tags=["documents"],
+)
+def read_document_file(document_id: str) -> StreamingResponse:
     metadata = load_document_metadata(document_id)
-    return Response(
-        content=get_storage().read(document_key(document_id)),
+    storage = get_storage()
+    key = document_key(document_id)
+    return StreamingResponse(
+        _stream_storage_object(storage, key),
         media_type="application/pdf",
         headers={
+            "Content-Length": str(storage.size(key)),
             "Content-Disposition": (
                 "inline; filename*=UTF-8''"
                 + quote(str(metadata.get("name", "document.pdf")))
@@ -905,8 +1036,11 @@ def create_queued_job(request: Request, document_id: str, kind: str, payload: di
         "draftRevision": draft_revision,
         "requestId": request_id,
         "resultDocumentId": None,
-        "readUrl": public_url(request, f"/documents/{document_id}/file"),
-        "downloadUrl": public_url(request, f"/documents/{document_id}/file"),
+        "heartbeatAt": None,
+        "retryable": None,
+        "stale": None,
+        "readUrl": document_file_url_for_request(request, document_id),
+        "downloadUrl": document_file_url_for_request(request, document_id),
     }
     write_json(job_key(job_id), job)
     try:
@@ -926,7 +1060,25 @@ def create_queued_job(request: Request, document_id: str, kind: str, payload: di
     return job
 
 
+def _heartbeat_job(job_id: str, stop_event: Event, interval: float) -> None:
+    """Refresh a running worker lease without mutating operation results."""
+    while not stop_event.wait(interval):
+        try:
+            with _JSON_STORAGE_LOCK:
+                job = read_json(job_key(job_id))
+                if job.get("status") != "running":
+                    return
+                job["heartbeatAt"] = now_iso()
+                write_json(job_key(job_id), job)
+        except Exception:
+            # The worker's main path remains authoritative if storage is
+            # briefly unavailable; a later poll can reconcile the job.
+            return
+
+
 def run_queued_job(job_id: str, base_url: str) -> None:
+    heartbeat_stop = Event()
+    heartbeat_thread: Thread | None = None
     try:
         job = read_json(job_key(job_id))
         # RQ can redeliver a job after a worker acknowledgement race. A
@@ -938,7 +1090,10 @@ def run_queued_job(job_id: str, base_url: str) -> None:
         # before its final job write, reconcile that durable result instead of
         # running the PDF operation a second time.
         result_document_id = str(job.get("resultDocumentId") or "").strip()
-        if job.get("status") == "running" and result_document_id:
+        # A polling request may have reconciled a worker lease as stale after
+        # the result document was persisted but before the worker's final job
+        # write. Treat that same durable result as authoritative on redelivery.
+        if job.get("status") == "running" or (job.get("stale") and result_document_id):
             try:
                 load_document_metadata(result_document_id)
             except HTTPException:
@@ -947,8 +1102,24 @@ def run_queued_job(job_id: str, base_url: str) -> None:
                 job.update(status="succeeded", completedAt=now_iso(), error=None)
                 write_json(job_key(job_id), job)
                 return
-        job.update(status="running", startedAt=now_iso(), error=None)
+        # A delayed queue delivery must not execute a job that polling already
+        # reconciled as stale. Such jobs remain retryable for an explicit new
+        # request, but this delivery is no longer authorized to run it.
+        if job.get("status") == "failed" and job.get("stale"):
+            return
+        started_at = now_iso()
+        job.update(status="running", startedAt=started_at, heartbeatAt=started_at, error=None, stale=None)
         write_json(job_key(job_id), job)
+        stale_timeout = configured_job_stale_seconds()
+        if stale_timeout is not None:
+            heartbeat_interval = max(min(stale_timeout / 3.0, 30.0), 0.1)
+            heartbeat_thread = Thread(
+                target=_heartbeat_job,
+                args=(job_id, heartbeat_stop, heartbeat_interval),
+                name=f"pdf-service-heartbeat-{job_id[:8]}",
+                daemon=True,
+            )
+            heartbeat_thread.start()
 
         document_id = job["documentId"]
         if job["kind"] == "export":
@@ -986,8 +1157,8 @@ def run_queued_job(job_id: str, base_url: str) -> None:
                     "contentVersion": content_version(result.pdf_bytes),
                     "capabilities": capabilities(),
                     "createdAt": now_iso(),
-                    "readUrl": public_url_from_base(base_url, f"/documents/{ocr_document_id}/file"),
-                    "downloadUrl": public_url_from_base(base_url, f"/documents/{ocr_document_id}/file"),
+                    "readUrl": document_file_url(base_url, ocr_document_id),
+                    "downloadUrl": document_file_url(base_url, ocr_document_id),
                 }
                 write_json(metadata_key(ocr_document_id), ocr_metadata)
                 job.update(
@@ -1010,7 +1181,10 @@ def run_queued_job(job_id: str, base_url: str) -> None:
         else:
             raise RuntimeError(f"Unsupported job kind: {job['kind']}")
 
-        job.update(status="succeeded", completedAt=now_iso(), error=None)
+        # Refresh the lease in the same write as the terminal transition. This
+        # prevents a poll racing the final worker write from treating a just
+        # completed long operation as stale.
+        job.update(status="succeeded", completedAt=now_iso(), heartbeatAt=now_iso(), error=None)
         write_json(job_key(job_id), job)
     except Exception as exc:  # Persist worker failures for the polling client.
         try:
@@ -1022,6 +1196,10 @@ def run_queued_job(job_id: str, base_url: str) -> None:
             # The job may be unreadable if storage itself failed; there is no
             # durable channel left through which this worker can report more.
             return
+    finally:
+        heartbeat_stop.set()
+        if heartbeat_thread is not None:
+            heartbeat_thread.join(timeout=1)
 
 
 @app.post("/documents/{document_id}/export", response_model=JobResponse, tags=["jobs"])
@@ -1037,13 +1215,13 @@ def ocr_document(request: Request, document_id: str, payload: JsonPayload) -> di
 
 @app.get("/jobs/{job_id}", response_model=JobResponse, tags=["jobs"])
 def get_job(job_id: str) -> dict[str, Any]:
-    return read_json(job_key(job_id))
+    return reconcile_stale_job(job_id)
 
 
 @app.get("/documents/{document_id}/download", response_model=DownloadResponse, tags=["documents"])
 def get_download_url(request: Request, document_id: str) -> dict[str, str]:
     load_document_metadata(document_id)
-    return {"documentId": document_id, "downloadUrl": public_url(request, f"/documents/{document_id}/file")}
+    return {"documentId": document_id, "downloadUrl": document_file_url_for_request(request, document_id)}
 
 
 app.include_router(create_drafts_router(get_storage))
