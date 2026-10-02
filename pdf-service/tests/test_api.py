@@ -750,6 +750,54 @@ def test_rq_backend_missing_configuration_persists_failure(client, monkeypatch):
     assert main.REDIS_URL_ENV in job["error"]
 
 
+def test_retryable_queue_failure_can_requeue_same_request_id(client, monkeypatch):
+    document_id = upload_valid_pdf(client)["documentId"]
+    request_id = "retryable-queue-request"
+    monkeypatch.setenv(main.JOB_BACKEND_ENV, "rq")
+    monkeypatch.delenv(main.REDIS_URL_ENV, raising=False)
+
+    first_response = client.post(
+        f"/documents/{document_id}/ocr",
+        json={"scope": "full", "requestId": request_id},
+    )
+    assert first_response.status_code == 200
+    first = first_response.json()
+    assert first["status"] == "failed"
+    assert first["retryable"] is True
+
+    calls = []
+
+    def fake_enqueue(job_id, base_url):
+        calls.append((job_id, base_url))
+
+    monkeypatch.setenv(main.REDIS_URL_ENV, "redis://localhost:6379/0")
+    monkeypatch.setattr(main, "enqueue_rq_job", fake_enqueue)
+    second_response = client.post(
+        f"/documents/{document_id}/ocr",
+        json={"scope": "full", "requestId": request_id},
+    )
+    assert second_response.status_code == 200
+    second = second_response.json()
+    assert second["status"] == "queued"
+    assert second["jobId"] == first["jobId"]
+    assert calls == [(first["jobId"], "http://testserver")]
+
+
+def test_duplicate_running_delivery_does_not_execute_twice(client, monkeypatch):
+    document_id = upload_valid_pdf(client)["documentId"]
+    job_id = "duplicate-running-job"
+    _write_test_job(job_id, document_id, status="running")
+
+    def should_not_run(*args, **kwargs):
+        raise AssertionError("duplicate delivery executed a running job")
+
+    monkeypatch.setattr(main, "run_ocr", should_not_run)
+    main.run_queued_job(job_id, "http://testserver")
+
+    persisted = client.get(f"/jobs/{job_id}").json()
+    assert persisted["status"] == "running"
+
+
 def test_unknown_job_backend_persists_failure(client, monkeypatch):
     document_id = upload_valid_pdf(client)["documentId"]
     monkeypatch.setenv(main.JOB_BACKEND_ENV, "not-a-backend")

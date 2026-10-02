@@ -243,6 +243,10 @@ def capabilities() -> dict[str, Any]:
 _STORAGE_OVERRIDE: StorageBackend | None = None
 _STORAGE_CACHE: tuple[tuple[str, ...], StorageBackend] | None = None
 _JSON_STORAGE_LOCK = RLock()
+# Serialise the durable request-id lookup and initial job write within this
+# process.  RQ's job_id prevents duplicate queue entries after the write, but
+# without this guard two concurrent HTTP requests could both miss the scan.
+_JOB_CREATE_LOCK = RLock()
 JOB_BACKEND_ENV = "PDF_SERVICE_JOB_BACKEND"
 REDIS_URL_ENV = "PDF_SERVICE_REDIS_URL"
 RQ_QUEUE_ENV = "PDF_SERVICE_RQ_QUEUE"
@@ -1003,46 +1007,87 @@ def create_queued_job(request: Request, document_id: str, kind: str, payload: di
     metadata = load_document_metadata(document_id)
     source_revision = assert_source_revision(metadata, payload)
     request_id = str(payload.get("requestId") or "").strip() or None
-    if request_id:
-        # Request IDs are scoped to a document and job kind. Retrying a request
-        # returns the original durable job instead of scheduling duplicate work.
-        for key in get_storage().list_keys("jobs/"):
-            if not key.endswith(".json"):
-                continue
-            try:
-                previous = json.loads(get_storage().read(key).decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                continue
-            if (
-                previous.get("documentId") == document_id
-                and previous.get("kind") == kind
-                and previous.get("requestId") == request_id
-            ):
-                return previous
-    job_id = uuid.uuid4().hex
-    draft_revision = revision_value(payload.get("draftRevision"))
-    job = {
-        "id": job_id,
-        "jobId": job_id,
-        "documentId": document_id,
-        "kind": kind,
-        "status": "queued",
-        "createdAt": now_iso(),
-        "startedAt": None,
-        "completedAt": None,
-        "error": None,
-        "payload": payload,
-        "sourceRevision": source_revision,
-        "draftRevision": draft_revision,
-        "requestId": request_id,
-        "resultDocumentId": None,
-        "heartbeatAt": None,
-        "retryable": None,
-        "stale": None,
-        "readUrl": document_file_url_for_request(request, document_id),
-        "downloadUrl": document_file_url_for_request(request, document_id),
-    }
-    write_json(job_key(job_id), job)
+    with _JOB_CREATE_LOCK:
+        if request_id:
+            # Request IDs are scoped to a document and job kind. Active and
+            # successful jobs are returned unchanged. A retryable failure is
+            # reset in place so clients can safely retry the same requestId
+            # without creating a second durable job record.
+            for key in get_storage().list_keys("jobs/"):
+                if not key.endswith(".json"):
+                    continue
+                try:
+                    previous = json.loads(get_storage().read(key).decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                if (
+                    previous.get("documentId") != document_id
+                    or previous.get("kind") != kind
+                    or previous.get("requestId") != request_id
+                ):
+                    continue
+                if previous.get("status") != "failed" or not previous.get("retryable"):
+                    return previous
+                # A worker may have persisted the result document and then
+                # lost its final job write. Treat that durable result as
+                # authoritative instead of creating another result on retry.
+                previous_result_id = str(previous.get("resultDocumentId") or "").strip()
+                if previous_result_id:
+                    try:
+                        load_document_metadata(previous_result_id)
+                    except HTTPException:
+                        pass
+                    else:
+                        previous.update(status="succeeded", completedAt=now_iso(), error=None, retryable=None)
+                        write_json(key, previous)
+                        return previous
+                previous.update(
+                    status="queued",
+                    createdAt=now_iso(),
+                    startedAt=None,
+                    completedAt=None,
+                    error=None,
+                    heartbeatAt=None,
+                    retryable=None,
+                    stale=None,
+                )
+                write_json(key, previous)
+                job = previous
+                break
+            else:
+                job = None
+        else:
+            job = None
+
+        if job is None:
+            job_id = uuid.uuid4().hex
+            draft_revision = revision_value(payload.get("draftRevision"))
+            job = {
+                "id": job_id,
+                "jobId": job_id,
+                "documentId": document_id,
+                "kind": kind,
+                "status": "queued",
+                "createdAt": now_iso(),
+                "startedAt": None,
+                "completedAt": None,
+                "error": None,
+                "payload": payload,
+                "sourceRevision": source_revision,
+                "draftRevision": draft_revision,
+                "requestId": request_id,
+                "resultDocumentId": None,
+                "heartbeatAt": None,
+                "retryable": None,
+                "stale": None,
+                "readUrl": document_file_url_for_request(request, document_id),
+                "downloadUrl": document_file_url_for_request(request, document_id),
+            }
+            write_json(job_key(job_id), job)
+        else:
+            # A retry keeps the original payload and job identity. This makes
+            # polling and client-side deduplication stable across attempts.
+            job_id = str(job["jobId"])
     try:
         backend = os.environ.get(JOB_BACKEND_ENV, "thread").strip().lower() or "thread"
         base_url = str(request.base_url).rstrip("/")
@@ -1055,7 +1100,13 @@ def create_queued_job(request: Request, document_id: str, kind: str, payload: di
                 f"Unsupported {JOB_BACKEND_ENV}={backend!r}; use thread or rq."
             )
     except Exception as exc:
-        job.update(status="failed", completedAt=now_iso(), error=f"Job queue unavailable: {exc}")
+        job.update(
+            status="failed",
+            completedAt=now_iso(),
+            error=f"Job queue unavailable: {exc}",
+            retryable=True,
+            stale=None,
+        )
         write_json(job_key(job_id), job)
     return job
 
@@ -1102,6 +1153,12 @@ def run_queued_job(job_id: str, base_url: str) -> None:
                 job.update(status="succeeded", completedAt=now_iso(), error=None)
                 write_json(job_key(job_id), job)
                 return
+        # A duplicate delivery while the original worker is still active is
+        # not allowed to execute the PDF operation a second time. If that
+        # worker later disappears, stale-lease reconciliation will mark the
+        # job retryable and a new request can explicitly requeue it.
+        if job.get("status") == "running":
+            return
         # A delayed queue delivery must not execute a job that polling already
         # reconciled as stale. Such jobs remain retryable for an explicit new
         # request, but this delivery is no longer authorized to run it.
