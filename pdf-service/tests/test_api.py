@@ -711,6 +711,104 @@ def test_enqueue_rq_job_pings_redis_before_enqueue(monkeypatch):
     assert calls[-1][0] == "enqueue"
 
 
+def test_rq_delivery_carries_current_delivery_generation(monkeypatch):
+    job_id = "delivery-generation-job"
+    token = "delivery-generation-token"
+    main.write_json(
+        main.job_key(job_id),
+        {"id": job_id, "jobId": job_id, "deliveryToken": token},
+    )
+    calls = []
+
+    class FakeConnection:
+        def ping(self):
+            pass
+
+    class FakeRedis:
+        @staticmethod
+        def from_url(url):
+            return FakeConnection()
+
+    class FakeRedisModule:
+        Redis = FakeRedis
+
+    class FakeQueue:
+        def __init__(self, *, name, connection):
+            pass
+
+        def enqueue(self, *args, **kwargs):
+            calls.append((args, kwargs))
+
+    class FakeRQ:
+        Queue = FakeQueue
+
+    monkeypatch.setenv(main.REDIS_URL_ENV, "redis://localhost:6379/0")
+    monkeypatch.setattr(main, "get_rq_dependencies", lambda: (FakeRQ, FakeRedisModule))
+
+    main.enqueue_rq_job(job_id, "http://testserver")
+
+    assert calls == [
+        (
+            ("app.main.run_queued_job", job_id, "http://testserver", token),
+            {"job_id": job_id},
+        )
+    ]
+
+
+def test_delayed_delivery_generation_cannot_run_after_request_retry(client, monkeypatch):
+    document_id = upload_valid_pdf(client)["documentId"]
+    request_id = "delivery-generation-request"
+    monkeypatch.setenv(main.JOB_BACKEND_ENV, "rq")
+    monkeypatch.setenv(main.REDIS_URL_ENV, "redis://localhost:6379/0")
+    deliveries = []
+    monkeypatch.setattr(
+        main,
+        "enqueue_rq_job",
+        lambda job_id, base_url: deliveries.append((job_id, base_url)),
+    )
+
+    first_response = client.post(
+        f"/documents/{document_id}/ocr",
+        json={"scope": "full", "requestId": request_id},
+    )
+    assert first_response.status_code == 200
+    job_id = first_response.json()["jobId"]
+    old_token = main.read_json(main.job_key(job_id))["deliveryToken"]
+
+    # Simulate stale reconciliation, then let the same requestId explicitly
+    # requeue the durable job with a fresh delivery generation.
+    retried = main.read_json(main.job_key(job_id))
+    retried.update(status="failed", stale=True, retryable=True, leaseToken=None)
+    main.write_json(main.job_key(job_id), retried)
+    second_response = client.post(
+        f"/documents/{document_id}/ocr",
+        json={"scope": "full", "requestId": request_id},
+    )
+    assert second_response.status_code == 200
+    assert second_response.json()["status"] == "queued"
+    new_token = main.read_json(main.job_key(job_id))["deliveryToken"]
+    assert new_token != old_token
+
+    calls = []
+
+    def fake_ocr(pdf_bytes, payload):
+        calls.append("executed")
+        return ocr.OCRResult(None, "recognized")
+
+    monkeypatch.setattr(main, "run_ocr", fake_ocr)
+
+    # The stale queue item from the previous attempt is ignored before it can
+    # claim the queued job or reconcile any result document.
+    main.run_queued_job(job_id, "http://testserver", old_token)
+    assert calls == []
+    assert client.get(f"/jobs/{job_id}").json()["status"] == "queued"
+
+    # The delivery carrying the current generation remains authorized.
+    main.run_queued_job(job_id, "http://testserver", new_token)
+    assert calls == ["executed"]
+    assert client.get(f"/jobs/{job_id}").json()["status"] == "succeeded"
+
+
 def test_worker_redelivery_reconciles_existing_result_document(client):
     source = upload_valid_pdf(client)
     result = upload_valid_pdf(client, "result.pdf")

@@ -165,6 +165,10 @@ class JobResponse(BaseModel):
     heartbeatAt: str | None = None
     retryable: bool | None = None
     stale: bool | None = None
+    # Worker coordination fields are durable but intentionally excluded from
+    # the public job envelope and OpenAPI schema.
+    leaseToken: str | None = Field(default=None, exclude=True)
+    deliveryToken: str | None = Field(default=None, exclude=True)
     # Page-operation results are returned on the same durable job envelope as
     # export and OCR. Keep these fields explicit in OpenAPI while allowing
     # older/newer workers to add compatible result metadata.
@@ -1003,7 +1007,23 @@ def enqueue_rq_job(job_id: str, base_url: str) -> None:
         ping()
     queue_name = os.environ.get(RQ_QUEUE_ENV, "pdf-service").strip() or "pdf-service"
     queue = rq_module.Queue(name=queue_name, connection=connection)
-    queue.enqueue("app.main.run_queued_job", job_id, base_url, job_id=job_id)
+    # Carry the attempt generation in the durable job record instead of
+    # relying on a queue delivery that only identifies the logical job. This
+    # lets a delayed delivery from an earlier retry fail closed.
+    delivery_token = None
+    try:
+        delivery_token = read_json(job_key(job_id)).get("deliveryToken")
+    except HTTPException:
+        # Keep the low-level helper usable by deployment smoke tests and
+        # older callers that enqueue an already persisted job elsewhere.
+        pass
+    queue.enqueue(
+        "app.main.run_queued_job",
+        job_id,
+        base_url,
+        delivery_token,
+        job_id=job_id,
+    )
 
 
 def create_queued_job(request: Request, document_id: str, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1056,6 +1076,10 @@ def create_queued_job(request: Request, document_id: str, kind: str, payload: di
                     # A retry receives a fresh lease when it starts. This
                     # invalidates a worker from the stale attempt.
                     leaseToken=None,
+                    # Queue deliveries are generation-scoped. A delayed
+                    # delivery from the prior attempt must not claim this
+                    # requeued job.
+                    deliveryToken=uuid.uuid4().hex,
                 )
                 write_json(key, previous)
                 job = previous
@@ -1085,6 +1109,7 @@ def create_queued_job(request: Request, document_id: str, kind: str, payload: di
                 "resultDocumentId": None,
                 "heartbeatAt": None,
                 "leaseToken": None,
+                "deliveryToken": uuid.uuid4().hex,
                 "retryable": None,
                 "stale": None,
                 "readUrl": document_file_url_for_request(request, document_id),
@@ -1099,7 +1124,12 @@ def create_queued_job(request: Request, document_id: str, kind: str, payload: di
         backend = os.environ.get(JOB_BACKEND_ENV, "thread").strip().lower() or "thread"
         base_url = str(request.base_url).rstrip("/")
         if backend == "thread":
-            JOB_EXECUTOR.submit(run_queued_job, job_id, base_url)
+            JOB_EXECUTOR.submit(
+                run_queued_job,
+                job_id,
+                base_url,
+                job.get("deliveryToken"),
+            )
         elif backend == "rq":
             enqueue_rq_job(job_id, base_url)
         else:
@@ -1145,11 +1175,29 @@ def _heartbeat_job(job_id: str, stop_event: Event, interval: float, lease_token:
             return
 
 
-def run_queued_job(job_id: str, base_url: str) -> None:
+def _delivery_token_matches(job: dict[str, Any], delivery_token: str | None) -> bool:
+    """Return whether this queue delivery belongs to the current attempt.
+
+    Jobs written before delivery generations existed have no token and remain
+    compatible with direct worker calls. New jobs always carry one, and a
+    missing or stale token is rejected before any result reconciliation.
+    """
+    expected = job.get("deliveryToken")
+    if expected:
+        return bool(delivery_token) and str(delivery_token) == str(expected)
+    return delivery_token is None
+
+
+def run_queued_job(job_id: str, base_url: str, delivery_token: str | None = None) -> None:
     heartbeat_stop = Event()
     heartbeat_thread: Thread | None = None
     try:
         job = read_json(job_key(job_id))
+        # Validate the delivery generation before handling an existing result
+        # or claiming a queued attempt. Otherwise a delayed old delivery could
+        # complete or mutate a job after a retry acquired a fresh lease.
+        if not _delivery_token_matches(job, delivery_token):
+            return
         # RQ can redeliver a job after a worker acknowledgement race. A
         # completed durable record is authoritative, so do not create a
         # second result document on redelivery.
