@@ -5,7 +5,9 @@ import { markRaw } from 'vue';
 import { createPdfTab } from './pdfRuntimeStore.js';
 import { createPageOperationManager } from './pageOperationManager.js';
 import {
+  assertBackendCapability,
   assertBackendReady,
+  applyDocumentMetadataToSession,
   createRequestId,
   createExportJob,
   createOcrJob,
@@ -1176,6 +1178,7 @@ export const handleBoxMouseUp = async (e) => {
           showOcrResult(text);
           return;
         } catch (backendErr) {
+          if (backendErr?.code === 'BACKEND_CAPABILITY_UNAVAILABLE') throw backendErr;
           if (!window.__PDF_OFFLINE_MODE__) {
             throw new Error(`Backend region OCR failed. Retry when pdf-service is available. ${backendErr?.message || ''}`.trim());
           }
@@ -2327,6 +2330,7 @@ export const fullOcr = async () => {
         alert('后端全文 OCR 完成，PDF 已更新。');
         return;
       } catch (backendErr) {
+        if (backendErr?.code === 'BACKEND_CAPABILITY_UNAVAILABLE') throw backendErr;
         if (!window.__PDF_OFFLINE_MODE__) {
           throw new Error(`Backend OCR failed. Retry when pdf-service is available. ${backendErr?.message || ''}`.trim());
         }
@@ -2534,6 +2538,11 @@ const ensureBackendDocument = async (tab, onUploadStart = null) => {
 };
 
 const exportPdfWithBackend = async (tab) => {
+  await assertBackendCapability({
+    document: tab,
+    capability: 'export',
+    label: 'PDF export'
+  });
   const exportBtn = document.getElementById('export-btn');
   if (exportBtn) exportBtn.innerText = '后端导出中...';
 
@@ -2564,6 +2573,11 @@ const exportPdfWithBackend = async (tab) => {
 };
 
 const fullOcrWithBackend = async (tab, progressText) => {
+  await assertBackendCapability({
+    document: tab,
+    capability: 'ocr',
+    label: 'Full OCR'
+  });
   await ensureBackendDocument(tab, () => {
     if (progressText) progressText.innerText = '正在上传 PDF...';
   });
@@ -2596,29 +2610,34 @@ const fullOcrWithBackend = async (tab, progressText) => {
 
   if (progressText) progressText.innerText = '正在加载 OCR 结果...';
   let resolvedResultMetadata = { ...resultPayload, ...resultDocument };
-  if (ocrDocumentId && !getDocumentContentVersion(resolvedResultMetadata) && !getDocumentRevision(resolvedResultMetadata)) {
+  if (ocrDocumentId) {
     try {
       resolvedResultMetadata = {
-        ...(await getDocument(ocrDocumentId)),
-        ...resolvedResultMetadata
+        ...resolvedResultMetadata,
+        ...(await getDocument(ocrDocumentId))
       };
     } catch (metadataErr) {
-      console.warn('[OCR] Failed to load result document metadata:', metadataErr);
+      if (ocrDocumentId !== tab.documentId) throw metadataErr;
+      console.warn('[OCR] Failed to refresh current document metadata:', metadataErr);
     }
   }
   const newPdfBytes = await fetchPdfBytes(readUrl);
   tab.bytes = newPdfBytes;
-  tab.documentId = ocrDocumentId;
-  tab.bytesId = getDocumentContentVersion(resolvedResultMetadata) || Date.now();
-  tab.contentVersion = getDocumentContentVersion(resolvedResultMetadata) || tab.bytesId;
-  tab.sourceRevision = getDocumentRevision(resolvedResultMetadata) ?? tab.sourceRevision ?? null;
-  tab.draftRevision = resolvedResultMetadata?.draftRevision ?? tab.draftRevision ?? null;
-  tab.capabilities = getDocumentCapabilities(resolvedResultMetadata);
+  const resultContentVersion = resolvedResultMetadata?.contentVersion || resolvedResultMetadata?.bytesId;
+  if (!resultContentVersion) {
+    throw new Error('OCR result metadata is missing contentVersion; refusing to bind result bytes to a stale document revision.');
+  }
+  applyDocumentMetadataToSession(tab, { ...resolvedResultMetadata, documentId: ocrDocumentId });
   await renderPdfFromBytes(newPdfBytes, tab.bytesId);
   if (window.saveHistoryState) window.saveHistoryState('Backend OCR');
 };
 
 const runRegionOcrWithBackend = async ({ tab, pageNum, left, top, width, height, wrapper }) => {
+  await assertBackendCapability({
+    document: tab,
+    capability: 'ocr',
+    label: 'Region OCR'
+  });
   await ensureBackendDocument(tab);
 
   const viewport = wrapper.__pdfViewport || (await pdfState.currentPdfDocument.getPage(pageNum)).getViewport({ scale: 1.5 });

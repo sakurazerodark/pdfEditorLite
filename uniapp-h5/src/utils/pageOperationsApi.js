@@ -1,5 +1,6 @@
 import {
-  assertBackendReady,
+  assertBackendCapability,
+  createRequestId,
   fetchPdfBytes,
   getApiBaseUrl,
   getReadableUrl,
@@ -23,14 +24,23 @@ const getResultDocumentBytes = async (document) => {
 
 export const runPageOperation = async (documentId, payload) => {
   if (!documentId) throw new Error('A backend document is required for page operations');
-  await assertBackendReady();
+  await assertBackendCapability({
+    documentId,
+    capability: 'pageOperations',
+    label: 'Page operations'
+  });
+
+  const requestPayload = {
+    ...(payload || {}),
+    requestId: payload?.requestId || createRequestId('page-operation')
+  };
 
   const response = await fetch(
     `${getApiBaseUrl()}/documents/${encodeURIComponent(documentId)}/page-operations`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
+      body: JSON.stringify(requestPayload)
     }
   );
   const accepted = await readOperationResponse(response);

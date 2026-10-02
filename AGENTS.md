@@ -63,7 +63,7 @@
 ### 仍未完成
 
 - OCR 引擎由系统提供：当前开发环境未安装 Tesseract/OCRmyPDF，缺少引擎时任务会明确进入 failed；部署环境仍需安装引擎及语言数据并执行真实 PDF 集成验证。
-- 默认导出/OCR worker 使用进程内线程池；可通过 PDF_SERVICE_JOB_BACKEND=rq、PDF_SERVICE_REDIS_URL 和可选 PDF_SERVICE_RQ_QUEUE 切换到 RQ/Redis。页面操作目前在 HTTP 请求内同步执行。
+- 默认导出/OCR/page-operation worker 使用进程内线程池；可通过 PDF_SERVICE_JOB_BACKEND=rq、PDF_SERVICE_REDIS_URL 和可选 PDF_SERVICE_RQ_QUEUE 切换到 RQ/Redis。页面操作主服务已通过共享 job 异步执行，独立 router 测试模式仍保留同步兼容路径。
 - 页面操作的 AcroForm 控件保留、跨文档合并后的表单行为、旋转/CropBox/异尺寸页面等边界仍需补充验证。
 - S3 兼容存储实现已完成，但尚未对真实云端兼容存储验证凭证、生命周期、临时文件和故障恢复策略。
 - pdfManager.js 仍然职责过重；页面结构操作已后端化，但渲染、导出、OCR、表单和 UI 编排仍需渐进拆分。
@@ -210,7 +210,7 @@ GET /documents/{id}/download：获取下载 URL JSON。
 
 ## 推荐重构顺序
 
-阶段 A/B（入口上传、文档版本字段、后端结果生成唯一入口）已完成并通过 H5 build 与后端契约测试；阶段 C 的页面操作异步队列、生产 OCR 环境和边界验证仍未完成。后续按以下顺序收尾：
+阶段 A/B（入口上传、文档版本字段、后端结果生成唯一入口）和阶段 C 的页面操作异步 job 已完成并通过 H5 build 与后端契约测试；生产队列恢复、OCR 环境和边界验证仍未完成。后续按以下顺序收尾：
 
 1. 在生产环境启用 RQ/Redis 或其他可恢复队列，并让页面操作任务异步执行；本地开发可继续使用默认 thread 后端。
 2. 在装有 OCRmyPDF/Tesseract 的目标环境验证全文/局部 OCR、中文语言包、超时和失败恢复。
@@ -264,12 +264,12 @@ PDF 相关改动完成前，至少确认：
 ## 已知风险点
 
 - `uniapp-h5/src/utils/pdfManager.js` 当前职责过多，包含大量 DOM 级操作。修改时要谨慎，优先渐进拆分。
-- `pdf-service` 导出已应用编辑区、批注和表单值并支持扁平化；OCR 已接入 OCRmyPDF/Tesseract 命令行但依赖部署环境；页面操作已迁移到后端但仍有同步执行和边界验证问题。
+- `pdf-service` 导出已应用编辑区、批注和表单值并支持扁平化；OCR 已接入 OCRmyPDF/Tesseract 命令行但依赖部署环境；页面操作主服务已迁移到共享异步 job，仍需补齐边界验证。
 - 前端 OCR 和前端 `pdf-lib` 导出仍保留为 fallback；按新的协同设计，二者只能用于显式离线实验模式，不应作为后端失败时的静默生产回退。
 - 当前 `README.md` 在本地显示存在乱码。除非用户明确要求修复文档编码，否则不要顺手改 README。
 
 ## 2026-10-03 协同设计校正
 
-现有代码已经接通上传、草稿、导出、OCR 和页面操作 API，但文档生命周期仍由 H5 本地状态主导：本地导入通常延迟到重型操作才上传，OCR 失败会回退浏览器实现，页面操作仍可能在 HTTP 请求内同步执行。因此当前状态应描述为“后端增强的前端编辑器”，不应描述为“后端主导的前后端协同 MVP”。
+现有代码已经接通上传、草稿、导出、OCR 和页面操作 API，阶段 A/B/C 主链路已完成：正式编辑入口先创建后端文档，任务统一携带版本和幂等字段，页面操作主服务通过共享 job 执行。因此当前状态可描述为“后端主导的协同主链路”，但生产队列恢复、OCR 环境、身份和存储治理仍未完成。
 
-新的设计基线见 [`docs/backend-collaboration-design.md`](docs/backend-collaboration-design.md)。后续实现必须遵循：正式编辑会话在入口处创建后端 `documentId`；H5 只保留渲染缓存和结构化 edits；生产导出、OCR、页面操作统一由后端 job 生成结果文档；服务失败只能重试或报告错误，不得静默切换另一套 PDF 引擎。阶段 A/B 已完成；页面操作 HTTP 内同步执行、OCR 引擎部署、身份隔离和真实对象存储验证仍属于后续阶段。
+新的设计基线见 [`docs/backend-collaboration-design.md`](docs/backend-collaboration-design.md)。后续实现必须遵循：正式编辑会话在入口处创建后端 `documentId`；H5 只保留渲染缓存和结构化 edits；生产导出、OCR、页面操作统一由后端 job 生成结果文档；服务失败只能重试或报告错误，不得静默切换另一套 PDF 引擎。阶段 A/B/C 主链路已完成；生产 RQ/Redis 恢复、OCR 引擎部署、身份隔离和真实对象存储验证仍属于后续阶段。
