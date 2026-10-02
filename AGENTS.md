@@ -56,7 +56,7 @@
 
 - StorageBackend 已抽象为 Protocol，本地文件与 S3 兼容存储均支持对象列表；S3 通过 PDF_SERVICE_STORAGE_BACKEND=s3 配置。
 - 导出和 OCR job 已使用进程内线程池并持久化 queued、running、succeeded、failed 状态；失败详情保存在 job 的 error 字段。
-- 后端 OCR 已接入 OCRmyPDF/Tesseract 命令行引擎选择：全文优先 OCRmyPDF，Tesseract 可作为全文 fallback；局部 OCR 使用 Tesseract 和 PDF 坐标区域。
+- 后端 OCR 已接入 OCRmyPDF/Tesseract 命令行引擎选择：全文优先 OCRmyPDF，Tesseract 可作为全文 fallback；局部 OCR 使用 Tesseract 和 PDF 坐标区域。能力响应同时提供 `ocrFull`、`ocrRegion`、`ocrEngines`，缺失引擎不可重试，执行超时可重试。
 - 页面结构操作已迁移到后端：插入、删除、旋转、重排、合并、拆分均返回结果文档和页码映射；H5 通过后端 API 执行并映射批注、表单字段和编辑区。
 - 页面操作 merge/split 已补充 AcroForm widget 保留和编辑映射回归测试；本地存储写入使用唯一临时文件和 fsync，S3 配置缓存按连接参数隔离，RQ 入队前检查 Redis 可达性，worker 可恢复已有结果文档。
 - job 支持可选 stale lease 恢复：配置 `PDF_SERVICE_JOB_STALE_SECONDS` 后，running worker 持续写入 `heartbeatAt`；`GET /jobs/{id}` 会将无心跳的 queued/running 任务幂等标记为 `failed`、`retryable=true`，默认关闭以避免误判正常长 OCR。

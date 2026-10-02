@@ -197,6 +197,9 @@ source document A / revision 7
     "draft": true,
     "export": true,
     "ocr": false,
+    "ocrFull": false,
+    "ocrRegion": false,
+    "ocrEngines": [],
     "pageOperations": true,
     "queue": "thread"
   }
