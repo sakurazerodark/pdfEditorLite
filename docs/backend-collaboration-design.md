@@ -244,7 +244,7 @@ H5 在打开文档和显示重型操作入口时使用能力结果。OCR 引擎�
 - 页面操作改为队列任务，thread 只作为开发 worker。
 - 增加过期版本检测、幂等键、stale heartbeat、任务取消和清理策略。
 - 当前 requestId 查找锁只覆盖单个 API 进程；生产多实例必须把 `(documentId, kind, requestId)` 唯一约束或分布式锁下沉到 Redis/数据库。
-- stale lease 目前由轮询幂等标记失败，单进程文件存储已通过内部 `leaseToken` CAS 禁止迟到 worker 写入终态；多实例生产队列仍需使用共享存储原子 CAS。
+- stale lease 目前由轮询幂等标记失败，单进程文件存储已通过内部 `leaseToken` CAS 禁止迟到 worker 写入终态；重试会生成新的内部 `deliveryToken`，旧队列投递会在 claim 前拒绝。多实例生产队列仍需使用共享存储原子 CAS。
 - 真实 S3、RQ/Redis、OCRmyPDF/Tesseract 环境完成集成验证。
 
 ### 阶段 D：身份和生产治理（P1）
