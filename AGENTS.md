@@ -69,6 +69,8 @@
 - 默认导出/OCR/page-operation worker 使用进程内线程池；可通过 PDF_SERVICE_JOB_BACKEND=rq、PDF_SERVICE_REDIS_URL 和可选 PDF_SERVICE_RQ_QUEUE 切换到 RQ/Redis。页面操作主服务已通过共享 job 异步执行，独立 router 测试模式仍保留同步兼容路径。stale heartbeat 恢复已实现，但生产 RQ/Redis 的断电恢复、重投递和租约参数仍需验证。
 - 页面操作的 AcroForm 控件保留、跨文档合并后的表单行为、旋转/CropBox/异尺寸页面等边界仍需补充验证。
 - S3 兼容存储、presigned URL 和服务端回退实现已完成，但尚未对真实云端兼容存储验证凭证、生命周期、临时文件、签名过期和故障恢复策略。
+- requestId 幂等查找与失败重试已在单进程内串行化；多实例生产部署仍需用 Redis/数据库唯一约束或分布式锁保证 `(documentId, kind, requestId)` 不重复创建。
+- stale lease 轮询可以标记失联任务，但迟到 worker 仍缺少 lease token/CAS 保护；生产实现需阻止旧 worker 覆盖 stale 后的新状态。
 - pdfManager.js 仍然职责过重；页面结构操作已后端化，但渲染、导出、OCR、表单和 UI 编排仍需渐进拆分。
 - 文档和草稿还没有用户身份隔离；当前跨文档草稿列表/搜索/批量删除是全局范围，生产环境需先接入身份与授权约束。
 
@@ -276,3 +278,5 @@ PDF 相关改动完成前，至少确认：
 现有代码已经接通上传、草稿、导出、OCR 和页面操作 API，阶段 A/B/C 主链路已完成：正式编辑入口先创建后端文档，任务统一携带版本和幂等字段，页面操作主服务通过共享 job 执行，任务支持可选 stale heartbeat 恢复，文件下载支持流式传输和 S3 presigned URL 回退。因此当前状态可描述为“后端主导的协同主链路”，但生产队列恢复、OCR 环境、身份和真实 S3 存储治理仍未完成。
 
 新的设计基线见 [`docs/backend-collaboration-design.md`](docs/backend-collaboration-design.md)。后续实现必须遵循：正式编辑会话在入口处创建后端 `documentId`；H5 只保留渲染缓存和结构化 edits；生产导出、OCR、页面操作统一由后端 job 生成结果文档；服务失败只能重试或报告错误，不得静默切换另一套 PDF 引擎。阶段 A/B/C 主链路、stale heartbeat 恢复、流式文件读取和 S3 URL 回退已完成；生产 RQ/Redis 恢复、OCR 引擎部署、身份隔离和真实对象存储凭证/生命周期验证仍属于后续阶段。
+
+任务幂等的进程内锁和 stale worker 的竞态边界已记录在设计文档；它们仍需在生产多实例队列中通过共享唯一约束及 lease token/CAS 完成治理。

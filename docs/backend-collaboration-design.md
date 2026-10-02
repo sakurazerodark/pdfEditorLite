@@ -215,7 +215,7 @@ H5 在打开文档和显示重型操作入口时使用能力结果。OCR 引擎�
 | OCR | 后端失败回退浏览器 Tesseract | 能力检查后只走后端 job | P1 |
 | 页面操作 | 主服务通过共享 thread/RQ job 执行，独立 router 保留同步兼容 | 生产队列恢复和取消策略 | P1 |
 | 版本控制 | `bytesId`/时间戳混用 | 明确 `revision`、`contentVersion`、`draftRevision` | P0 |
-| 任务幂等 | job 有持久化状态和 requestId 约束，支持 stale heartbeat 恢复 | 相同 requestId 不重复创建结果，并在生产队列中可恢复 | P1 |
+| 任务幂等 | job 有持久化状态和 requestId 约束；单进程内串行化查找、失败任务可复用同一 requestId 重试 | 多实例服务通过 Redis/数据库唯一约束保证相同 requestId 不重复创建结果；stale worker 只能由 lease token/CAS 更新终态 | P1 |
 | 权限 | 跨文档草稿全局可见 | 按用户/租户隔离文档和草稿 | P1 |
 
 ## 7. 分阶段迁移
@@ -242,6 +242,8 @@ H5 在打开文档和显示重型操作入口时使用能力结果。OCR 引擎�
 
 - 页面操作改为队列任务，thread 只作为开发 worker。
 - 增加过期版本检测、幂等键、stale heartbeat、任务取消和清理策略。
+- 当前 requestId 查找锁只覆盖单个 API 进程；生产多实例必须把 `(documentId, kind, requestId)` 唯一约束或分布式锁下沉到 Redis/数据库。
+- stale lease 目前由轮询幂等标记失败；迟到 worker 仍可能在失联判定后写入终态，生产队列需要 lease token/CAS，禁止旧 worker 覆盖新状态。
 - 真实 S3、RQ/Redis、OCRmyPDF/Tesseract 环境完成集成验证。
 
 ### 阶段 D：身份和生产治理（P1）
@@ -267,6 +269,8 @@ H5 在打开文档和显示重型操作入口时使用能力结果。OCR 引擎�
 - 草稿保存、刷新恢复、跨页面操作使用同一 `sourceRevision`。
 - 导出/OCR/页面操作的 job 能经历 `queued -> running -> succeeded/failed`，失败含可读 `error`。
 - 配置 stale lease 时，worker 的 `heartbeatAt` 能避免正常长 OCR 被误判；失联任务会进入 `failed` 且明确标记 `retryable=true`。
+- 同一 `requestId` 的 retryable failed job 可原地重新入队；多实例部署仍必须验证共享唯一约束，不能把进程内锁当作跨实例幂等保证。
+- stale job 被重新入队或旧 worker 迟到完成时，生产实现必须用 lease token/CAS 保证旧执行者不能覆盖新一轮任务状态。
 - 成功任务产生可再次打开的结果文档，不覆盖源文档。
 - 大文件读取使用流式响应；`/documents/{id}/download` 在配置 S3 presign 时优先返回短期 URL，签名不可用时仍能通过服务端读取 URL 下载。
 - 后端关闭、任务失败、版本过期时，H5 不静默执行另一套引擎。
