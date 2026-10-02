@@ -390,6 +390,9 @@ def reconcile_stale_job(job_id: str, job: dict[str, Any] | None = None) -> dict[
             ),
             retryable=True,
             stale=True,
+            # Invalidate the worker that owned the expired lease. Any delayed
+            # completion or failure write from that worker must fail its CAS.
+            leaseToken=None,
         )
         write_json(job_key(job_id), latest)
         return latest
@@ -1050,6 +1053,9 @@ def create_queued_job(request: Request, document_id: str, kind: str, payload: di
                     heartbeatAt=None,
                     retryable=None,
                     stale=None,
+                    # A retry receives a fresh lease when it starts. This
+                    # invalidates a worker from the stale attempt.
+                    leaseToken=None,
                 )
                 write_json(key, previous)
                 job = previous
@@ -1078,6 +1084,7 @@ def create_queued_job(request: Request, document_id: str, kind: str, payload: di
                 "requestId": request_id,
                 "resultDocumentId": None,
                 "heartbeatAt": None,
+                "leaseToken": None,
                 "retryable": None,
                 "stale": None,
                 "readUrl": document_file_url_for_request(request, document_id),
@@ -1111,16 +1118,27 @@ def create_queued_job(request: Request, document_id: str, kind: str, payload: di
     return job
 
 
-def _heartbeat_job(job_id: str, stop_event: Event, interval: float) -> None:
+def _write_job_if_lease(job_id: str, lease_token: str, updates: dict[str, Any]) -> bool:
+    """Apply a worker update only while its lease token is still current."""
+    with _JSON_STORAGE_LOCK:
+        current = read_json(job_key(job_id))
+        if current.get("leaseToken") != lease_token:
+            return False
+        current.update(updates)
+        write_json(job_key(job_id), current)
+        return True
+
+
+def _heartbeat_job(job_id: str, stop_event: Event, interval: float, lease_token: str) -> None:
     """Refresh a running worker lease without mutating operation results."""
     while not stop_event.wait(interval):
         try:
-            with _JSON_STORAGE_LOCK:
-                job = read_json(job_key(job_id))
-                if job.get("status") != "running":
-                    return
-                job["heartbeatAt"] = now_iso()
-                write_json(job_key(job_id), job)
+            if not _write_job_if_lease(
+                job_id,
+                lease_token,
+                {"heartbeatAt": now_iso()},
+            ):
+                return
         except Exception:
             # The worker's main path remains authoritative if storage is
             # briefly unavailable; a later poll can reconcile the job.
@@ -1164,15 +1182,31 @@ def run_queued_job(job_id: str, base_url: str) -> None:
         # request, but this delivery is no longer authorized to run it.
         if job.get("status") == "failed" and job.get("stale"):
             return
+        # Claim the queued attempt under the storage lock. A stale poll may
+        # have won the race since the initial read; in that case the worker no
+        # longer has authority to execute the operation.
         started_at = now_iso()
-        job.update(status="running", startedAt=started_at, heartbeatAt=started_at, error=None, stale=None)
-        write_json(job_key(job_id), job)
+        lease_token = uuid.uuid4().hex
+        with _JSON_STORAGE_LOCK:
+            latest = read_json(job_key(job_id))
+            if latest.get("status") != "queued":
+                return
+            latest.update(
+                status="running",
+                startedAt=started_at,
+                heartbeatAt=started_at,
+                error=None,
+                stale=None,
+                leaseToken=lease_token,
+            )
+            write_json(job_key(job_id), latest)
+            job = latest
         stale_timeout = configured_job_stale_seconds()
         if stale_timeout is not None:
             heartbeat_interval = max(min(stale_timeout / 3.0, 30.0), 0.1)
             heartbeat_thread = Thread(
                 target=_heartbeat_job,
-                args=(job_id, heartbeat_stop, heartbeat_interval),
+                args=(job_id, heartbeat_stop, heartbeat_interval, lease_token),
                 name=f"pdf-service-heartbeat-{job_id[:8]}",
                 daemon=True,
             )
@@ -1241,14 +1275,31 @@ def run_queued_job(job_id: str, base_url: str) -> None:
         # Refresh the lease in the same write as the terminal transition. This
         # prevents a poll racing the final worker write from treating a just
         # completed long operation as stale.
-        job.update(status="succeeded", completedAt=now_iso(), heartbeatAt=now_iso(), error=None)
-        write_json(job_key(job_id), job)
+        _write_job_if_lease(
+            job_id,
+            lease_token,
+            {
+                **job,
+                "status": "succeeded",
+                "completedAt": now_iso(),
+                "heartbeatAt": now_iso(),
+                "error": None,
+            },
+        )
     except Exception as exc:  # Persist worker failures for the polling client.
         try:
             job = read_json(job_key(job_id))
             detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
-            job.update(status="failed", completedAt=now_iso(), error=str(detail))
-            write_json(job_key(job_id), job)
+            lease_token = locals().get("lease_token")
+            if lease_token:
+                _write_job_if_lease(
+                    job_id,
+                    lease_token,
+                    {"status": "failed", "completedAt": now_iso(), "error": str(detail)},
+                )
+            else:
+                job.update(status="failed", completedAt=now_iso(), error=str(detail))
+                write_json(job_key(job_id), job)
         except Exception:
             # The job may be unreadable if storage itself failed; there is no
             # durable channel left through which this worker can report more.

@@ -926,6 +926,41 @@ def test_delayed_worker_does_not_execute_stale_job(client, monkeypatch):
     assert job["retryable"] is True
 
 
+def test_stale_worker_cannot_overwrite_retried_state(client, monkeypatch):
+    """A worker that loses its lease must not publish a late success/failure."""
+    document_id = upload_pdf(client)["documentId"]
+    monkeypatch.setenv(main.JOB_STALE_SECONDS_ENV, "0.01")
+    job_id = "stale-worker-cas"
+    _write_test_job(job_id, document_id)
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_ocr(pdf_bytes, payload):
+        started.set()
+        assert release.wait(3)
+        return ocr.OCRResult(None, "late result")
+
+    monkeypatch.setattr(main, "run_ocr", slow_ocr)
+    worker = threading.Thread(target=main.run_queued_job, args=(job_id, "http://testserver"))
+    worker.start()
+    assert started.wait(3)
+    # Let the short lease expire, then reconcile it from the polling path.
+    time.sleep(0.05)
+    stale = client.get(f"/jobs/{job_id}").json()
+    assert stale["status"] == "failed"
+    assert stale["stale"] is True
+    assert stale["retryable"] is True
+
+    release.set()
+    worker.join(3)
+    assert not worker.is_alive()
+    final = client.get(f"/jobs/{job_id}").json()
+    assert final["status"] == "failed"
+    assert final["stale"] is True
+    assert final["retryable"] is True
+    assert final.get("resultText") is None
+
+
 def test_invalid_stale_timeout_is_disabled(monkeypatch):
     monkeypatch.setenv(main.JOB_STALE_SECONDS_ENV, "not-a-duration")
     assert main.configured_job_stale_seconds() is None
