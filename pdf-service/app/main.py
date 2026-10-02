@@ -131,6 +131,14 @@ class DraftListResponse(BaseModel):
     hasDraft: bool
 
 
+class HealthResponse(BaseModel):
+    model_config = {"extra": "allow"}
+
+    status: str
+    apiVersion: str
+    capabilities: dict[str, Any]
+
+
 class JobResponse(BaseModel):
     model_config = {"extra": "allow"}
 
@@ -154,6 +162,17 @@ class JobResponse(BaseModel):
     draftRevision: int | None = None
     requestId: str | None = None
     resultDocumentId: str | None = None
+    # Page-operation results are returned on the same durable job envelope as
+    # export and OCR. Keep these fields explicit in OpenAPI while allowing
+    # older/newer workers to add compatible result metadata.
+    operation: str | None = None
+    pageMap: list[int | None] | None = None
+    document: dict[str, Any] | None = None
+    splitDocument: dict[str, Any] | None = None
+    splitDocumentId: str | None = None
+    splitPageMap: list[int | None] | None = None
+    additionalPageMaps: list[list[int | None]] | None = None
+    bytesId: str | None = None
 
 
 class DownloadResponse(BaseModel):
@@ -680,7 +699,7 @@ def summarize_draft(document_id: str, draft: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-@app.get("/health", tags=["system"])
+@app.get("/health", response_model=HealthResponse, tags=["system"])
 def health() -> dict[str, Any]:
     return {"status": "ok", "apiVersion": "1", "capabilities": capabilities()}
 
@@ -1036,5 +1055,6 @@ app.include_router(
         validate_source_revision=assert_source_revision,
         get_capabilities=capabilities,
         create_job=create_queued_job,
+        response_model=JobResponse,
     )
 )

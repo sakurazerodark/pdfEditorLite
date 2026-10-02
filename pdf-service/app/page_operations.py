@@ -394,11 +394,12 @@ def create_page_operations_router(
     validate_source_revision: Callable[[dict[str, Any], dict[str, Any]], int] | None = None,
     get_capabilities: Callable[[], dict[str, Any]] | None = None,
     create_job: Callable[[Request, str, str, dict[str, Any]], dict[str, Any]] | None = None,
+    response_model: Any = None,
 ) -> APIRouter:
     """Build routes using the host service's established storage wiring."""
     router = APIRouter(tags=["page operations"])
 
-    @router.post("/documents/{document_id}/page-operations")
+    @router.post("/documents/{document_id}/page-operations", response_model=response_model)
     def run_page_operation(request: Request, document_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         source_metadata = load_document_metadata(document_id)
         source_revision = (

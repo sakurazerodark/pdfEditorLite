@@ -118,10 +118,16 @@ def test_openapi_exposes_frontend_contract(client):
     schema = response.json()
 
     assert schema["info"]["version"] == "0.2.0"
+    assert schema["paths"]["/health"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith("/HealthResponse")
     assert schema["paths"]["/documents"]["post"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith("/DocumentMetadata")
     assert schema["paths"]["/documents/{document_id}/draft"]["post"]["requestBody"]["content"]["application/json"]["schema"]["$ref"].endswith("/DraftPayload")
     assert schema["paths"]["/documents/{document_id}/drafts"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith("/DraftListResponse")
     assert schema["paths"]["/jobs/{job_id}"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith("/JobResponse")
+    page_operation_response = schema["paths"]["/documents/{document_id}/page-operations"]["post"]["responses"]["200"]["content"]["application/json"]["schema"]
+    assert page_operation_response["$ref"].endswith("/JobResponse")
+    job_properties = schema["components"]["schemas"]["JobResponse"]["properties"]
+    for field in ("operation", "pageMap", "document", "splitDocument", "splitPageMap", "additionalPageMaps", "bytesId"):
+        assert field in job_properties
 
 
 def test_document_lifecycle(client):
