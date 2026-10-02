@@ -130,8 +130,25 @@ def test_openapi_exposes_frontend_contract(client):
     page_operation_response = schema["paths"]["/documents/{document_id}/page-operations"]["post"]["responses"]["200"]["content"]["application/json"]["schema"]
     assert page_operation_response["$ref"].endswith("/JobResponse")
     job_properties = schema["components"]["schemas"]["JobResponse"]["properties"]
-    for field in ("operation", "pageMap", "document", "splitDocument", "splitPageMap", "additionalPageMaps", "bytesId"):
+    for field in (
+        "operation",
+        "pageMap",
+        "document",
+        "splitDocument",
+        "splitPageMap",
+        "additionalPageMaps",
+        "bytesId",
+        "heartbeatAt",
+        "retryable",
+        "stale",
+    ):
         assert field in job_properties
+    # Lease and delivery generations are durable worker coordination details,
+    # not part of the public API contract consumed by H5.
+    assert "leaseToken" not in job_properties
+    assert "deliveryToken" not in job_properties
+    file_response = schema["paths"]["/documents/{document_id}/file"]["get"]["responses"]["200"]
+    assert set(file_response["content"]) == {"application/pdf"}
 
 
 def test_document_lifecycle(client):
@@ -302,6 +319,8 @@ def test_export_job_and_download_url(client):
     assert export_response.status_code == 200
     job = wait_for_job(client, export_response)
     assert job["status"] == "succeeded"
+    assert "leaseToken" not in job
+    assert "deliveryToken" not in job
     exported_document_id = job["exportedDocumentId"]
     assert exported_document_id != document_id
     assert job["downloadUrl"].endswith(f"/documents/{exported_document_id}/file")
