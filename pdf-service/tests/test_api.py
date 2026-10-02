@@ -783,6 +783,36 @@ def test_retryable_queue_failure_can_requeue_same_request_id(client, monkeypatch
     assert calls == [(first["jobId"], "http://testserver")]
 
 
+def test_stale_retryable_job_can_requeue_same_request_id(client, monkeypatch):
+    document_id = upload_valid_pdf(client)["documentId"]
+    job_id = "stale-retry-job"
+    request_id = "stale-retry-request"
+    _write_test_job(
+        job_id,
+        document_id,
+        status="failed",
+        requestId=request_id,
+        stale=True,
+        retryable=True,
+    )
+    monkeypatch.setenv(main.JOB_BACKEND_ENV, "rq")
+    monkeypatch.setenv(main.REDIS_URL_ENV, "redis://localhost:6379/0")
+    calls = []
+    monkeypatch.setattr(main, "enqueue_rq_job", lambda job, base: calls.append((job, base)))
+
+    response = client.post(
+        f"/documents/{document_id}/ocr",
+        json={"scope": "full", "requestId": request_id},
+    )
+    assert response.status_code == 200
+    job = response.json()
+    assert job["jobId"] == job_id
+    assert job["status"] == "queued"
+    assert job["stale"] is None
+    assert job["retryable"] is None
+    assert calls == [(job_id, "http://testserver")]
+
+
 def test_duplicate_running_delivery_does_not_execute_twice(client, monkeypatch):
     document_id = upload_valid_pdf(client)["documentId"]
     job_id = "duplicate-running-job"
