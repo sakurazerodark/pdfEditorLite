@@ -6,13 +6,17 @@ import { createPdfTab } from './pdfRuntimeStore.js';
 import { createPageOperationManager } from './pageOperationManager.js';
 import {
   assertBackendReady,
+  createRequestId,
   createExportJob,
   createOcrJob,
   fetchPdfBytes,
   getDocument,
+  getDocumentCapabilities,
+  getDocumentContentVersion,
   getDocumentDraft,
   getDocumentDownload,
   getDocumentId,
+  getDocumentRevision,
   getDownloadUrl,
   getReadableUrl,
   uploadDocument,
@@ -67,7 +71,13 @@ const runCurrentPageOperationLegacy = async (operation, options = {}, additional
     if (loadingEl) loadingEl.innerText = '正在上传 PDF...';
   });
   const result = await runPageOperation(sourceDocumentId, {
-    operation, options, additionalDocumentIds, edits: getPageOperationEdits()
+    operation,
+    options,
+    additionalDocumentIds,
+    edits: getPageOperationEdits(),
+    sourceRevision: tab.sourceRevision ?? null,
+    draftRevision: tab.draftRevision ?? null,
+    requestId: createRequestId('page-operation')
   });
   const previousSelection = Number.isInteger(window.selectedPageIndex) ? window.selectedPageIndex : -1;
   tab.documentId = result.document?.documentId || result.document?.id || result.resultDocumentId;
@@ -196,7 +206,10 @@ const buildExportPayload = async (tab) => {
   return {
     schemaVersion: 1,
     documentId: tab?.documentId || null,
-    sourceBytesId: pdfState.currentPdfBytesId,
+    sourceBytesId: tab?.contentVersion || pdfState.currentPdfBytesId,
+    sourceRevision: tab?.sourceRevision ?? null,
+    draftRevision: tab?.draftRevision ?? null,
+    requestId: createRequestId('export'),
     pageCount: pdfState.numPages,
     edits: {
       annotations,
@@ -213,7 +226,10 @@ const buildExportPayload = async (tab) => {
 const buildOcrPayload = (tab, overrides = {}) => ({
   schemaVersion: 1,
   documentId: tab?.documentId || null,
-  sourceBytesId: pdfState.currentPdfBytesId,
+  sourceBytesId: tab?.contentVersion || pdfState.currentPdfBytesId,
+  sourceRevision: tab?.sourceRevision ?? null,
+  draftRevision: tab?.draftRevision ?? null,
+  requestId: createRequestId('ocr'),
   pageCount: pdfState.numPages,
   scope: overrides.scope || 'full',
   pageNum: overrides.pageNum || null,
@@ -1160,8 +1176,12 @@ export const handleBoxMouseUp = async (e) => {
           showOcrResult(text);
           return;
         } catch (backendErr) {
-          console.warn('[OCR] Backend region OCR failed, falling back to client-side OCR:', backendErr);
+          if (!window.__PDF_OFFLINE_MODE__) {
+            throw new Error(`Backend region OCR failed. Retry when pdf-service is available. ${backendErr?.message || ''}`.trim());
+          }
         }
+      } else if (!window.__PDF_OFFLINE_MODE__) {
+        throw new Error('Region OCR requires an active backend document session.');
       }
 
       const tempCanvas = document.createElement('canvas');
@@ -1687,19 +1707,24 @@ export const openBackendDocument = async (documentId) => {
     const draftEdits = normalizeDraftEdits(draft);
     const id = `document_${documentId}`;
 
+    const sourceRevision = getDocumentRevision(documentMeta);
+    const contentVersion = getDocumentContentVersion(documentMeta) || Date.now();
     pdfState.tabs.push(createPdfTab({
       id,
       name: documentMeta?.name || documentMeta?.fileName || `Document_${documentId}.pdf`,
       bytes,
-      bytesId: documentMeta?.bytesId || documentMeta?.version || Date.now(),
+      bytesId: contentVersion,
       documentId,
+      sourceRevision,
+      contentVersion,
+      capabilities: getDocumentCapabilities(documentMeta),
       annotations: draftEdits.annotations,
       formFieldsData: draftEdits.formFieldsData,
       editAreasData: draftEdits.editAreasData
     }));
     pdfState.activeTabId = id;
 
-    await renderPdfFromBytes(bytes, documentMeta?.bytesId || documentMeta?.version || Date.now());
+    await renderPdfFromBytes(bytes, contentVersion);
   } catch (err) {
     console.error('[Document] Failed to open backend document:', err);
     if (window.showToast) window.showToast('后端文档加载失败: ' + err.message);
@@ -2302,9 +2327,13 @@ export const fullOcr = async () => {
         alert('后端全文 OCR 完成，PDF 已更新。');
         return;
       } catch (backendErr) {
-        console.warn('[OCR] Backend OCR failed, falling back to client-side OCR:', backendErr);
-        if (progressText) progressText.innerText = '后端 OCR 失败，正在尝试本地 OCR...';
+        if (!window.__PDF_OFFLINE_MODE__) {
+          throw new Error(`Backend OCR failed. Retry when pdf-service is available. ${backendErr?.message || ''}`.trim());
+        }
+        if (progressText) progressText.innerText = 'Backend OCR failed; offline OCR mode is enabled.';
       }
+    } else if (!window.__PDF_OFFLINE_MODE__) {
+      throw new Error('Full OCR requires an active backend document session.');
     }
 
     const worker = await createOcrWorker();
@@ -2489,13 +2518,17 @@ const ensureBackendDocument = async (tab, onUploadStart = null) => {
 
   if (onUploadStart) onUploadStart();
   const uploadResult = await uploadDocument(pdfState.currentPdfBytes, tab.name || 'document.pdf');
-  const documentId = getDocumentId(uploadResult);
+  const metadata = uploadResult?.document || uploadResult;
+  const documentId = getDocumentId(metadata) || getDocumentId(uploadResult);
   if (!documentId) {
     throw new Error('Upload response missing document id');
   }
 
   tab.documentId = documentId;
-  tab.bytesId = uploadResult?.bytesId || uploadResult?.version || tab.bytesId;
+  tab.bytesId = getDocumentContentVersion(metadata) || tab.bytesId;
+  tab.contentVersion = getDocumentContentVersion(metadata) || tab.contentVersion || tab.bytesId;
+  tab.sourceRevision = getDocumentRevision(metadata) ?? tab.sourceRevision ?? null;
+  tab.capabilities = getDocumentCapabilities(metadata);
   pdfState.currentPdfBytesId = tab.bytesId || pdfState.currentPdfBytesId;
   return documentId;
 };
@@ -2545,7 +2578,14 @@ const fullOcrWithBackend = async (tab, progressText) => {
     resultPayload = await waitForJob(jobId, { intervalMs: 1500, timeoutMs: 600000 });
   }
 
-  const ocrDocumentId = resultPayload?.documentId || resultPayload?.ocrDocumentId || resultPayload?.exportedDocumentId || tab.documentId;
+  const resultDocument = resultPayload?.document || {};
+  const ocrDocumentId = resultDocument?.documentId ||
+    resultDocument?.id ||
+    resultPayload?.resultDocumentId ||
+    resultPayload?.ocrDocumentId ||
+    resultPayload?.exportedDocumentId ||
+    resultPayload?.documentId ||
+    tab.documentId;
   let readUrl = getReadableUrl(resultPayload) || getDownloadUrl(resultPayload);
   if (!readUrl && ocrDocumentId) {
     readUrl = getReadableUrl(await getDocument(ocrDocumentId));
@@ -2555,10 +2595,25 @@ const fullOcrWithBackend = async (tab, progressText) => {
   }
 
   if (progressText) progressText.innerText = '正在加载 OCR 结果...';
+  let resolvedResultMetadata = { ...resultPayload, ...resultDocument };
+  if (ocrDocumentId && !getDocumentContentVersion(resolvedResultMetadata) && !getDocumentRevision(resolvedResultMetadata)) {
+    try {
+      resolvedResultMetadata = {
+        ...(await getDocument(ocrDocumentId)),
+        ...resolvedResultMetadata
+      };
+    } catch (metadataErr) {
+      console.warn('[OCR] Failed to load result document metadata:', metadataErr);
+    }
+  }
   const newPdfBytes = await fetchPdfBytes(readUrl);
   tab.bytes = newPdfBytes;
   tab.documentId = ocrDocumentId;
-  tab.bytesId = resultPayload?.bytesId || resultPayload?.version || Date.now();
+  tab.bytesId = getDocumentContentVersion(resolvedResultMetadata) || Date.now();
+  tab.contentVersion = getDocumentContentVersion(resolvedResultMetadata) || tab.bytesId;
+  tab.sourceRevision = getDocumentRevision(resolvedResultMetadata) ?? tab.sourceRevision ?? null;
+  tab.draftRevision = resolvedResultMetadata?.draftRevision ?? tab.draftRevision ?? null;
+  tab.capabilities = getDocumentCapabilities(resolvedResultMetadata);
   await renderPdfFromBytes(newPdfBytes, tab.bytesId);
   if (window.saveHistoryState) window.saveHistoryState('Backend OCR');
 };
@@ -2618,6 +2673,10 @@ export const exportPdf = async () => {
       await exportPdfWithBackend(currentTab);
       if (window.showToast) window.showToast('后端导出任务已完成');
       return;
+    }
+
+    if (!window.__PDF_OFFLINE_MODE__) {
+      throw new Error('Export requires an active backend document session.');
     }
 
     console.log('[Export] Loading PDF into pdf-lib...');

@@ -1,6 +1,7 @@
 import { pdfState } from './pdfState.js';
 import {
   deleteDocumentDraft,
+  createRequestId,
   getDocumentDraft,
   listDocumentDrafts,
   saveDocumentDraft
@@ -153,6 +154,8 @@ const buildStructuredDraft = ({
   name,
   documentId = null,
   bytesId = null,
+  sourceRevision = null,
+  draftRevision = null,
   annotations = [],
   formFieldsData = [],
   editAreasData = []
@@ -162,6 +165,9 @@ const buildStructuredDraft = ({
   name,
   documentId,
   sourceBytesId: bytesId,
+  sourceRevision,
+  draftRevision,
+  requestId: createRequestId('draft'),
   timestamp: Date.now(),
   edits: {
     annotations: cloneJson(annotations),
@@ -183,14 +189,18 @@ export const saveDraftForTab = async (tab, {
     name: tab.name,
     documentId: tab.documentId,
     bytesId: tab.bytesId,
+    sourceRevision: tab.sourceRevision,
+    draftRevision: tab.draftRevision,
     annotations,
     formFieldsData,
     editAreasData
   });
 
   if (tab.documentId) {
-    await saveDocumentDraft(tab.documentId, structuredDraft);
-    return;
+    const response = await saveDocumentDraft(tab.documentId, structuredDraft);
+    if (response?.draftRevision !== undefined) tab.draftRevision = response.draftRevision;
+    if (response?.sourceRevision !== undefined) tab.sourceRevision = response.sourceRevision;
+    return response;
   }
 
   await saveDraft({

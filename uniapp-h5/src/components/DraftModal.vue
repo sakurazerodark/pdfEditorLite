@@ -64,7 +64,8 @@ import { ref, watch } from 'vue';
 import {
   deleteDraftByListItem,
   getDraftByListItem,
-  getDraftsList
+  getDraftsList,
+  saveDraftForTab
 } from '../utils/draftManager.js';
 import {
   deleteBackendDraft,
@@ -74,7 +75,15 @@ import {
 } from '../utils/draftApi.js';
 import { pdfState } from '../utils/pdfState.js';
 import { redrawAllOverlays, renderPdfFromBytes } from '../utils/pdfManager.js';
-import { createPdfTab, bindTabBytes } from '../utils/pdfRuntimeStore.js';
+import { createPdfTab } from '../utils/pdfRuntimeStore.js';
+import {
+  assertBackendReady,
+  getDocumentCapabilities,
+  getDocumentContentVersion,
+  getDocumentId,
+  getDocumentRevision,
+  uploadDocument
+} from '../utils/backendApi.js';
 
 const props = defineProps({
   isVisible: Boolean
@@ -183,13 +192,22 @@ const restoreBackendDraft = async (draft) => {
   if (!currentTab) {
     const { metadata, bytes } = await fetchBackendDocumentForDraft(draft.documentId);
     const tabId = `backend:${draft.documentId}`;
+    const contentVersion = getDocumentContentVersion(metadata) || Date.now();
     currentTab = createPdfTab({
-      id: tabId, name: metadata.name || draft.name, bytes, bytesId: metadata.bytesId || draft.documentId,
-      documentId: draft.documentId
+      id: tabId,
+      name: metadata.name || draft.name,
+      bytes,
+      bytesId: contentVersion,
+      documentId: draft.documentId,
+      sourceRevision: getDocumentRevision(metadata),
+      contentVersion,
+      capabilities: getDocumentCapabilities(metadata)
     });
     pdfState.tabs.push(currentTab);
     shouldRender = true;
   }
+  if (draft.sourceRevision !== undefined) currentTab.sourceRevision = draft.sourceRevision;
+  if (draft.draftRevision !== undefined) currentTab.draftRevision = draft.draftRevision;
   const edits = normalizeDraftEdits(draft);
   currentTab.annotations = cloneJson(edits.annotations);
   currentTab.formFieldsData = cloneJson(edits.formFieldsData);
@@ -253,32 +271,39 @@ const handleRestore = async (id) => {
       return;
     }
     
-    // Check if already opened
-    let tabExists = pdfState.tabs.find(t => t.id === draft.id);
-    
-    if (tabExists) {
-      // Update existing tab with draft data
-      bindTabBytes(tabExists, draft.bytes);
-      tabExists.bytes = draft.bytes;
-      tabExists.bytesId = Date.now().toString();
-      tabExists.annotations = draft.annotations || [];
-      tabExists.formFieldsData = draft.formFieldsData || [];
-      tabExists.editAreasData = draft.editAreasData || [];
-    } else {
-      // Push as new tab
-      pdfState.tabs.push(createPdfTab({
-        id: draft.id,
-        name: draft.name,
-        bytes: draft.bytes,
-        bytesId: Date.now().toString(),
-        annotations: draft.annotations || [],
-        formFieldsData: draft.formFieldsData || [],
-        editAreasData: draft.editAreasData || []
-      }));
-    }
-    
-    pdfState.activeTabId = draft.id;
-    await renderPdfFromBytes(draft.bytes, Date.now().toString());
+    // Legacy local drafts are migrated into a backend document before they
+    // enter the formal editor session. A failed upload leaves no pseudo-tab.
+    await assertBackendReady();
+    const draftBytes = draft.bytes instanceof Uint8Array
+      ? draft.bytes
+      : new Uint8Array(draft.bytes || []);
+    const upload = await uploadDocument(draftBytes, draft.name || 'document.pdf');
+    const metadata = upload?.document || upload;
+    const documentId = getDocumentId(metadata) || getDocumentId(upload);
+    if (!documentId) throw new Error('Draft migration succeeded but the backend did not return documentId.');
+    const contentVersion = getDocumentContentVersion(metadata) || Date.now();
+    const tabId = `document_${documentId}`;
+    const tab = createPdfTab({
+      id: tabId,
+      name: metadata?.name || draft.name || 'document.pdf',
+      bytes: draftBytes,
+      bytesId: contentVersion,
+      documentId,
+      sourceRevision: getDocumentRevision(metadata),
+      contentVersion,
+      capabilities: getDocumentCapabilities(metadata),
+      annotations: draft.annotations || [],
+      formFieldsData: draft.formFieldsData || [],
+      editAreasData: draft.editAreasData || []
+    });
+    pdfState.tabs.push(tab);
+    pdfState.activeTabId = tabId;
+    await saveDraftForTab(tab, {
+      annotations: tab.annotations,
+      formFieldsData: tab.formFieldsData,
+      editAreasData: tab.editAreasData
+    });
+    await renderPdfFromBytes(draftBytes, contentVersion);
     
     if (window.showToast) window.showToast('草稿恢复成功');
     close();

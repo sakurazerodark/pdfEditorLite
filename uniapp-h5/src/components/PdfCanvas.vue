@@ -57,6 +57,14 @@ import { ref, onMounted, onBeforeUnmount } from 'vue';
 import { pdfState } from '../utils/pdfState.js';
 import { renderPdfFromBytes, handleBoxMouseDown, handleBoxMouseMove, handleBoxMouseUp, handleMergeFileSelect } from '../utils/pdfManager.js';
 import { createPdfTab } from '../utils/pdfRuntimeStore.js';
+import {
+  assertBackendReady,
+  getDocumentCapabilities,
+  getDocumentContentVersion,
+  getDocumentId,
+  getDocumentRevision,
+  uploadDocument
+} from '../utils/backendApi.js';
 
 const zoom = ref(1.0);
 const wrapperWidth = ref(0);
@@ -79,54 +87,63 @@ const openDrafts = () => {
   window.location.hash = 'drafts';
 };
 
-const processFile = (file) => {
+const processFile = async (file) => {
   if (!file) return;
 
   const loadingEl = document.getElementById('loading');
   if (loadingEl) {
     loadingEl.style.display = 'block';
-    loadingEl.innerText = '正在读取文件...';
+    loadingEl.innerText = 'Preparing PDF upload...';
   }
 
-  const reader = new FileReader();
-  reader.onload = async (ev) => {
-    try {
-      const bytes = new Uint8Array(ev.target.result);
-      
-      const id = `file_${Date.now()}`;
-      
-      if (pdfState.activeTabId) {
-        const currentFile = pdfState.tabs.find(f => f.id === pdfState.activeTabId);
-        if (currentFile && pdfState.currentPdfBytes) {
-          currentFile.bytes = new Uint8Array(pdfState.currentPdfBytes);
-          currentFile.annotations = JSON.parse(JSON.stringify(pdfState.annotations));
-          currentFile.formFieldsData = JSON.parse(JSON.stringify(pdfState.formFieldsData));
-          currentFile.editAreasData = JSON.parse(JSON.stringify(pdfState.editAreasData));
-        }
-      }
+  try {
+    // A local file becomes a formal editing session only after the backend has
+    // accepted it. Do not create a pseudo-tab while the service is unavailable.
+    await assertBackendReady();
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    if (loadingEl) loadingEl.innerText = 'Uploading PDF...';
+    const upload = await uploadDocument(bytes, file.name || 'document.pdf');
+    const metadata = upload?.document || upload;
+    const documentId = getDocumentId(metadata) || getDocumentId(upload);
+    if (!documentId) throw new Error('Upload succeeded but the backend did not return documentId.');
 
-      pdfState.tabs.push(createPdfTab({
-        id,
-        name: file.name,
-        bytes,
-        annotations: [],
-        formFieldsData: [],
-        editAreasData: []
-      }));
-      pdfState.activeTabId = id;
-      
-      await renderPdfFromBytes(bytes);
-    } catch (err) {
-      console.error('File parsing error:', err);
-    } finally {
-      if (loadingEl) loadingEl.style.display = 'none';
+    if (pdfState.activeTabId) {
+      const currentFile = pdfState.tabs.find(f => f.id === pdfState.activeTabId);
+      if (currentFile && pdfState.currentPdfBytes) {
+        currentFile.bytes = new Uint8Array(pdfState.currentPdfBytes);
+        currentFile.annotations = JSON.parse(JSON.stringify(pdfState.annotations));
+        currentFile.formFieldsData = JSON.parse(JSON.stringify(pdfState.formFieldsData));
+        currentFile.editAreasData = JSON.parse(JSON.stringify(pdfState.editAreasData));
+      }
     }
-  };
-  reader.onerror = (err) => {
-    console.error('FileReader error:', err);
+
+    const sourceRevision = getDocumentRevision(metadata) || getDocumentRevision(upload);
+    const contentVersion = getDocumentContentVersion(metadata) || getDocumentContentVersion(upload) || Date.now();
+    const id = `document_${documentId}`;
+    pdfState.tabs.push(createPdfTab({
+      id,
+      name: metadata?.name || metadata?.fileName || file.name || 'document.pdf',
+      bytes,
+      bytesId: contentVersion,
+      documentId,
+      sourceRevision,
+      contentVersion,
+      capabilities: getDocumentCapabilities(metadata),
+      annotations: [],
+      formFieldsData: [],
+      editAreasData: []
+    }));
+    pdfState.activeTabId = id;
+
+    await renderPdfFromBytes(bytes, contentVersion);
+  } catch (err) {
+    console.error('Failed to create backend document session:', err);
+    if (window.showToast) {
+      window.showToast(`Unable to open PDF: ${err?.message || 'backend upload failed'}`);
+    }
+  } finally {
     if (loadingEl) loadingEl.style.display = 'none';
-  };
-  reader.readAsArrayBuffer(file);
+  }
 };
 
 const handleFileSelect = (e) => {

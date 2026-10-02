@@ -1,5 +1,6 @@
 import { pdfState } from './pdfState.js';
 import { runPageOperation } from './pageOperationsApi.js';
+import { createRequestId } from './backendApi.js';
 
 const cloneJson = (value) => JSON.parse(JSON.stringify(value || []));
 
@@ -27,12 +28,22 @@ export const createPageOperationManager = ({ ensureBackendDocument, renderPdfFro
     if (loadingEl) loadingEl.innerText = '正在上传 PDF...';
   });
   const result = await runPageOperation(sourceDocumentId, {
-    operation, options, additionalDocumentIds, edits: getPageOperationEdits()
+    operation,
+    options,
+    additionalDocumentIds,
+    edits: getPageOperationEdits(),
+    sourceRevision: tab.sourceRevision ?? null,
+    draftRevision: tab.draftRevision ?? null,
+    requestId: createRequestId('page-operation')
   });
   const previousSelection = Number.isInteger(window.selectedPageIndex) ? window.selectedPageIndex : -1;
   tab.documentId = result.document?.documentId || result.document?.id || result.resultDocumentId;
   tab.name = result.document?.name || tab.name;
   tab.bytesId = result.document?.bytesId || tab.documentId;
+  tab.contentVersion = result.document?.contentVersion || tab.bytesId;
+  tab.sourceRevision = result.document?.sourceRevision ?? result.document?.revision ?? tab.sourceRevision ?? null;
+  tab.draftRevision = result.document?.draftRevision ?? tab.draftRevision ?? null;
+  tab.capabilities = result.document?.capabilities || tab.capabilities || {};
   tab.bytes = result.bytes;
   const mapEdits = (items) => mapPageEdits(items, result.pageMap || []);
   pdfState.annotations = mapEdits(pdfState.annotations);

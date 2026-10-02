@@ -56,6 +56,24 @@ export const getDocumentId = (document) => (
   null
 );
 
+// Normalize aliases returned by older and newer document API responses.
+export const getDocumentRevision = (document) => (
+  document?.sourceRevision || document?.revision || document?.version || null
+);
+
+export const getDocumentContentVersion = (document) => (
+  document?.contentVersion || document?.bytesId || document?.revision || document?.version || null
+);
+
+export const getDocumentCapabilities = (document) => (
+  document?.capabilities && typeof document.capabilities === 'object' ? document.capabilities : {}
+);
+
+export const createRequestId = (prefix = 'pdf') => {
+  const random = globalThis.crypto?.randomUUID?.() || Math.random().toString(36).slice(2);
+  return `${prefix}-${Date.now()}-${random}`;
+};
+
 export const uploadDocument = async (bytes, fileName = 'document.pdf') => {
   const formData = new FormData();
   const blob = bytes instanceof Blob ? bytes : new Blob([bytes], { type: 'application/pdf' });
