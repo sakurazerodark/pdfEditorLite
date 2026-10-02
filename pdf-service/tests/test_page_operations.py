@@ -38,6 +38,29 @@ def make_mixed_geometry_pdf():
     return data
 
 
+def make_widget_pdf(field_name: str, field_type: int, value: str, *, pages: int = 1):
+    document = fitz.open()
+    for index in range(pages):
+        page = document.new_page(width=300, height=200)
+        widget = fitz.Widget()
+        widget.field_name = f"{field_name}_{index + 1}" if pages > 1 else field_name
+        widget.field_type = field_type
+        widget.rect = fitz.Rect(20, 20, 140, 45)
+        widget.field_value = value
+        page.add_widget(widget)
+    data = document.tobytes()
+    document.close()
+    return data
+
+
+def page_widget_values(document):
+    return [
+        (widget.field_name, widget.field_type, widget.field_value)
+        for page in document
+        for widget in (page.widgets() or [])
+    ]
+
+
 def test_insert_delete_rotate_and_reorder_preserve_expected_page_maps():
     source = make_pdf()
 
@@ -85,6 +108,39 @@ def test_merge_and_split_return_independent_outputs_and_page_maps():
     assert [page.get_text().strip() for page in extracted_pdf] == ["page-2", "page-3"]
     remaining_pdf.close()
     extracted_pdf.close()
+
+
+def test_merge_and_split_preserve_acroform_widgets_and_merge_maps():
+    source = make_widget_pdf("source", fitz.PDF_WIDGET_TYPE_TEXT, "source", pages=2)
+    additional = make_widget_pdf("extra", fitz.PDF_WIDGET_TYPE_CHECKBOX, "Yes")
+
+    merged = apply_page_operation(source, "merge", additional_sources=[additional])
+    assert merged["pageMap"] == [1, 2]
+    assert merged["additionalPageMaps"] == [[3]]
+    merged_pdf = open_pdf(merged["documentBytes"])
+    try:
+        values = page_widget_values(merged_pdf)
+    finally:
+        merged_pdf.close()
+    assert [(name, value) for name, _type, value in values] == [
+        ("source_1", "source"),
+        ("source_2", "source"),
+        ("extra", "Yes"),
+    ]
+
+    split = apply_page_operation(source, "split", {"startPage": 1, "count": 1})
+    remaining_pdf = open_pdf(split["documentBytes"])
+    extracted_pdf = open_pdf(split["splitDocumentBytes"])
+    try:
+        assert page_widget_values(remaining_pdf) == [
+            ("source_2", fitz.PDF_WIDGET_TYPE_TEXT, "source")
+        ]
+        assert page_widget_values(extracted_pdf) == [
+            ("source_1", fitz.PDF_WIDGET_TYPE_TEXT, "source")
+        ]
+    finally:
+        remaining_pdf.close()
+        extracted_pdf.close()
 
 
 def test_edit_metadata_remapping_drops_deleted_pages():

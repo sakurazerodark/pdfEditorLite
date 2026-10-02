@@ -70,6 +70,82 @@ def _serialize(document: fitz.Document) -> bytes:
     return document.tobytes(garbage=4, deflate=True)
 
 
+_WIDGET_ATTRIBUTES = (
+    "field_name",
+    "field_type",
+    "rect",
+    "field_value",
+    "field_flags",
+    "field_label",
+    "field_display",
+    "text_font",
+    "text_fontsize",
+    "text_color",
+    "text_format",
+    "text_maxlen",
+    "fill_color",
+    "border_color",
+    "border_width",
+    "border_style",
+    "border_dashes",
+    "button_caption",
+    "choice_values",
+    "script",
+    "script_blur",
+    "script_calc",
+    "script_change",
+    "script_focus",
+    "script_format",
+    "script_stroke",
+)
+
+
+def _snapshot_widgets(document: fitz.Document) -> list[list[dict[str, Any]]]:
+    """Capture widget properties that can be recreated in another PDF."""
+    snapshots: list[list[dict[str, Any]]] = []
+    for page in document:
+        page_widgets: list[dict[str, Any]] = []
+        for widget in page.widgets() or []:
+            spec: dict[str, Any] = {}
+            for attribute in _WIDGET_ATTRIBUTES:
+                try:
+                    value = getattr(widget, attribute)
+                except (AttributeError, ValueError):
+                    continue
+                if value is None:
+                    continue
+                if attribute == "rect":
+                    value = tuple(float(item) for item in value)
+                elif isinstance(value, tuple):
+                    value = list(value)
+                spec[attribute] = value
+            if spec:
+                page_widgets.append(spec)
+        snapshots.append(page_widgets)
+    return snapshots
+
+
+def _restore_widgets(document: fitz.Document, snapshots: list[list[dict[str, Any]]], page_offset: int = 0) -> None:
+    """Recreate widgets after insert_pdf/selection, which omit AcroForms."""
+    for source_index, page_widgets in enumerate(snapshots):
+        target_index = page_offset + source_index
+        if target_index < 0 or target_index >= document.page_count:
+            continue
+        page = document.load_page(target_index)
+        for spec in page_widgets:
+            widget = fitz.Widget()
+            for attribute, value in spec.items():
+                if attribute == "rect":
+                    value = fitz.Rect(*value)
+                try:
+                    setattr(widget, attribute, value)
+                except (AttributeError, TypeError, ValueError):
+                    # Optional appearance/script fields vary across PyMuPDF
+                    # versions; retaining the field and its value is enough.
+                    continue
+            page.add_widget(widget)
+
+
 def apply_page_operation(
     source_bytes: bytes,
     operation: str,
@@ -155,19 +231,35 @@ def apply_page_operation(
                 return {"documentBytes": _serialize(document), "pageMap": page_map}
 
             if operation == "merge":
+                additional_page_maps: list[list[int]] = []
+                target_page_offset = original_count
                 for extra_bytes in additional_sources:
                     with fitz.open(stream=extra_bytes, filetype="pdf") as extra_document:
                         if extra_document.page_count == 0:
+                            additional_page_maps.append([])
                             continue
+                        extra_widgets = _snapshot_widgets(extra_document)
+                        extra_page_count = extra_document.page_count
                         document.insert_pdf(extra_document, links=True, annots=True)
-                return {"documentBytes": _serialize(document), "pageMap": list(range(1, original_count + 1))}
+                        _restore_widgets(document, extra_widgets, target_page_offset)
+                        additional_page_maps.append(
+                            list(range(target_page_offset + 1, target_page_offset + extra_page_count + 1))
+                        )
+                        target_page_offset += extra_page_count
+                return {
+                    "documentBytes": _serialize(document),
+                    "pageMap": list(range(1, original_count + 1)),
+                    "additionalPageMaps": additional_page_maps,
+                }
 
             if operation == "split":
                 start_index, count = _validated_range(options.get("startPage"), options.get("count"), original_count)
                 end_index = start_index + count - 1
+                source_widgets = _snapshot_widgets(document)
                 extracted = fitz.open()
                 try:
                     extracted.insert_pdf(document, from_page=start_index, to_page=end_index, links=True, annots=True)
+                    _restore_widgets(extracted, source_widgets[start_index : end_index + 1])
                     for index in range(end_index, start_index - 1, -1):
                         document.delete_page(index)
                     remaining_map = [
@@ -276,6 +368,8 @@ def execute_page_operation_job(
         "downloadUrl": target["downloadUrl"],
         "pageMap": result["pageMap"],
     }
+    if operation == "merge":
+        output["additionalPageMaps"] = result.get("additionalPageMaps", [])
     if operation == "split":
         extracted = store_result(result["splitDocumentBytes"], "-split")
         store_mapped_draft(extracted, result["splitPageMap"])
