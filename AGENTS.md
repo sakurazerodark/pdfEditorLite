@@ -61,6 +61,7 @@
 - 页面操作 merge/split 已补充 AcroForm widget 保留和编辑映射回归测试；本地存储写入使用唯一临时文件和 fsync，S3 配置缓存按连接参数隔离，RQ 入队前检查 Redis 可达性，worker 可恢复已有结果文档。
 - job 支持可选 stale lease 恢复：配置 `PDF_SERVICE_JOB_STALE_SECONDS` 后，running worker 持续写入 `heartbeatAt`；`GET /jobs/{id}` 会将无心跳的 queued/running 任务幂等标记为 `failed`、`retryable=true`，默认关闭以避免误判正常长 OCR。
 - `/documents/{id}/file` 始终通过 API 流式读取 PDF；`/documents/{id}/download` 在 S3 且 `PDF_SERVICE_S3_PRESIGN_SECONDS>0` 时返回短期 presigned URL，签名失败时回退服务 URL。
+- H5 的前端 OCR/pdf-lib 仅在 `window.__PDF_OFFLINE_MODE__ === true` 时启用；离线产物会标记为本地实验版本并阻止继续提交后端任务。
 - 后端已支持跨文档草稿搜索、分页、单条/批量删除；列表只返回名称、时间和编辑数量等摘要，H5 草稿弹窗可恢复远端文档。
 
 ### 仍未完成

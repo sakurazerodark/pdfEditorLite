@@ -15,6 +15,7 @@
 - 页面操作主服务已进入统一 job 生命周期；独立 router 的同步分支仅用于兼容性测试，不是生产入口。
 - job 已支持可选的 stale lease 检测：设置 `PDF_SERVICE_JOB_STALE_SECONDS` 后，worker 会持续写入 `heartbeatAt`，轮询发现 queued/running 长时间无心跳时返回 `failed`、`retryable=true`；默认关闭以避免误判正常长 OCR。
 - `/documents/{id}/file` 始终通过 API 流式读取 PDF；`/documents/{id}/download` 仅在 S3 且 `PDF_SERVICE_S3_PRESIGN_SECONDS>0` 时返回短期 presigned URL，签名失败时回退服务 URL。真实云端凭证、生命周期和故障恢复仍需验证。
+- H5 前端 OCR/pdf-lib 只有在 `window.__PDF_OFFLINE_MODE__ === true` 的显式实验模式下可用；离线结果标记为本地版本，不得继续作为后端文档或任务输入。
 
 ## 2. 设计目标
 

@@ -38,6 +38,16 @@ const cloneJson = (value) => JSON.parse(JSON.stringify(value || []));
 
 const getCurrentTab = () => pdfState.tabs.find(f => f.id === pdfState.activeTabId) || null;
 
+// Client-side PDF engines are reserved for an explicitly enabled offline
+// experiment. A truthy string or a missing flag must never enable fallback.
+const isOfflineExperimentMode = () => globalThis.window?.__PDF_OFFLINE_MODE__ === true;
+
+const markOfflineExperimentalVersion = (tab) => {
+  if (!tab) return;
+  tab.offlineExperimentalVersion = true;
+  tab.offlineSourceDocumentId = tab.documentId || null;
+};
+
 const mapPageEdits = (items, pageMap) => (items || [])
   .map(item => {
     const sourcePage = Number(item?.pageNum);
@@ -1172,18 +1182,18 @@ export const handleBoxMouseUp = async (e) => {
     
     try {
       const currentTab = getCurrentTab();
-      if (currentTab?.documentId && wrapper.__pdfViewport) {
+      if (currentTab?.documentId && !currentTab.offlineExperimentalVersion && wrapper.__pdfViewport) {
         try {
           const text = await runRegionOcrWithBackend({ tab: currentTab, pageNum, left, top, width, height, wrapper });
           showOcrResult(text);
           return;
         } catch (backendErr) {
-          if (backendErr?.code === 'BACKEND_CAPABILITY_UNAVAILABLE') throw backendErr;
-          if (!window.__PDF_OFFLINE_MODE__) {
+          if (backendErr?.code === 'BACKEND_CAPABILITY_UNAVAILABLE' && !isOfflineExperimentMode()) throw backendErr;
+          if (!isOfflineExperimentMode()) {
             throw new Error(`Backend region OCR failed. Retry when pdf-service is available. ${backendErr?.message || ''}`.trim());
           }
         }
-      } else if (!window.__PDF_OFFLINE_MODE__) {
+      } else if (!isOfflineExperimentMode()) {
         throw new Error('Region OCR requires an active backend document session.');
       }
 
@@ -2323,20 +2333,20 @@ export const fullOcr = async () => {
   
   try {
     const currentTab = getCurrentTab();
-    if (currentTab && window.fetch) {
+    if (currentTab && window.fetch && !currentTab.offlineExperimentalVersion) {
       try {
         await fullOcrWithBackend(currentTab, progressText);
         if (progressModal) progressModal.style.display = 'none';
         alert('后端全文 OCR 完成，PDF 已更新。');
         return;
       } catch (backendErr) {
-        if (backendErr?.code === 'BACKEND_CAPABILITY_UNAVAILABLE') throw backendErr;
-        if (!window.__PDF_OFFLINE_MODE__) {
+        if (backendErr?.code === 'BACKEND_CAPABILITY_UNAVAILABLE' && !isOfflineExperimentMode()) throw backendErr;
+        if (!isOfflineExperimentMode()) {
           throw new Error(`Backend OCR failed. Retry when pdf-service is available. ${backendErr?.message || ''}`.trim());
         }
         if (progressText) progressText.innerText = 'Backend OCR failed; offline OCR mode is enabled.';
       }
-    } else if (!window.__PDF_OFFLINE_MODE__) {
+    } else if (!isOfflineExperimentMode()) {
       throw new Error('Full OCR requires an active backend document session.');
     }
 
@@ -2408,12 +2418,18 @@ export const fullOcr = async () => {
     const currentFile = pdfState.tabs.find(f => f.id === pdfState.activeTabId);
     if (currentFile) {
       currentFile.bytes = markRaw(newPdfBytes);
+      markOfflineExperimentalVersion(currentFile);
     }
     await renderPdfFromBytes(newPdfBytes);
     if (window.saveHistoryState) window.saveHistoryState('Full OCR');
     
     if (progressModal) progressModal.style.display = 'none';
-    alert('全文 OCR 完成，PDF 现在可搜索了。');
+    if (isOfflineExperimentMode() && window.showToast) {
+      window.showToast('离线实验 OCR 已完成：当前结果仅为本地版本，不能作为后端文档结果。');
+    }
+    alert(isOfflineExperimentMode()
+      ? '离线实验 OCR 完成。结果仅为本地实验版本，不能作为后端文档结果。'
+      : '全文 OCR 完成，PDF 现在可搜索了。');
   } catch (err) {
     console.error('Full OCR Error:', err);
     alert('全文 OCR 失败: ' + err.message);
@@ -2513,6 +2529,9 @@ export const hexToPdfRgb = (hex) => {
 
 const ensureBackendDocument = async (tab, onUploadStart = null) => {
   if (!tab) throw new Error('No active document tab');
+  if (tab.offlineExperimentalVersion) {
+    throw new Error('This tab contains a local offline experiment result. Reopen the backend document before using server operations.');
+  }
   await assertBackendReady();
   if (tab.documentId) return tab.documentId;
 
@@ -2688,13 +2707,15 @@ export const exportPdf = async () => {
     
     // 把 annotations 应用到 pdf-lib
     const currentTab = getCurrentTab();
-    if (currentTab) {
+    // Explicit offline mode bypasses the backend path and uses the local
+    // experiment below. Production sessions always take the backend path.
+    if (currentTab && !currentTab.offlineExperimentalVersion && !isOfflineExperimentMode()) {
       await exportPdfWithBackend(currentTab);
       if (window.showToast) window.showToast('后端导出任务已完成');
       return;
     }
 
-    if (!window.__PDF_OFFLINE_MODE__) {
+    if (!isOfflineExperimentMode()) {
       throw new Error('Export requires an active backend document session.');
     }
 
@@ -2998,6 +3019,11 @@ export const exportPdf = async () => {
     
     console.log('[Export] All annotations and forms applied, saving PDF bytes...');
     const pdfBytes = await pdfDoc.save();
+    if (currentTab) markOfflineExperimentalVersion(currentTab);
+    if (window.showToast) {
+      window.showToast('离线实验导出已生成：结果仅为本地版本，不能作为后端文档结果。');
+    }
+    const localExportFilename = 'offline-experimental-export.pdf';
     
     console.log('[Export] PDF saved. Checking environment...');
     
@@ -3006,7 +3032,7 @@ export const exportPdf = async () => {
         console.log('[Export] Using showSaveFilePicker API...');
         try {
           const handle = await window.showSaveFilePicker({
-            suggestedName: 'exported_document.pdf',
+            suggestedName: localExportFilename,
             types: [{
               description: 'PDF Document',
               accept: {'application/pdf': ['.pdf']},
@@ -3027,7 +3053,7 @@ export const exportPdf = async () => {
             const url = URL.createObjectURL(blob);
             const a = document.createElement('a');
             a.href = url;
-            a.download = 'exported_document.pdf';
+            a.download = localExportFilename;
             document.body.appendChild(a);
             a.click();
             document.body.removeChild(a);
@@ -3042,7 +3068,7 @@ export const exportPdf = async () => {
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = 'exported_document.pdf';
+        a.download = localExportFilename;
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
