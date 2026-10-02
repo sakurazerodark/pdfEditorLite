@@ -664,6 +664,70 @@ def test_rq_backend_enqueues_without_running_in_api_process(client, monkeypatch)
     assert calls == [(job["jobId"], "http://testserver")]
 
 
+def test_enqueue_rq_job_pings_redis_before_enqueue(monkeypatch):
+    calls = []
+
+    class FakeConnection:
+        def ping(self):
+            calls.append("ping")
+
+    class FakeRedis:
+        @staticmethod
+        def from_url(url):
+            calls.append(("connect", url))
+            return FakeConnection()
+
+    class FakeRedisModule:
+        Redis = FakeRedis
+
+    class FakeQueue:
+        def __init__(self, *, name, connection):
+            calls.append(("queue", name, connection.__class__.__name__))
+
+        def enqueue(self, *args, **kwargs):
+            calls.append(("enqueue", args, kwargs))
+
+    class FakeRQ:
+        Queue = FakeQueue
+
+    monkeypatch.setenv(main.REDIS_URL_ENV, "redis://localhost:6379/0")
+    monkeypatch.setattr(main, "get_rq_dependencies", lambda: (FakeRQ, FakeRedisModule))
+
+    main.enqueue_rq_job("job-1", "http://testserver")
+
+    assert calls[0] == ("connect", "redis://localhost:6379/0")
+    assert calls[1] == "ping"
+    assert calls[-1][0] == "enqueue"
+
+
+def test_worker_redelivery_reconciles_existing_result_document(client):
+    source = upload_valid_pdf(client)
+    result = upload_valid_pdf(client, "result.pdf")
+    job_id = "redelivered-job"
+    main.write_json(
+        main.job_key(job_id),
+        {
+            "id": job_id,
+            "jobId": job_id,
+            "documentId": source["documentId"],
+            "kind": "export",
+            "status": "running",
+            "createdAt": main.now_iso(),
+            "startedAt": main.now_iso(),
+            "completedAt": None,
+            "error": None,
+            "payload": {},
+            "resultDocumentId": result["documentId"],
+        },
+    )
+
+    main.run_queued_job(job_id, "http://testserver")
+
+    persisted = client.get(f"/jobs/{job_id}").json()
+    assert persisted["status"] == "succeeded"
+    assert persisted["resultDocumentId"] == result["documentId"]
+
+
 def test_rq_backend_missing_configuration_persists_failure(client, monkeypatch):
     document_id = upload_valid_pdf(client)["documentId"]
     monkeypatch.setenv(main.JOB_BACKEND_ENV, "rq")

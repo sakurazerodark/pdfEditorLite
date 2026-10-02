@@ -10,6 +10,7 @@ from __future__ import annotations
 import io
 import os
 import shutil
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Mapping, Protocol
@@ -81,13 +82,31 @@ class LocalFileStorage:
     def put(self, key: str, data: BinaryIO | bytes, *, content_type: str | None = None) -> StoredObject:
         path = self._path(key)
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-        with temporary.open("wb") as output:
-            if isinstance(data, bytes):
-                output.write(data)
-            else:
-                shutil.copyfileobj(data, output)
-        temporary.replace(path)
+        # Use a unique temporary file per write. A PID-only name lets two
+        # worker threads overwrite each other's in-progress object.
+        temporary_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=path.parent,
+                prefix=f".{path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as output:
+                temporary_path = Path(output.name)
+                if isinstance(data, bytes):
+                    output.write(data)
+                else:
+                    shutil.copyfileobj(data, output)
+                output.flush()
+                os.fsync(output.fileno())
+            temporary_path.replace(path)
+        finally:
+            if temporary_path is not None:
+                try:
+                    temporary_path.unlink()
+                except FileNotFoundError:
+                    pass
         return StoredObject(_normalise_key(key), path.stat().st_size)
 
     def read(self, key: str) -> bytes:
@@ -107,7 +126,27 @@ class LocalFileStorage:
         source = self._path(source_key)
         target = self._path(target_key)
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source, target)
+        temporary_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=target.parent,
+                prefix=f".{target.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as output:
+                temporary_path = Path(output.name)
+                with source.open("rb") as source_file:
+                    shutil.copyfileobj(source_file, output)
+                output.flush()
+                os.fsync(output.fileno())
+            temporary_path.replace(target)
+        finally:
+            if temporary_path is not None:
+                try:
+                    temporary_path.unlink()
+                except FileNotFoundError:
+                    pass
         return StoredObject(_normalise_key(target_key), target.stat().st_size)
 
     def size(self, key: str) -> int:
@@ -130,7 +169,9 @@ class LocalFileStorage:
             candidates = search_root.rglob("*")
         keys = []
         for path in candidates:
-            if path.is_file():
+            # Interrupted atomic writes are local implementation details and
+            # must not leak into object enumeration used by idempotency scans.
+            if path.is_file() and not path.name.startswith("."):
                 relative = path.relative_to(root).as_posix()
                 key = f"{namespace}/{relative}"
                 if key.startswith(normalised_prefix):
@@ -161,7 +202,10 @@ class S3Storage:
             raise RuntimeError("S3 storage requires the optional boto3 dependency") from exc
         self.client = boto3.client("s3", endpoint_url=endpoint_url, region_name=region_name)
         self.bucket = bucket
-        self.prefix = prefix.strip("/")
+        # Keep the optional namespace bounded to a normalised object prefix;
+        # this prevents accidental empty or traversal-like path segments from
+        # being mixed into every logical key.
+        self.prefix = _normalise_prefix(prefix).rstrip("/") if prefix else ""
 
     def _key(self, key: str) -> str:
         normalised = _normalise_key(key)

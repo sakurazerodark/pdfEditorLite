@@ -219,7 +219,7 @@ def capabilities() -> dict[str, Any]:
 
 
 _STORAGE_OVERRIDE: StorageBackend | None = None
-_STORAGE_CACHE: tuple[str, StorageBackend] | None = None
+_STORAGE_CACHE: tuple[tuple[str, ...], StorageBackend] | None = None
 _JSON_STORAGE_LOCK = RLock()
 JOB_BACKEND_ENV = "PDF_SERVICE_JOB_BACKEND"
 REDIS_URL_ENV = "PDF_SERVICE_REDIS_URL"
@@ -253,8 +253,18 @@ def get_storage() -> StorageBackend:
                 "jobs": JOBS_DIR,
             },
         )
-    if _STORAGE_CACHE is None or _STORAGE_CACHE[0] != backend_name:
-        _STORAGE_CACHE = (backend_name, build_storage(backend_name=backend_name))
+    # Include all connection parameters in the cache key. This matters for
+    # long-lived workers and tests that switch S3 buckets, prefixes, or
+    # endpoints without restarting the process.
+    cache_key = (
+        backend_name,
+        os.environ.get("PDF_SERVICE_S3_BUCKET", ""),
+        os.environ.get("PDF_SERVICE_S3_PREFIX", ""),
+        os.environ.get("PDF_SERVICE_S3_ENDPOINT_URL", ""),
+        os.environ.get("AWS_REGION", "") or os.environ.get("AWS_DEFAULT_REGION", ""),
+    )
+    if _STORAGE_CACHE is None or _STORAGE_CACHE[0] != cache_key:
+        _STORAGE_CACHE = (cache_key, build_storage(backend_name=backend_name))
     return _STORAGE_CACHE[1]
 
 
@@ -828,6 +838,12 @@ def enqueue_rq_job(job_id: str, base_url: str) -> None:
         raise JobQueueUnavailable(f"{REDIS_URL_ENV} is required when {JOB_BACKEND_ENV}=rq.")
     rq_module, redis_module = get_rq_dependencies()
     connection = redis_module.Redis.from_url(redis_url)
+    # Fail the HTTP request before returning a queued job when Redis is not
+    # reachable. RQ otherwise may construct a queue object successfully and
+    # only discover the outage during enqueue or worker execution.
+    ping = getattr(connection, "ping", None)
+    if callable(ping):
+        ping()
     queue_name = os.environ.get(RQ_QUEUE_ENV, "pdf-service").strip() or "pdf-service"
     queue = rq_module.Queue(name=queue_name, connection=connection)
     queue.enqueue("app.main.run_queued_job", job_id, base_url, job_id=job_id)
@@ -894,6 +910,24 @@ def create_queued_job(request: Request, document_id: str, kind: str, payload: di
 def run_queued_job(job_id: str, base_url: str) -> None:
     try:
         job = read_json(job_key(job_id))
+        # RQ can redeliver a job after a worker acknowledgement race. A
+        # completed durable record is authoritative, so do not create a
+        # second result document on redelivery.
+        if job.get("status") == "succeeded":
+            return
+        # If a worker produced and persisted the result document but crashed
+        # before its final job write, reconcile that durable result instead of
+        # running the PDF operation a second time.
+        result_document_id = str(job.get("resultDocumentId") or "").strip()
+        if job.get("status") == "running" and result_document_id:
+            try:
+                load_document_metadata(result_document_id)
+            except HTTPException:
+                pass
+            else:
+                job.update(status="succeeded", completedAt=now_iso(), error=None)
+                write_json(job_key(job_id), job)
+                return
         job.update(status="running", startedAt=now_iso(), error=None)
         write_json(job_key(job_id), job)
 
