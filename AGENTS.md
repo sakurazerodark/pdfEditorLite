@@ -58,6 +58,7 @@
 - 导出和 OCR job 已使用进程内线程池并持久化 queued、running、succeeded、failed 状态；失败详情保存在 job 的 error 字段。
 - 后端 OCR 已接入 OCRmyPDF/Tesseract 命令行引擎选择：全文优先 OCRmyPDF，Tesseract 可作为全文 fallback；局部 OCR 使用 Tesseract 和 PDF 坐标区域。
 - 页面结构操作已迁移到后端：插入、删除、旋转、重排、合并、拆分均返回结果文档和页码映射；H5 通过后端 API 执行并映射批注、表单字段和编辑区。
+- 页面操作 merge/split 已补充 AcroForm widget 保留和编辑映射回归测试；本地存储写入使用唯一临时文件和 fsync，S3 配置缓存按连接参数隔离，RQ 入队前检查 Redis 可达性，worker 可恢复已有结果文档。
 - 后端已支持跨文档草稿搜索、分页、单条/批量删除；列表只返回名称、时间和编辑数量等摘要，H5 草稿弹窗可恢复远端文档。
 
 ### 仍未完成
