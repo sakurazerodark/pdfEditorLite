@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import uuid
+import hashlib
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
@@ -188,6 +189,8 @@ def create_page_operations_router(
     get_storage: Callable[[], StorageBackend],
     load_document_metadata: Callable[[str], dict[str, Any]],
     public_url: Callable[[Request, str], str],
+    validate_source_revision: Callable[[dict[str, Any], dict[str, Any]], int] | None = None,
+    get_capabilities: Callable[[], dict[str, Any]] | None = None,
 ) -> APIRouter:
     """Build routes using the host service's established storage wiring."""
     router = APIRouter(tags=["page operations"])
@@ -195,6 +198,26 @@ def create_page_operations_router(
     @router.post("/documents/{document_id}/page-operations")
     def run_page_operation(request: Request, document_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         source_metadata = load_document_metadata(document_id)
+        source_revision = (
+            validate_source_revision(source_metadata, payload)
+            if validate_source_revision is not None
+            else int(source_metadata.get("revision") or 1)
+        )
+        request_id = str(payload.get("requestId") or "").strip() or None
+        if request_id:
+            for key in get_storage().list_keys("jobs/"):
+                if not key.endswith(".json"):
+                    continue
+                try:
+                    previous = json.loads(get_storage().read(key).decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                if (
+                    previous.get("documentId") == document_id
+                    and previous.get("kind") == "page_operation"
+                    and previous.get("requestId") == request_id
+                ):
+                    return previous
         operation = str(payload.get("operation") or "").lower()
         options = payload.get("options") if isinstance(payload.get("options"), dict) else {}
         edits = payload.get("edits") if isinstance(payload.get("edits"), dict) else {}
@@ -230,6 +253,9 @@ def create_page_operations_router(
                 "id": result_id, "documentId": result_id,
                 "sourceDocumentId": document_id, "name": f"{stem}{name_suffix}.pdf",
                 "bytesId": result_id, "size": stored.size, "createdAt": now_iso(),
+                "revision": 1,
+                "contentVersion": hashlib.sha256(data).hexdigest(),
+                "capabilities": get_capabilities() if get_capabilities is not None else {},
                 "readUrl": public_url(request, f"/documents/{result_id}/file"),
                 "downloadUrl": public_url(request, f"/documents/{result_id}/file"),
             }
@@ -256,6 +282,9 @@ def create_page_operations_router(
             "kind": "page_operation", "operation": operation, "status": "succeeded",
             "createdAt": now_iso(), "completedAt": now_iso(),
             "payload": payload, "resultDocumentId": target["documentId"],
+            "sourceRevision": source_revision,
+            "draftRevision": payload.get("draftRevision"),
+            "requestId": request_id,
             "document": target, "readUrl": target["readUrl"],
             "downloadUrl": target["downloadUrl"], "pageMap": result["pageMap"],
         }

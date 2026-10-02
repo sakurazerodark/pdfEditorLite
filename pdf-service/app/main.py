@@ -4,6 +4,8 @@ import json
 import os
 import uuid
 import importlib
+import hashlib
+import shutil
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,7 +17,7 @@ import fitz
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .storage import StorageBackend, build_storage
 from .ocr import run_ocr
@@ -73,6 +75,13 @@ class DocumentMetadata(BaseModel):
     createdAt: str
     readUrl: str
     downloadUrl: str
+    # Revision is the immutable source document revision used for optimistic
+    # concurrency checks.  New fields remain optional at the wire boundary for
+    # metadata written by older service versions.
+    revision: int = 1
+    contentVersion: str | None = None
+    capabilities: dict[str, Any] = Field(default_factory=dict)
+    sourceDocumentId: str | None = None
 
 
 class DraftPayload(BaseModel):
@@ -86,12 +95,18 @@ class DraftPayload(BaseModel):
     timestamp: int | None = None
     updatedAt: str | None = None
     edits: dict[str, Any] | None = None
+    sourceRevision: int | str | None = None
+    draftRevision: int | str | None = None
+    requestId: str | None = None
 
 
 class DraftSaveResponse(BaseModel):
     documentId: str
     status: str
     updatedAt: str
+    sourceRevision: int = 1
+    draftRevision: int = 1
+    requestId: str | None = None
 
 
 class DraftDeleteResponse(BaseModel):
@@ -135,6 +150,10 @@ class JobResponse(BaseModel):
     ocrDocumentId: str | None = None
     text: str | None = None
     resultText: str | None = None
+    sourceRevision: int | None = None
+    draftRevision: int | None = None
+    requestId: str | None = None
+    resultDocumentId: str | None = None
 
 
 class DownloadResponse(BaseModel):
@@ -144,6 +163,59 @@ class DownloadResponse(BaseModel):
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def content_version(data: bytes) -> str:
+    """Return a stable content version for a stored PDF."""
+    return hashlib.sha256(data).hexdigest()
+
+
+def revision_value(value: Any, *, default: int | None = None) -> int | None:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def document_revision(metadata: dict[str, Any]) -> int:
+    return revision_value(metadata.get("revision"), default=1) or 1
+
+
+def assert_source_revision(metadata: dict[str, Any], payload: dict[str, Any]) -> int:
+    """Validate an optional optimistic-concurrency source revision.
+
+    Omitting the field preserves the original API behavior. Supplying it makes
+    stale writes fail explicitly with a 409 response instead of silently
+    operating on a different source document.
+    """
+    current = document_revision(metadata)
+    supplied = payload.get("sourceRevision")
+    if supplied is not None and revision_value(supplied) != current:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "stale_source_revision",
+                "message": "The source document revision is stale.",
+                "sourceRevision": supplied,
+                "currentRevision": current,
+            },
+        )
+    return current
+
+
+def capabilities() -> dict[str, Any]:
+    backend = os.environ.get(JOB_BACKEND_ENV, "thread").strip().lower() or "thread"
+    ocr_available = bool(shutil.which("tesseract") or shutil.which("ocrmypdf"))
+    return {
+        "upload": True,
+        "draft": True,
+        "export": True,
+        "ocr": ocr_available,
+        "pageOperations": True,
+        "queue": backend,
+    }
 
 
 _STORAGE_OVERRIDE: StorageBackend | None = None
@@ -255,6 +327,9 @@ def create_document_from_existing(
         "name": f"{stem}{name_suffix}.pdf",
         "bytesId": target_document_id,
         "size": stored.size,
+        "revision": 1,
+        "contentVersion": content_version(get_storage().read(target_key)),
+        "capabilities": capabilities(),
         "createdAt": now_iso(),
         "readUrl": public_url_from_base(base_url or str(request.base_url), f"/documents/{target_document_id}/file"),
         "downloadUrl": public_url_from_base(base_url or str(request.base_url), f"/documents/{target_document_id}/file"),
@@ -570,6 +645,9 @@ def create_export_document(
         "name": f"{stem}-exported.pdf",
         "bytesId": target_document_id,
         "size": stored.size,
+        "revision": 1,
+        "contentVersion": content_version(get_storage().read(target_key)),
+        "capabilities": capabilities(),
         "createdAt": now_iso(),
         "readUrl": public_url_from_base(base_url or str(request.base_url), f"/documents/{target_document_id}/file"),
         "downloadUrl": public_url_from_base(base_url or str(request.base_url), f"/documents/{target_document_id}/file"),
@@ -593,8 +671,8 @@ def summarize_draft(document_id: str, draft: dict[str, Any]) -> dict[str, Any]:
 
 
 @app.get("/health", tags=["system"])
-def health() -> dict[str, str]:
-    return {"status": "ok"}
+def health() -> dict[str, Any]:
+    return {"status": "ok", "apiVersion": "1", "capabilities": capabilities()}
 
 
 @app.post("/documents", response_model=DocumentMetadata, tags=["documents"])
@@ -615,6 +693,9 @@ async def upload_document(
         "name": fileName or file.filename or "document.pdf",
         "bytesId": document_id,
         "size": stored.size,
+        "revision": 1,
+        "contentVersion": content_version(get_storage().read(document_key(document_id))),
+        "capabilities": capabilities(),
         "createdAt": now_iso(),
         "readUrl": public_url(request, f"/documents/{document_id}/file"),
         "downloadUrl": public_url(request, f"/documents/{document_id}/file"),
@@ -626,8 +707,16 @@ async def upload_document(
 @app.get("/documents/{document_id}", response_model=DocumentMetadata, tags=["documents"])
 def get_document(request: Request, document_id: str) -> dict[str, Any]:
     metadata = load_document_metadata(document_id)
+    stored_content_version = metadata.get("contentVersion")
+    if not stored_content_version:
+        # Backfill the response for metadata written before version fields were
+        # introduced without mutating legacy records during a read.
+        stored_content_version = content_version(get_storage().read(document_key(document_id)))
     return {
         **metadata,
+        "revision": document_revision(metadata),
+        "contentVersion": stored_content_version,
+        "capabilities": metadata.get("capabilities") or capabilities(),
         "readUrl": public_url(request, f"/documents/{document_id}/file"),
         "downloadUrl": public_url(request, f"/documents/{document_id}/file"),
     }
@@ -650,12 +739,38 @@ def read_document_file(document_id: str) -> Response:
 
 @app.post("/documents/{document_id}/draft", response_model=DraftSaveResponse, tags=["drafts"])
 def save_draft(document_id: str, payload: DraftPayload) -> dict[str, Any]:
-    load_document_metadata(document_id)
+    metadata = load_document_metadata(document_id)
+    source_revision = assert_source_revision(metadata, payload.model_dump())
+    existing: dict[str, Any] | None = None
+    if get_storage().exists(draft_key(document_id)):
+        existing = read_json(draft_key(document_id))
+    existing_revision = revision_value(existing.get("draftRevision"), default=0) if existing else 0
+    supplied_revision = revision_value(payload.draftRevision)
+    if existing and supplied_revision is not None and supplied_revision != existing_revision:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "stale_draft_revision",
+                "message": "The draft revision is stale.",
+                "draftRevision": supplied_revision,
+                "currentDraftRevision": existing_revision,
+            },
+        )
+    next_revision = (existing_revision + 1) if existing else (supplied_revision or 1)
     draft = payload.model_dump()
     draft["documentId"] = document_id
+    draft["sourceRevision"] = source_revision
+    draft["draftRevision"] = next_revision
     draft["updatedAt"] = now_iso()
     write_json(draft_key(document_id), draft)
-    return {"documentId": document_id, "status": "saved", "updatedAt": draft["updatedAt"]}
+    return {
+        "documentId": document_id,
+        "status": "saved",
+        "updatedAt": draft["updatedAt"],
+        "sourceRevision": source_revision,
+        "draftRevision": next_revision,
+        "requestId": payload.requestId,
+    }
 
 
 @app.get("/documents/{document_id}/draft", response_model=DraftPayload, tags=["drafts"])
@@ -719,8 +834,27 @@ def enqueue_rq_job(job_id: str, base_url: str) -> None:
 
 
 def create_queued_job(request: Request, document_id: str, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
-    load_document_metadata(document_id)
+    metadata = load_document_metadata(document_id)
+    source_revision = assert_source_revision(metadata, payload)
+    request_id = str(payload.get("requestId") or "").strip() or None
+    if request_id:
+        # Request IDs are scoped to a document and job kind. Retrying a request
+        # returns the original durable job instead of scheduling duplicate work.
+        for key in get_storage().list_keys("jobs/"):
+            if not key.endswith(".json"):
+                continue
+            try:
+                previous = json.loads(get_storage().read(key).decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if (
+                previous.get("documentId") == document_id
+                and previous.get("kind") == kind
+                and previous.get("requestId") == request_id
+            ):
+                return previous
     job_id = uuid.uuid4().hex
+    draft_revision = revision_value(payload.get("draftRevision"))
     job = {
         "id": job_id,
         "jobId": job_id,
@@ -732,6 +866,10 @@ def create_queued_job(request: Request, document_id: str, kind: str, payload: di
         "completedAt": None,
         "error": None,
         "payload": payload,
+        "sourceRevision": source_revision,
+        "draftRevision": draft_revision,
+        "requestId": request_id,
+        "resultDocumentId": None,
         "readUrl": public_url(request, f"/documents/{document_id}/file"),
         "downloadUrl": public_url(request, f"/documents/{document_id}/file"),
     }
@@ -766,6 +904,7 @@ def run_queued_job(job_id: str, base_url: str) -> None:
             )
             job.update(
                 exportedDocumentId=metadata["documentId"],
+                resultDocumentId=metadata["documentId"],
                 readUrl=metadata["readUrl"],
                 downloadUrl=metadata["downloadUrl"],
             )
@@ -790,6 +929,9 @@ def run_queued_job(job_id: str, base_url: str) -> None:
                     "name": f"{stem}-ocr.pdf",
                     "bytesId": ocr_document_id,
                     "size": stored.size,
+                    "revision": 1,
+                    "contentVersion": content_version(result.pdf_bytes),
+                    "capabilities": capabilities(),
                     "createdAt": now_iso(),
                     "readUrl": public_url_from_base(base_url, f"/documents/{ocr_document_id}/file"),
                     "downloadUrl": public_url_from_base(base_url, f"/documents/{ocr_document_id}/file"),
@@ -797,6 +939,7 @@ def run_queued_job(job_id: str, base_url: str) -> None:
                 write_json(metadata_key(ocr_document_id), ocr_metadata)
                 job.update(
                     ocrDocumentId=ocr_document_id,
+                    resultDocumentId=ocr_document_id,
                     bytesId=ocr_document_id,
                     readUrl=ocr_metadata["readUrl"],
                     downloadUrl=ocr_metadata["downloadUrl"],
@@ -846,5 +989,7 @@ app.include_router(
         get_storage=get_storage,
         load_document_metadata=load_document_metadata,
         public_url=public_url,
+        validate_source_revision=assert_source_revision,
+        get_capabilities=capabilities,
     )
 )

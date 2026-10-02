@@ -105,7 +105,11 @@ def find_test_cjk_font() -> str | None:
 def test_health(client):
     response = client.get("/health")
     assert response.status_code == 200
-    assert response.json() == {"status": "ok"}
+    body = response.json()
+    assert body["status"] == "ok"
+    assert body["apiVersion"] == "1"
+    assert body["capabilities"]["upload"] is True
+    assert "ocr" in body["capabilities"]
 
 
 def test_openapi_exposes_frontend_contract(client):
@@ -124,6 +128,9 @@ def test_document_lifecycle(client):
     upload = upload_pdf(client)
     document_id = upload["documentId"]
     assert upload["id"] == document_id
+    assert upload["revision"] == 1
+    assert len(upload["contentVersion"]) == 64
+    assert upload["capabilities"]["export"] is True
     assert upload["readUrl"].endswith(f"/documents/{document_id}/file")
 
     metadata = client.get(f"/documents/{document_id}")
@@ -156,6 +163,8 @@ def test_draft_lifecycle(client):
     save_response = client.post(f"/documents/{document_id}/draft", json=draft)
     assert save_response.status_code == 200
     assert save_response.json()["status"] == "saved"
+    assert save_response.json()["sourceRevision"] == 1
+    assert save_response.json()["draftRevision"] == 1
 
     get_response = client.get(f"/documents/{document_id}/draft")
     assert get_response.status_code == 200
@@ -171,6 +180,37 @@ def test_draft_lifecycle(client):
     assert list_body["drafts"][0]["id"] == document_id
     assert list_body["drafts"][0]["annotationCount"] == 1
     assert list_body["drafts"][0]["formFieldCount"] == 0
+
+
+def test_stale_revisions_are_rejected(client):
+    document_id = upload_pdf(client)["documentId"]
+    first = client.post(
+        f"/documents/{document_id}/draft",
+        json={"sourceRevision": 1, "edits": {"annotations": []}},
+    )
+    assert first.status_code == 200
+    stale_source = client.post(
+        f"/documents/{document_id}/draft",
+        json={"sourceRevision": 2, "edits": {"annotations": []}},
+    )
+    assert stale_source.status_code == 409
+    stale_draft = client.post(
+        f"/documents/{document_id}/draft",
+        json={"sourceRevision": 1, "draftRevision": 99, "edits": {"annotations": []}},
+    )
+    assert stale_draft.status_code == 409
+
+
+def test_job_request_id_is_idempotent_and_records_revisions(client):
+    document_id = upload_valid_pdf(client)["documentId"]
+    payload = {"sourceRevision": 1, "draftRevision": 3, "requestId": "export-1", "edits": {"annotations": []}}
+    first = client.post(f"/documents/{document_id}/export", json=payload)
+    second = client.post(f"/documents/{document_id}/export", json=payload)
+    assert first.status_code == second.status_code == 200
+    assert first.json()["jobId"] == second.json()["jobId"]
+    assert first.json()["sourceRevision"] == 1
+    assert first.json()["draftRevision"] == 3
+    assert first.json()["requestId"] == "export-1"
 
 
 def test_draft_summary_empty_for_document_without_draft(client):
