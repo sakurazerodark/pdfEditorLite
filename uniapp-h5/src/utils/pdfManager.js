@@ -2426,12 +2426,6 @@ const beginNativeTextInlineEdit = (target, run, mode) => {
   target.spellcheck = false;
   target.classList.remove('text-run-editable-range');
   target.classList.add('text-run-editing');
-  target.focus();
-  const selection = window.getSelection();
-  const range = document.createRange();
-  range.selectNodeContents(target);
-  selection.removeAllRanges();
-  selection.addRange(range);
   target.onkeydown = (keyEvent) => {
     if (keyEvent.key === 'Enter') {
       keyEvent.preventDefault();
@@ -2441,9 +2435,18 @@ const beginNativeTextInlineEdit = (target, run, mode) => {
       void finishNativeTextInlineEdit(target, false);
     }
   };
-  target.onblur = () => {
-    if (nativeTextEditState.selectedRun === run) void finishNativeTextInlineEdit(target, true);
-  };
+  // The pointerdown that enters edit mode can move focus before the browser
+  // finishes dispatching the event. Defer focus and selection until the next
+  // frame so that the editable span remains visible and stable.
+  requestAnimationFrame(() => {
+    if (nativeTextEditState.editingElement !== target || nativeTextEditState.selectedRun !== run) return;
+    target.focus();
+    const selection = window.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(target);
+    selection.removeAllRanges();
+    selection.addRange(range);
+  });
 };
 
 function handleNativeTextSelection(event) {
@@ -2670,7 +2673,7 @@ export const toggleNativeTextEdit = (e) => {
     layer.classList.toggle('native-text-edit', window.nativeTextEditEnabled);
   });
   if (window.nativeTextEditEnabled) {
-    if (window.showToast) window.showToast('受限原文替换已开启。双击文本后由后端检查该段支持的编辑模式；按 Enter 提交，Esc 取消。实际模式和支持范围会随文本而异。', 7000);
+    if (window.showToast) window.showToast('受限原文替换已开启。请用鼠标左键拖拽框选文本，范围高亮后单击进入编辑；按 Enter 提交，Esc 取消。实际模式和支持范围会随文本而异。', 7000);
   }
 };
 
