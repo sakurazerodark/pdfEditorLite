@@ -300,6 +300,18 @@ body {
   white-space: pre;
   cursor: text;
 }
+.text-layer .text-run-editable-range {
+  color: #111 !important;
+  background: rgba(22, 131, 93, 0.16);
+  outline: 1px solid rgba(22, 131, 93, 0.75);
+  border-radius: 2px;
+}
+.text-layer .text-run-unsupported-range {
+  color: #111 !important;
+  background: rgba(180, 72, 54, 0.12);
+  outline: 1px dashed rgba(180, 72, 54, 0.75);
+  border-radius: 2px;
+}
 .text-layer span {
   position: absolute;
   white-space: pre;

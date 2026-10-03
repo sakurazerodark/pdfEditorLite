@@ -44,8 +44,8 @@
 
         <!-- Edit Panel -->
         <div id="panel-edit" class="tool-panel glass" :class="{ active: activePanel === 'edit', 'slide-left': getDirection('edit') === 'left', 'slide-right': getDirection('edit') === 'right' }">
-          <button id="btn-native-text-edit" :class="{ active: nativeTextEditEnabled }" :aria-pressed="nativeTextEditEnabled" title="双击文本，后端会按该段内容判断可用编辑模式" @click="onToggleNativeTextEdit"><span class="icon">T</span>{{ nativeTextEditEnabled ? '退出原文替换' : '原文替换（受限）' }}</button>
-          <p class="text-edit-capability" role="note">双击原文后由后端逐段检查能力。固定行宽模式是视觉替换，不改写原内容流；原生模式仅在后端白名单和能力均启用时可用。CJK、复杂字体或无法可靠定位的文本可能被拒绝。</p>
+          <button id="btn-native-text-edit" :class="{ active: nativeTextEditEnabled }" :aria-pressed="nativeTextEditEnabled" title="框选原文，后端会按选中的文本范围判断可用编辑模式" @click="onToggleNativeTextEdit"><span class="icon">T</span>{{ nativeTextEditEnabled ? '退出原文替换' : '原文替换（受限）' }}</button>
+          <p class="text-edit-capability" role="note">框选原文后自动匹配并显示可编辑范围。固定行宽模式是视觉替换，不改写原内容流；原生模式仅在后端白名单和能力均启用时可用。CJK 是否可编辑取决于服务端字体配置。</p>
           <button id="btn-edit-area" @click="toggleEditArea"><span class="icon">🖍️</span>添加/遮盖文本</button>
           <button id="btn-edit-copy" @click="editCopy"><span class="icon">📄</span>复制</button>
           <button id="btn-edit-cut" @click="editCut"><span class="icon">✂️</span>剪切</button>

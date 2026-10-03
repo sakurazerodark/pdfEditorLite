@@ -89,6 +89,18 @@ def make_artwork_text_pdf_bytes() -> bytes:
     return output
 
 
+def make_cjk_text_pdf_bytes() -> bytes:
+    font_path = r"C:\Windows\Fonts\msyh.ttc"
+    if not Path(font_path).exists():
+        pytest.skip("CJK font fixture is unavailable")
+    document = fitz.open()
+    page = document.new_page(width=300, height=200)
+    page.insert_text((36, 60), "你好", fontname="cjk", fontfile=font_path, fontsize=12)
+    output = document.tobytes()
+    document.close()
+    return output
+
+
 def make_pdf_with_text_widget() -> bytes:
     document = fitz.open()
     page = document.new_page(width=300, height=200)
@@ -375,6 +387,40 @@ def test_visual_text_edit_is_blocked_when_artwork_overlaps(client):
     job = wait_for_job(client, response)
     assert job["status"] == "failed"
     assert job["errorCode"] == "text_edit_mode_unsupported"
+
+
+def test_cjk_text_uses_configured_font_for_visual_replacement(client, monkeypatch):
+    font_path = r"C:\Windows\Fonts\msyh.ttc"
+    if not Path(font_path).exists():
+        pytest.skip("CJK font fixture is unavailable")
+    monkeypatch.setenv("PDF_SERVICE_CJK_FONT", font_path)
+    uploaded = upload_valid_pdf(client, pdf_bytes=make_cjk_text_pdf_bytes())
+    layout = client.get(f"/documents/{uploaded['documentId']}/text-layout").json()
+    run = layout["pages"][0]["blocks"][0]["lines"][0]["runs"][0]
+    assert run["text"] == "你好"
+    assert "fixed-line" in run["editModes"]
+    assert run["editReason"] is None
+
+    response = client.post(
+        f"/documents/{uploaded['documentId']}/text-edits",
+        json={
+            "sourceRevision": uploaded["revision"],
+            "contentVersion": layout["contentVersion"],
+            "layoutVersion": layout["layoutVersion"],
+            "requestId": "replace-cjk",
+            "operations": [{
+                "spanId": run["id"],
+                "expectedText": run["text"],
+                "replacementText": "世界",
+                "mode": "fixed-line",
+            }],
+        },
+    )
+    job = wait_for_job(client, response)
+    assert job["status"] == "succeeded", job.get("error") or job
+    assert job["mode"] == "fixed-line-visual-replacement"
+    result = client.get(f"/documents/{job['resultDocumentId']}/text").json()
+    assert "世界" in " ".join(span["text"] for page in result["pages"] for span in page["spans"])
 
 
 def test_text_edit_rejects_stale_content_version(client):

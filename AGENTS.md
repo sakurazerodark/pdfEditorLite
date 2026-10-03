@@ -287,8 +287,10 @@ PDF 相关改动完成前，至少确认：
 - 后端提供 `/documents/{id}/text-layout`，返回绑定 `contentVersion/layoutVersion` 的文本 run、字符框和稳定 ID。
 - `/documents/{id}/text-edits` 通过 job 执行；严格白名单文本可返回 `native-content-stream`，其余符合背景安全条件的 ASCII 单 run 使用 `fixed-line-visual-replacement`。
 - 当前编辑路径通过删除旧字形并绘制替换文本生成独立结果文档，不是 PDF 原内容流原位修改，不得宣传为 Adobe 式原生编辑。
-- CJK、复杂字体、跨 run/跨行重排及溢出文本明确失败；`editAreas` 继续作为添加/遮盖文本 overlay。
+- 复杂字体、跨 run/跨行重排及溢出文本明确失败；CJK 仅在服务端 CJK 字体可用且背景安全时走视觉替换；`editAreas` 继续作为添加/遮盖文本 overlay。
 - 已接入严格白名单的 pikepdf/QPDF 内容流引擎 MVP：仅支持单页唯一 `Tj`、标准 Type 1 字体、可验证 ASCII、无签名/加密和简单文本状态；服务能力会报告引擎已部署，但每个 run 仍按输入特征决定是否可用。
+- 视觉替换不再以 ASCII 作为唯一门槛；当 `PDF_SERVICE_CJK_FONT` 或常见系统 CJK 字体可用且背景安全时，中文/CJK run 可进入 `fixed-line`。缺少字体或页面绘制重叠时仍返回明确拒绝原因。
+- H5 原文编辑改为框选文本后自动匹配后端 text-layout，匹配结果会高亮可编辑范围并自动进入编辑；不再要求双击文本。
 
 ## 原文编辑增强计划（待实施）
 

@@ -669,7 +669,7 @@ const renderPageIntoWrapper = async (pageNum, sessionId = renderSessionId) => {
         textDivs
       });
       if (window.nativeTextEditEnabled) textLayerDiv.classList.add('native-text-edit');
-      textLayerDiv.addEventListener('dblclick', handleNativeTextDoubleClick);
+      textLayerDiv.addEventListener('pointerup', handleNativeTextSelection);
     } catch (e) {
       console.error('TextLayer render failed:', e);
     }
@@ -2314,7 +2314,7 @@ const finishNativeTextInlineEdit = async (element, commit) => {
   }
 };
 
-function handleNativeTextDoubleClick(event) {
+function legacyNativeTextDoubleClick(event) {
   if (!window.nativeTextEditEnabled || nativeTextEditState.pending || nativeTextEditState.resolving || nativeTextEditState.selectedRun) return;
   const target = event.target.closest('span');
   if (!target || target.isContentEditable) return;
@@ -2387,8 +2387,124 @@ function handleNativeTextDoubleClick(event) {
   })();
 }
 
+const clearTextRangeIndicators = () => {
+  document.querySelectorAll('.text-run-editable-range, .text-run-unsupported-range').forEach(node => {
+    node.classList.remove('text-run-editable-range', 'text-run-unsupported-range');
+    node.removeAttribute('data-edit-mode');
+    node.removeAttribute('title');
+  });
+};
+
+const rangeTextSpans = (range, textLayer) => [...textLayer.querySelectorAll('span')].filter(span => {
+  try { return range.intersectsNode(span); } catch { return false; }
+});
+
+const getRunRangeDistance = (run, range, textLayer, viewport) => {
+  if (!viewport || !range || !Number.isFinite(run.pdfX) || !Number.isFinite(run.pdfY)) return Infinity;
+  const layerRect = textLayer.getBoundingClientRect();
+  const rangeRect = range.getBoundingClientRect();
+  const [x0, y0] = viewport.convertToViewportPoint(run.pdfX, run.pdfY + run.pdfH);
+  const [x1, y1] = viewport.convertToViewportPoint(run.pdfX + run.pdfW, run.pdfY);
+  const runCenterX = layerRect.left + (x0 + x1) / 2;
+  const runCenterY = layerRect.top + (y0 + y1) / 2;
+  return Math.hypot(runCenterX - (rangeRect.left + rangeRect.width / 2), runCenterY - (rangeRect.top + rangeRect.height / 2));
+};
+
+const beginNativeTextInlineEdit = (target, run, mode) => {
+  nativeTextEditState.selectedRun = run;
+  nativeTextEditState.selectedMode = mode;
+  nativeTextEditState.editingElement = target;
+  nativeTextEditState.originalText = target.textContent;
+  nativeTextEditState.resolving = false;
+  target.contentEditable = 'true';
+  target.spellcheck = false;
+  target.classList.remove('text-run-editable-range');
+  target.classList.add('text-run-editing');
+  target.focus();
+  const selection = window.getSelection();
+  const range = document.createRange();
+  range.selectNodeContents(target);
+  selection.removeAllRanges();
+  selection.addRange(range);
+  target.onkeydown = (keyEvent) => {
+    if (keyEvent.key === 'Enter') {
+      keyEvent.preventDefault();
+      void finishNativeTextInlineEdit(target, true);
+    } else if (keyEvent.key === 'Escape') {
+      keyEvent.preventDefault();
+      void finishNativeTextInlineEdit(target, false);
+    }
+  };
+  target.onblur = () => {
+    if (nativeTextEditState.selectedRun === run) void finishNativeTextInlineEdit(target, true);
+  };
+};
+
+function handleNativeTextSelection(event) {
+  if (!window.nativeTextEditEnabled || nativeTextEditState.pending || nativeTextEditState.resolving || nativeTextEditState.selectedRun) return;
+  const textLayer = event.currentTarget;
+  const selection = window.getSelection();
+  if (!selection || selection.rangeCount !== 1 || selection.isCollapsed) return;
+  const range = selection.getRangeAt(0);
+  if (!textLayer.contains(range.commonAncestorContainer)) return;
+  const selectedText = normalizedText(selection.toString());
+  if (!selectedText) return;
+  const pageWrapper = textLayer.closest('.page-wrapper');
+  const pageNum = Number(pageWrapper?.dataset.pageNum);
+  const tab = pdfState.tabs.find(item => item.id === pdfState.activeTabId);
+  if (!tab || !pageNum) return;
+  const selectedSpans = rangeTextSpans(range, textLayer);
+  clearTextRangeIndicators();
+  nativeTextEditState.resolving = true;
+
+  void (async () => {
+    try {
+      await assertBackendReady();
+      await ensureBackendDocument(tab);
+      const layout = await getTextLayoutForTab(tab, pageNum);
+      const runs = flattenTextLayoutRuns(layout);
+      const candidates = runs.filter(run => {
+        const runText = normalizedText(run.text);
+        return runText === selectedText || runText.includes(selectedText) || selectedText.includes(runText);
+      });
+      const ranked = candidates
+        .map(run => ({ run, distance: getRunRangeDistance(run, range, textLayer, pageWrapper.__pdfViewport) }))
+        .sort((a, b) => a.distance - b.distance);
+      const run = ranked[0]?.run;
+      if (!run || !Number.isFinite(ranked[0]?.distance)) {
+        throw new Error('无法将当前选区匹配到完整 PDF 文本范围，请框选同一段文本。');
+      }
+      const runText = normalizedText(run.text);
+      const matchingSpans = selectedSpans.filter(span => {
+        const spanText = normalizedText(span.textContent);
+        return spanText.includes(runText) || runText.includes(spanText);
+      });
+      const target = matchingSpans[0] || [...textLayer.querySelectorAll('span')]
+        .sort((a, b) => getRunMatchDistance(run, a, textLayer, pageWrapper.__pdfViewport) - getRunMatchDistance(run, b, textLayer, pageWrapper.__pdfViewport))[0];
+      const editModes = Array.isArray(run.editModes) ? run.editModes : [];
+      const mode = editModes.includes('native-content-stream') ? 'native-content-stream' : editModes.includes('fixed-line') ? 'fixed-line' : null;
+      (matchingSpans.length ? matchingSpans : [target]).filter(Boolean).forEach(span => {
+        span.classList.add(mode ? 'text-run-editable-range' : 'text-run-unsupported-range');
+        span.dataset.editMode = mode || 'unsupported';
+        span.title = mode ? `可编辑范围：${mode === 'native-content-stream' ? '原生内容流' : '视觉替换'}` : (run.editReason || run.reason || '后端暂不支持此文本范围');
+      });
+      if (!mode || !target) {
+        nativeTextEditState.resolving = false;
+        if (window.showToast) window.showToast(run.editReason || run.reason || '后端暂不支持此文本范围', 5000);
+        return;
+      }
+      beginNativeTextInlineEdit(target, run, mode);
+    } catch (error) {
+      nativeTextEditState.resolving = false;
+      console.error('[Text edit] Could not match selected source text:', error);
+      if (window.showToast) window.showToast(error.message || '无法匹配当前文本选区。', 5000);
+    }
+  })();
+}
+
 export const toggleNativeTextEdit = (e) => {
   window.nativeTextEditEnabled = !window.nativeTextEditEnabled;
+  if (!window.nativeTextEditEnabled) clearTextRangeIndicators();
   const button = e ? e.currentTarget : document.getElementById('btn-native-text-edit');
   button?.classList.toggle('active', window.nativeTextEditEnabled);
   document.querySelectorAll('.text-layer').forEach(layer => {

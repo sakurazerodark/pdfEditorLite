@@ -314,8 +314,9 @@ single-run, fixed-line visual replacement job for simple ASCII text. The
 backend checks source revision, content version, layout version, span ID, and
 expected text hash, then creates a separate result document. It reports the
 engine and mode explicitly. This path removes the old glyphs and redraws new
-text; it is not native content-stream replacement. CJK and unsupported runs
-remain unavailable, overlong text fails rather than reflowing silently, and
+text; it is not native content-stream replacement. CJK runs can use the
+fixed-line visual path when a configured/system CJK font is available; missing
+fonts, unsupported runs, and overlong text fail rather than reflowing silently, and
 digitally signed PDFs are rejected. White redaction can cover artwork or a
 non-white background, so the job reports that limitation explicitly.
 
@@ -350,7 +351,7 @@ user-facing error. The failure is not routed to a second PDF engine silently.
 
 “原生内容流编辑”表示重写 PDF 页面内容流中的文本操作符和相关资源，并输出一份新 PDF；它不表示改写原文件，也不保证编辑后的文字长度、换行或字体视觉效果与原排版完全一致。扫描件没有可编辑文本时应走 OCR 文本层或遮盖重写的独立流程，不能伪装成原文编辑。
 
-当前 `/documents/{id}/text-layout` 和 `/text-edits` 是此路线的基础。产品必须区分以下模式：
+当前 `/documents/{id}/text-layout` 和 `/text-edits` 是此路线的基础。H5 通过框选文字自动匹配 layout run，并显示后端返回的可编辑范围和拒绝原因。产品必须区分以下模式：
 
 | 模式 | 行为 | 适用情况 |
 | --- | --- | --- |
@@ -371,8 +372,8 @@ user-facing error. The failure is not routed to a second PDF engine silently.
 
 ### 阶段 1：改进受限视觉替换
 
-- H5 以字符框和 run 边界呈现选择目标；显示字体、字号、颜色、旋转和该 run 是否可替换。支持、限制和拒绝原因来自后端能力检查。
-- 后端优先复用可访问的原字体资源；当嵌入字体无法安全复用或目标字形缺失时，明确报告近似字体或拒绝，不静默换用不兼容字体。
+- H5 以用户框选的选区匹配字符框和 run 边界，显示字体、字号、颜色、旋转和该 run 是否可替换。支持、限制和拒绝原因来自后端能力检查；不再依赖双击某个浏览器 text span。
+- 后端优先复用可访问的原字体资源；视觉替换对 CJK 使用 `PDF_SERVICE_CJK_FONT` 或常见系统字体。当字体无法安全使用或目标字形缺失时，明确报告近似字体或拒绝，不静默换用不兼容字体。
 - 不再对任意背景直接白色遮罩。先限定白色/近似纯色且目标区域无其他绘制内容的可证明场景；复杂底图应拒绝视觉替换，或在后续独立评估背景修复方案。遮罩不能覆盖邻近图像、线条或重叠文字。
 - 检查替换文本的字宽、字符支持和行框溢出；不满足时返回结构化错误并保留草稿。结果继续通过后端 job 创建独立文档，并由 H5 重新打开结果以供后续编辑。
 - 历史记录以源文档版本、目标 run、旧/新文本和结果文档 ID 为依据；撤销应恢复会话状态或生成新结果，不得修改源文档。

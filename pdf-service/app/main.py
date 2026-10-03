@@ -766,6 +766,18 @@ def _visual_replacement_block_reason(
     return next((message for rect, message in blockers if rect.intersects(target)), None)
 
 
+def _visual_replacement_text_reason(text: str) -> str | None:
+    """Return a stable reason when the configured redraw font cannot render text."""
+    if not contains_non_ascii(text):
+        return None
+    try:
+        if resolve_cjk_font_path():
+            return None
+    except HTTPException as exc:
+        return str(exc.detail)
+    return f"CJK visual replacement requires a font file. Set {CJK_FONT_ENV} or install a supported system font."
+
+
 def extract_text_layout(
     document_id: str,
     page_number: int | None = None,
@@ -847,16 +859,17 @@ def extract_text_layout(
                         if native_check.get("supported"):
                             edit_modes.append("native-content-stream")
                         visual_reason = _visual_replacement_block_reason(span.get("bbox"), visual_blockers, visual_inspect_error, other_text_boxes)
-                        is_ascii = bool(text.strip()) and all(32 <= ord(char) <= 126 for char in text)
+                        text_font_reason = _visual_replacement_text_reason(text)
+                        has_text = bool(text.strip()) and all(char not in "\r\n" for char in text)
                         if not native_check.get("supported"):
                             unsafe_document = native_check.get("code") in {"signed_pdf_unsupported", "encrypted_pdf_unsupported"}
-                            if is_ascii and visual_reason is None and not unsafe_document:
+                            if has_text and visual_reason is None and text_font_reason is None and not unsafe_document:
                                 edit_modes.append("fixed-line")
                                 reason = None
                             elif unsafe_document:
                                 reason = native_check.get("message")
-                            elif not is_ascii:
-                                reason = "Visual replacement currently requires printable ASCII text."
+                            elif text_font_reason:
+                                reason = text_font_reason
                             else:
                                 reason = visual_reason or reason
                         editable = bool(edit_modes)
