@@ -44,6 +44,7 @@ const nativeTextEditState = {
   pending: false,
   resolving: false,
   selectionBox: null,
+  selectionCandidate: null,
   editingElement: null,
   originalText: null
 };
@@ -2415,6 +2416,7 @@ const getRunRangeDistance = (run, range, textLayer, viewport) => {
 };
 
 const beginNativeTextInlineEdit = (target, run, mode) => {
+  nativeTextEditState.selectionCandidate = null;
   nativeTextEditState.selectedRun = run;
   nativeTextEditState.selectedMode = mode;
   nativeTextEditState.editingElement = target;
@@ -2599,12 +2601,24 @@ const resolveNativeSelectionBox = async (state, box) => {
   const mode = modeByRun.get(run.id);
   const target = getRunSpan(run, textLayer, viewport);
   if (!mode || !target) throw new Error(run.editReason || run.reason || '后端暂不支持此文本范围。');
-  beginNativeTextInlineEdit(target, run, mode);
+  nativeTextEditState.selectionCandidate = { target, run, mode, textLayer };
+  nativeTextEditState.resolving = false;
 };
 
 function handleNativeTextPointerDown(event) {
   if (event.button !== 0 || !window.nativeTextEditEnabled || nativeTextEditState.pending || nativeTextEditState.resolving || nativeTextEditState.selectedRun) return;
   const textLayer = event.currentTarget;
+  const candidate = nativeTextEditState.selectionCandidate;
+  const target = event.target.closest?.('span');
+  if (candidate && candidate.textLayer === textLayer) {
+    if (target === candidate.target || candidate.target.contains(target)) {
+      event.preventDefault();
+      event.stopPropagation();
+      beginNativeTextInlineEdit(candidate.target, candidate.run, candidate.mode);
+      return;
+    }
+    nativeTextEditState.selectionCandidate = null;
+  }
   const pageWrapper = textLayer.closest('.page-wrapper');
   const pageNum = Number(pageWrapper?.dataset.pageNum);
   const tab = pdfState.tabs.find(item => item.id === pdfState.activeTabId);
@@ -2646,7 +2660,10 @@ function handleNativeTextPointerUp(event) {
 
 export const toggleNativeTextEdit = (e) => {
   window.nativeTextEditEnabled = !window.nativeTextEditEnabled;
-  if (!window.nativeTextEditEnabled) clearTextRangeIndicators();
+  if (!window.nativeTextEditEnabled) {
+    nativeTextEditState.selectionCandidate = null;
+    clearTextRangeIndicators();
+  }
   const button = e ? e.currentTarget : document.getElementById('btn-native-text-edit');
   button?.classList.toggle('active', window.nativeTextEditEnabled);
   document.querySelectorAll('.text-layer').forEach(layer => {
