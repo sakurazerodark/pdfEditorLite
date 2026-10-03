@@ -43,6 +43,7 @@ const nativeTextEditState = {
   selectedMode: null,
   pending: false,
   resolving: false,
+  selectionBox: null,
   editingElement: null,
   originalText: null
 };
@@ -669,7 +670,10 @@ const renderPageIntoWrapper = async (pageNum, sessionId = renderSessionId) => {
         textDivs
       });
       if (window.nativeTextEditEnabled) textLayerDiv.classList.add('native-text-edit');
-      textLayerDiv.addEventListener('pointerup', handleNativeTextSelection);
+      textLayerDiv.addEventListener('pointerdown', handleNativeTextPointerDown);
+      textLayerDiv.addEventListener('pointermove', handleNativeTextPointerMove);
+      textLayerDiv.addEventListener('pointerup', handleNativeTextPointerUp);
+      textLayerDiv.addEventListener('pointercancel', handleNativeTextPointerUp);
     } catch (e) {
       console.error('TextLayer render failed:', e);
     }
@@ -2500,6 +2504,144 @@ function handleNativeTextSelection(event) {
       if (window.showToast) window.showToast(error.message || '无法匹配当前文本选区。', 5000);
     }
   })();
+}
+
+const getPointerPointInLayer = (event, textLayer) => {
+  const rect = textLayer.getBoundingClientRect();
+  return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+};
+
+const normalizeSelectionBox = (start, end) => ({
+  left: Math.min(start.x, end.x),
+  top: Math.min(start.y, end.y),
+  right: Math.max(start.x, end.x),
+  bottom: Math.max(start.y, end.y),
+  width: Math.abs(end.x - start.x),
+  height: Math.abs(end.y - start.y)
+});
+
+const updateNativeSelectionBoxElement = (state, box) => {
+  if (!state?.element) return;
+  state.element.style.left = `${box.left}px`;
+  state.element.style.top = `${box.top}px`;
+  state.element.style.width = `${box.width}px`;
+  state.element.style.height = `${box.height}px`;
+};
+
+const getRunViewportRect = (run, viewport) => {
+  if (!viewport || !Number.isFinite(run.pdfX) || !Number.isFinite(run.pdfY)) return null;
+  const points = [
+    viewport.convertToViewportPoint(run.pdfX, run.pdfY),
+    viewport.convertToViewportPoint(run.pdfX + run.pdfW, run.pdfY),
+    viewport.convertToViewportPoint(run.pdfX, run.pdfY + run.pdfH),
+    viewport.convertToViewportPoint(run.pdfX + run.pdfW, run.pdfY + run.pdfH)
+  ];
+  return {
+    left: Math.min(...points.map(point => point[0])),
+    top: Math.min(...points.map(point => point[1])),
+    right: Math.max(...points.map(point => point[0])),
+    bottom: Math.max(...points.map(point => point[1]))
+  };
+};
+
+const getRunSpan = (run, textLayer, viewport) => {
+  const runText = normalizedText(run.text);
+  const spans = [...textLayer.querySelectorAll('span')];
+  const matching = spans.filter(span => {
+    const spanText = normalizedText(span.textContent);
+    return spanText === runText || spanText.includes(runText) || runText.includes(spanText);
+  });
+  return matching.sort((a, b) => getRunMatchDistance(run, a, textLayer, viewport) - getRunMatchDistance(run, b, textLayer, viewport))[0] || null;
+};
+
+const markNativeSelectionRuns = (runs, textLayer, viewport, modeByRun = new Map()) => {
+  clearTextRangeIndicators();
+  runs.forEach(run => {
+    const span = getRunSpan(run, textLayer, viewport);
+    if (!span) return;
+    const mode = modeByRun.get(run.id) || null;
+    span.classList.add(mode ? 'text-run-editable-range' : 'text-run-unsupported-range');
+    span.dataset.editMode = mode || 'unsupported';
+    span.title = mode
+      ? `可编辑范围：${mode === 'native-content-stream' ? '原生内容流' : '视觉替换'}`
+      : (run.editReason || run.reason || '后端暂不支持此文本范围');
+  });
+};
+
+const resolveNativeSelectionBox = async (state, box) => {
+  const { textLayer, pageWrapper, pageNum, tab } = state;
+  await assertBackendReady();
+  await ensureBackendDocument(tab);
+  const layout = await getTextLayoutForTab(tab, pageNum);
+  const runs = flattenTextLayoutRuns(layout).filter(run => run.pageNum === pageNum);
+  const viewport = pageWrapper.__pdfViewport;
+  const selectedRuns = runs.filter(run => {
+    const rect = getRunViewportRect(run, viewport);
+    if (!rect) return false;
+    const overlapWidth = Math.max(0, Math.min(rect.right, box.right) - Math.max(rect.left, box.left));
+    const overlapHeight = Math.max(0, Math.min(rect.bottom, box.bottom) - Math.max(rect.top, box.top));
+    const overlap = overlapWidth * overlapHeight;
+    const runArea = Math.max(1, (rect.right - rect.left) * (rect.bottom - rect.top));
+    return overlap > 0 && (overlap / runArea >= 0.18 || (box.width >= rect.right - rect.left && box.height >= rect.bottom - rect.top));
+  });
+  if (!selectedRuns.length) throw new Error('未框选到 PDF 文本，请在文字范围上按住鼠标左键拖拽。');
+
+  const modeByRun = new Map();
+  selectedRuns.forEach(run => {
+    const modes = Array.isArray(run.editModes) ? run.editModes : [];
+    modeByRun.set(run.id, modes.includes('native-content-stream') ? 'native-content-stream' : modes.includes('fixed-line') ? 'fixed-line' : null);
+  });
+  markNativeSelectionRuns(selectedRuns, textLayer, viewport, modeByRun);
+  if (selectedRuns.length !== 1) {
+    throw new Error('当前框选包含多个文本段，请缩小选框后再编辑。已用颜色标出各文本段的可编辑范围。');
+  }
+  const run = selectedRuns[0];
+  const mode = modeByRun.get(run.id);
+  const target = getRunSpan(run, textLayer, viewport);
+  if (!mode || !target) throw new Error(run.editReason || run.reason || '后端暂不支持此文本范围。');
+  beginNativeTextInlineEdit(target, run, mode);
+};
+
+function handleNativeTextPointerDown(event) {
+  if (event.button !== 0 || !window.nativeTextEditEnabled || nativeTextEditState.pending || nativeTextEditState.resolving || nativeTextEditState.selectedRun) return;
+  const textLayer = event.currentTarget;
+  const pageWrapper = textLayer.closest('.page-wrapper');
+  const pageNum = Number(pageWrapper?.dataset.pageNum);
+  const tab = pdfState.tabs.find(item => item.id === pdfState.activeTabId);
+  if (!tab || !pageNum) return;
+  event.preventDefault();
+  clearTextRangeIndicators();
+  const start = getPointerPointInLayer(event, textLayer);
+  const element = document.createElement('div');
+  element.className = 'text-selection-box';
+  textLayer.appendChild(element);
+  nativeTextEditState.selectionBox = { textLayer, pageWrapper, pageNum, tab, start, element, pointerId: event.pointerId };
+  textLayer.setPointerCapture?.(event.pointerId);
+  updateNativeSelectionBoxElement(nativeTextEditState.selectionBox, normalizeSelectionBox(start, start));
+};
+
+function handleNativeTextPointerMove(event) {
+  const state = nativeTextEditState.selectionBox;
+  if (!state || state.textLayer !== event.currentTarget) return;
+  event.preventDefault();
+  updateNativeSelectionBoxElement(state, normalizeSelectionBox(state.start, getPointerPointInLayer(event, state.textLayer)));
+};
+
+function handleNativeTextPointerUp(event) {
+  const state = nativeTextEditState.selectionBox;
+  if (!state || state.textLayer !== event.currentTarget) return;
+  event.preventDefault();
+  const box = normalizeSelectionBox(state.start, getPointerPointInLayer(event, state.textLayer));
+  state.textLayer.releasePointerCapture?.(state.pointerId);
+  state.element.remove();
+  nativeTextEditState.selectionBox = null;
+  if (box.width < 4 || box.height < 4) return;
+  nativeTextEditState.resolving = true;
+  void resolveNativeSelectionBox(state, box).catch(error => {
+    nativeTextEditState.resolving = false;
+    console.error('[Text edit] Could not match selected box:', error);
+    if (window.showToast) window.showToast(error.message || '无法匹配当前框选范围。', 5000);
+  });
 }
 
 export const toggleNativeTextEdit = (e) => {

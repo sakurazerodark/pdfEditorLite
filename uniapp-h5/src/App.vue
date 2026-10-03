@@ -312,6 +312,14 @@ body {
   outline: 1px dashed rgba(180, 72, 54, 0.75);
   border-radius: 2px;
 }
+.text-layer .text-selection-box {
+  position: absolute;
+  z-index: 20;
+  pointer-events: none;
+  border: 1px solid #16835d;
+  background: rgba(22, 131, 93, 0.12);
+  box-sizing: border-box;
+}
 .text-layer span {
   position: absolute;
   white-space: pre;
