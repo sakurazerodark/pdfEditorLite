@@ -44,6 +44,18 @@ export const getDocument = async (documentId) => {
   return parseJsonResponse(response);
 };
 
+/**
+ * Read the source PDF text layer for selection and future native text edits.
+ * The service currently returns spans for positioning only and explicitly
+ * advertises replacementSupported=false; callers must not treat these as
+ * editable overlays.
+ */
+export const getDocumentText = async (documentId, page = null) => {
+  const query = Number.isInteger(page) && page > 0 ? `?page=${page}` : '';
+  const response = await fetch(toUrl(`/documents/${encodeURIComponent(documentId)}/text${query}`));
+  return parseJsonResponse(response);
+};
+
 export const fetchPdfBytes = async (url) => {
   const response = await fetch(url);
   if (!response.ok) {

@@ -10,6 +10,10 @@ from typing import Any
 
 import fitz
 
+from .config import load_environment
+
+load_environment()
+
 
 OCR_ENGINE_ENV = "PDF_SERVICE_OCR_ENGINE"
 OCR_LANGUAGE_ENV = "PDF_SERVICE_OCR_LANG"

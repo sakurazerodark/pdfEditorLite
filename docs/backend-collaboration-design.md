@@ -196,6 +196,8 @@ source document A / revision 7
     "upload": true,
     "draft": true,
     "export": true,
+    "textExtraction": true,
+    "textReplacement": false,
     "ocr": false,
     "ocrFull": false,
     "ocrRegion": false,
@@ -293,3 +295,40 @@ H5 在打开文档和显示重型操作入口时使用能力结果。OCR 引擎�
 6. `pdf-service/tests/`：增加跨请求、失败回退、版本冲突和结果文档集成测试。
 
 阶段 A、B 和 C 已落地：本地入口上传、文档版本字段、请求幂等字段、后端唯一生产结果路径、页面操作共享异步 job、stale heartbeat 恢复、流式文件读取和 S3 presigned URL 回退已接入并验证。生产 RQ/Redis 恢复、OCR 环境、身份隔离和真实对象存储凭证/生命周期验证仍未完成，因此项目状态应描述为“协同主链路已完成，生产治理仍在进行”。
+
+## 11. Source text editing boundary
+
+The current editor stores `editAreas` as structured overlays. Export masks the
+selected region and draws replacement text with the backend font resources. This
+is useful for adding or redacting text, but it is not in-place editing of the
+original PDF content stream.
+
+The backend now exposes `GET /documents/{id}/text` (optionally with `page`) to
+return source text spans with font, size, color, and PDF user-space coordinates.
+H5 can use this contract to select an exact source span and preserve its
+positioning metadata. The response explicitly contains
+`replacementSupported: false`; it must not be turned into an overlay silently.
+
+Adobe-style replacement remains a separate backend capability. A correct
+implementation must rewrite the page content stream, retain or subset the
+original font and encoding resources, preserve ligatures and line metrics, and
+handle rotated pages and shared resources. PyMuPDF `insert_textbox` plus a
+white mask cannot guarantee those properties, so production code must continue
+to report replacement as unsupported until a dedicated content-stream rewrite
+engine and regression corpus are available.
+
+## 12. External configuration
+
+The service loads `pdf-service/.env` for local development through
+`python-dotenv`; process environment variables always take precedence. A
+deploy-specific file can be selected with `PDF_SERVICE_ENV_FILE`. The tracked
+`pdf-service/.env.example` is the template for storage, S3, queue, OCR, CJK
+font, and reserved database settings. Real `.env` files and credentials are
+ignored by Git. The current service has no database adapter: metadata and job
+state still use the configured local/object storage implementation, so the
+database entries are placeholders for the future identity and authorization
+phase.
+
+When pdf.js or PyMuPDF cannot parse an uploaded file, H5 restores the previous
+document session, removes an unusable newly selected tab, and shows an explicit
+user-facing error. The failure is not routed to a second PDF engine silently.

@@ -14,18 +14,21 @@ from typing import Any
 from urllib.parse import quote
 
 import fitz
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from .storage import StorageBackend, build_storage
 from .ocr import OCRExecutionError, OCRRuntimeUnavailable, run_ocr
+from .config import load_environment
 from .drafts_api import create_drafts_router
 from .page_operations import create_page_operations_router, execute_page_operation_job
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
+# Process variables keep priority; this loads the optional service-local .env.
+load_environment()
 DATA_DIR = ROOT_DIR / ".data"
 DOCUMENTS_DIR = DATA_DIR / "documents"
 DRAFTS_DIR = DATA_DIR / "drafts"
@@ -187,6 +190,40 @@ class DownloadResponse(BaseModel):
     downloadUrl: str
 
 
+class TextSpan(BaseModel):
+    """A source text span in PDF user-space coordinates.
+
+    The span describes the existing content stream. It is intentionally not
+    an edit instruction: replacing it safely requires rebuilding the content
+    stream while preserving font resources and layout.
+    """
+
+    pageNum: int
+    text: str
+    font: str | None = None
+    fontSize: float | None = None
+    color: str | None = None
+    pdfX: float
+    pdfY: float
+    pdfW: float
+    pdfH: float
+
+
+class TextPage(BaseModel):
+    pageNum: int
+    width: float
+    height: float
+    spans: list[TextSpan]
+
+
+class TextExtractionResponse(BaseModel):
+    documentId: str
+    pages: list[TextPage]
+    pageCount: int
+    editable: bool = False
+    replacementSupported: bool = False
+
+
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -252,6 +289,9 @@ def capabilities() -> dict[str, Any]:
         "upload": True,
         "draft": True,
         "export": True,
+        "textExtraction": True,
+        # Replacing source content streams is deliberately not advertised yet.
+        "textReplacement": False,
         # Keep the legacy aggregate flag for older clients while exposing the
         # operation scopes supported by the selected engine configuration.
         "ocr": ocr_full or ocr_region,
@@ -470,6 +510,106 @@ def load_document_metadata(document_id: str) -> dict[str, Any]:
     if not get_storage().exists(document_key(document_id)):
         raise HTTPException(status_code=404, detail="Document file not found")
     return metadata
+
+
+def _span_color(value: Any) -> str | None:
+    if not isinstance(value, int):
+        return None
+    return f"#{value & 0xFFFFFF:06x}"
+
+
+def _pdf_rect_from_page_bbox(page: fitz.Page, bbox: Any) -> fitz.Rect | None:
+    """Convert pdf.js/PyMuPDF page-space bboxes into PDF user space.
+
+    PyMuPDF text dictionaries use a top-left page coordinate system. The
+    inverse page transformation restores the PDF coordinate system used by
+    export edits, including the y-axis flip and page rotation handling.
+    """
+    if not isinstance(bbox, (list, tuple)) or len(bbox) < 4:
+        return None
+    try:
+        x0, y0, x1, y1 = (float(value) for value in bbox[:4])
+    except (TypeError, ValueError):
+        return None
+    if x1 <= x0 or y1 <= y0:
+        return None
+    try:
+        inverse = ~page.transformation_matrix
+        points = [
+            fitz.Point(x0, y0) * inverse,
+            fitz.Point(x1, y0) * inverse,
+            fitz.Point(x0, y1) * inverse,
+            fitz.Point(x1, y1) * inverse,
+        ]
+    except (ArithmeticError, ValueError):
+        return None
+    return rect_from_points(points)
+
+
+def extract_text_pages(document_id: str, page_number: int | None = None) -> list[dict[str, Any]]:
+    """Extract source text spans without turning them into edit overlays."""
+    source_bytes = get_storage().read(document_key(document_id))
+    try:
+        document = fitz.open(stream=source_bytes, filetype="pdf")
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Failed to parse PDF document: {exc}") from exc
+
+    try:
+        page_indexes = range(document.page_count)
+        if page_number is not None:
+            if page_number > document.page_count:
+                raise HTTPException(status_code=404, detail="PDF page not found")
+            page_indexes = (page_number - 1,)
+
+        pages: list[dict[str, Any]] = []
+        for page_index in page_indexes:
+            page = document.load_page(page_index)
+            spans: list[dict[str, Any]] = []
+            for block in page.get_text("dict").get("blocks", []):
+                if block.get("type") != 0:
+                    continue
+                for line in block.get("lines", []):
+                    for span in line.get("spans", []):
+                        text = str(span.get("text") or "")
+                        rect = _pdf_rect_from_page_bbox(page, span.get("bbox"))
+                        if not text or rect is None or rect.is_empty:
+                            continue
+                        spans.append({
+                            "pageNum": page_index + 1,
+                            "text": text,
+                            "font": span.get("font"),
+                            "fontSize": float(span["size"]) if span.get("size") is not None else None,
+                            "color": _span_color(span.get("color")),
+                            "pdfX": rect.x0,
+                            "pdfY": rect.y0,
+                            "pdfW": rect.width,
+                            "pdfH": rect.height,
+                        })
+            pages.append({
+                "pageNum": page_index + 1,
+                "width": float(page.mediabox.width),
+                "height": float(page.mediabox.height),
+                "spans": spans,
+            })
+        return pages
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Failed to extract PDF text: {exc}") from exc
+    finally:
+        document.close()
+
+
+def load_pdf_page_count(document_id: str) -> int:
+    source_bytes = get_storage().read(document_key(document_id))
+    try:
+        document = fitz.open(stream=source_bytes, filetype="pdf")
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Failed to parse PDF document: {exc}") from exc
+    try:
+        return document.page_count
+    finally:
+        document.close()
 
 
 def create_document_from_existing(
@@ -929,6 +1069,32 @@ def read_document_file(document_id: str) -> StreamingResponse:
             )
         },
     )
+
+
+@app.get(
+    "/documents/{document_id}/text",
+    response_model=TextExtractionResponse,
+    tags=["documents"],
+)
+def read_document_text(
+    document_id: str,
+    page: int | None = Query(default=None, ge=1),
+) -> dict[str, Any]:
+    """Return source text spans for selection and future true text editing.
+
+    This endpoint reports the existing PDF content stream only. It does not
+    claim that spans can be replaced in place; export currently accepts
+    structured overlays and annotations instead.
+    """
+    load_document_metadata(document_id)
+    pages = extract_text_pages(document_id, page)
+    return {
+        "documentId": document_id,
+        "pages": pages,
+        "pageCount": len(pages) if page is None else load_pdf_page_count(document_id),
+        "editable": False,
+        "replacementSupported": False,
+    }
 
 
 @app.post("/documents/{document_id}/draft", response_model=DraftSaveResponse, tags=["drafts"])

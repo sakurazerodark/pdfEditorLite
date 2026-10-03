@@ -111,6 +111,8 @@ def test_health(client):
     assert body["apiVersion"] == "1"
     assert body["capabilities"]["upload"] is True
     assert "ocr" in body["capabilities"]
+    assert body["capabilities"]["textExtraction"] is True
+    assert body["capabilities"]["textReplacement"] is False
 
 
 def test_health_reports_ocr_scopes_for_selected_engine(client, monkeypatch):
@@ -137,6 +139,7 @@ def test_openapi_exposes_frontend_contract(client):
     assert schema["paths"]["/documents"]["post"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith("/DocumentMetadata")
     assert schema["paths"]["/documents/{document_id}/draft"]["post"]["requestBody"]["content"]["application/json"]["schema"]["$ref"].endswith("/DraftPayload")
     assert schema["paths"]["/documents/{document_id}/drafts"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith("/DraftListResponse")
+    assert schema["paths"]["/documents/{document_id}/text"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith("/TextExtractionResponse")
     file_response = schema["paths"]["/documents/{document_id}/file"]["get"]["responses"]["200"]
     assert file_response["content"]["application/pdf"]["schema"]["type"] == "string"
     assert file_response["content"]["application/pdf"]["schema"]["format"] == "binary"
@@ -182,6 +185,34 @@ def test_document_lifecycle(client):
     assert file_response.status_code == 200
     assert file_response.headers["content-type"].startswith("application/pdf")
     assert file_response.headers["content-length"] == str(len(b"%PDF-1.4\n%%EOF\n"))
+
+
+def test_text_extraction_returns_source_spans_in_pdf_coordinates(client):
+    document = upload_valid_pdf(client)
+    document_id = document["documentId"]
+
+    response = client.get(f"/documents/{document_id}/text")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["documentId"] == document_id
+    assert body["pageCount"] == 1
+    assert body["editable"] is False
+    assert body["replacementSupported"] is False
+    span = body["pages"][0]["spans"][0]
+    assert span["text"] == "Hello"
+    assert span["font"]
+    assert span["fontSize"] == pytest.approx(12)
+    assert span["pdfX"] == pytest.approx(36)
+    assert span["pdfY"] == pytest.approx(160.412, abs=0.01)
+    assert span["pdfW"] > 20
+    assert span["pdfH"] > 10
+
+    page_response = client.get(f"/documents/{document_id}/text?page=1")
+    assert page_response.status_code == 200
+    assert page_response.json()["pageCount"] == 1
+
+    missing_page = client.get(f"/documents/{document_id}/text?page=2")
+    assert missing_page.status_code == 404
 
 
 def test_missing_draft_returns_404(client):

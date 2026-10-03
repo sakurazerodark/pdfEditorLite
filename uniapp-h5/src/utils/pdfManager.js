@@ -1683,10 +1683,18 @@ export const renderPdfFromBytes = async (bytes, bytesId = null) => {
     pdfState.annotations = previousRuntime.annotations;
     pdfState.formFieldsData = previousRuntime.formFieldsData;
     pdfState.editAreasData = previousRuntime.editAreasData;
+    pdfState.activeTabId = previousRuntime.activeTabId;
 
     const previousTab = previousRuntime.bytes
       ? pdfState.tabs.find(tab => tab.bytes === previousRuntime.bytes)
       : null;
+    const switchedToAnotherTab = attemptedTabId && attemptedTabId !== previousRuntime.activeTabId;
+    if (switchedToAnotherTab) {
+      // A tab that cannot be parsed has no usable editor state. Remove it when
+      // it was selected as a different tab, while preserving the current tab.
+      const failedIndex = pdfState.tabs.findIndex(tab => tab.id === attemptedTabId);
+      if (failedIndex >= 0) pdfState.tabs.splice(failedIndex, 1);
+    }
     if (!previousRuntime.document) {
       const failedIndex = pdfState.tabs.findIndex(tab => tab.id === attemptedTabId);
       if (failedIndex >= 0) pdfState.tabs.splice(failedIndex, 1);

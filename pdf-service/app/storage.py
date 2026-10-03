@@ -15,6 +15,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Mapping, Protocol
 
+from .config import load_environment
+
+load_environment()
+
 
 @dataclass(frozen=True)
 class StoredObject:

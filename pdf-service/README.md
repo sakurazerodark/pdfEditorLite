@@ -12,6 +12,12 @@ Dependency metadata is maintained in `pyproject.toml` and pinned in `uv.lock`.
 The `dev` extra installs test tools, and the `s3` extra installs the optional
 S3-compatible storage client.
 
+Configuration is loaded from `pdf-service/.env` for local development. Copy
+`.env.example` to `.env` and edit the local copy; `.env` is ignored by Git.
+Process environment variables take precedence. Set `PDF_SERVICE_ENV_FILE` to
+use a different dotenv file. The template lists storage, queue, OCR, and CJK
+font settings; no database adapter is currently implemented by this service.
+
 Optional CJK font override for export:
 
 ```bash
