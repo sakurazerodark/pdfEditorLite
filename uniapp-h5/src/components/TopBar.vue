@@ -119,6 +119,8 @@ const showDrafts = () => {
 const switchTab = async (id) => {
   if (pdfState.activeTabId === id) return;
 
+  const previousActiveTabId = pdfState.activeTabId;
+
   if (pdfState.activeTabId) {
     const currentFile = pdfState.tabs.find(f => f.id === pdfState.activeTabId);
     if (currentFile && pdfState.currentPdfBytes) {
@@ -132,7 +134,12 @@ const switchTab = async (id) => {
   pdfState.activeTabId = id;
   const file = pdfState.tabs.find(f => f.id === id);
   if (file) {
-    await renderPdfFromBytes(file.bytes, file.bytesId);
+    try {
+      await renderPdfFromBytes(file.bytes, file.bytesId);
+    } catch (err) {
+      console.error('[Tabs] Failed to switch PDF tab:', err);
+      pdfState.activeTabId = previousActiveTabId;
+    }
   }
 };
 

@@ -90,6 +90,9 @@ const openDrafts = () => {
 const processFile = async (file) => {
   if (!file) return;
 
+  const previousActiveTabId = pdfState.activeTabId;
+  let createdTabId = null;
+
   const loadingEl = document.getElementById('loading');
   if (loadingEl) {
     loadingEl.style.display = 'block';
@@ -120,6 +123,7 @@ const processFile = async (file) => {
     const sourceRevision = getDocumentRevision(metadata) || getDocumentRevision(upload);
     const contentVersion = getDocumentContentVersion(metadata) || getDocumentContentVersion(upload) || Date.now();
     const id = `document_${documentId}`;
+    createdTabId = id;
     pdfState.tabs.push(createPdfTab({
       id,
       name: metadata?.name || metadata?.fileName || file.name || 'document.pdf',
@@ -138,8 +142,17 @@ const processFile = async (file) => {
     await renderPdfFromBytes(bytes, contentVersion);
   } catch (err) {
     console.error('Failed to create backend document session:', err);
+    if (createdTabId) {
+      const failedIndex = pdfState.tabs.findIndex(tab => tab.id === createdTabId);
+      if (failedIndex >= 0) pdfState.tabs.splice(failedIndex, 1);
+      pdfState.activeTabId = previousActiveTabId;
+    }
     if (window.showToast) {
-      window.showToast(`Unable to open PDF: ${err?.message || 'backend upload failed'}`);
+      // renderPdfFromBytes already provides a precise parse error toast. Keep
+      // upload/network failures readable without exposing a raw stack trace.
+      if (err?.code !== 'PDF_RENDER_FAILED') {
+        window.showToast(`无法打开 PDF：${err?.message || '后端上传失败'}`);
+      }
     }
   } finally {
     if (loadingEl) loadingEl.style.display = 'none';

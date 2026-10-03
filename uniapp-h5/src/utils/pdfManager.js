@@ -1526,10 +1526,29 @@ export const renderSingleAnnotationToDOM = (ann, formOverlay, canvasWidth, canva
 
 export const renderPdfFromBytes = async (bytes, bytesId = null) => {
   const loadingEl = document.getElementById('loading');
+  const previousRuntime = {
+    bytes: pdfState.currentPdfBytes,
+    bytesId: pdfState.currentPdfBytesId,
+    document: pdfState.currentPdfDocument,
+    pdfLibDocument: pdfDocRef.value,
+    numPages: pdfState.numPages,
+    currentPage: pdfState.currentPage,
+    isSigned: pdfState.isSigned,
+    activeTabId: pdfState.activeTabId,
+    annotations: cloneJson(pdfState.annotations),
+    formFieldsData: cloneJson(pdfState.formFieldsData),
+    editAreasData: cloneJson(pdfState.editAreasData)
+  };
+  const attemptedTabId = pdfState.activeTabId;
+  let loadingTask = null;
   try {
     // 核心修复：必须深拷贝 bytes，防止 pdfjsLib.getDocument 将 ArrayBuffer 转移给 Worker
     // 如果被转移，原数组的 byteLength 会变成 0，导致切换 Tab 时数据丢失！
-    pdfState.currentPdfBytes = markRaw(new Uint8Array(bytes)); 
+    const inputBytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
+    if (inputBytes.byteLength === 0) {
+      throw new Error('PDF_EMPTY_INPUT');
+    }
+    pdfState.currentPdfBytes = markRaw(new Uint8Array(inputBytes));
     pdfState.currentPdfBytesId = bytesId || Date.now();
     
     // 初始化 pdf-lib 文档
@@ -1574,7 +1593,7 @@ export const renderPdfFromBytes = async (bytes, bytesId = null) => {
     
     // 传给 pdf.js 一个全新的副本
     const pdfjsData = new Uint8Array(pdfState.currentPdfBytes);
-    const loadingTask = pdfjsLib.getDocument({ data: pdfjsData });
+    loadingTask = pdfjsLib.getDocument({ data: pdfjsData });
     pdfState.currentPdfDocument = markRaw(await loadingTask.promise);
     pdfState.numPages = pdfState.currentPdfDocument.numPages;
     
@@ -1644,8 +1663,51 @@ export const renderPdfFromBytes = async (bytes, bytesId = null) => {
       }
     }
   } catch (error) {
-    console.error('渲染 PDF 失败:', error);
-    if (loadingEl) loadingEl.innerText = '渲染失败，请检查文件';
+    try {
+      if (loadingTask) await loadingTask.destroy();
+    } catch (destroyError) {
+      console.warn('[Render] Failed to destroy PDF loading task:', destroyError);
+    }
+
+    // Do not leave a partially parsed document behind. Restore the previous
+    // session when switching/updating, or remove a newly-created invalid tab.
+    releaseAllPageRenders();
+    renderSessionId++;
+    pdfState.currentPdfBytes = previousRuntime.bytes;
+    pdfState.currentPdfBytesId = previousRuntime.bytesId;
+    pdfState.currentPdfDocument = previousRuntime.document;
+    pdfDocRef.value = previousRuntime.pdfLibDocument;
+    pdfState.numPages = previousRuntime.numPages;
+    pdfState.currentPage = previousRuntime.currentPage;
+    pdfState.isSigned = previousRuntime.isSigned;
+    pdfState.annotations = previousRuntime.annotations;
+    pdfState.formFieldsData = previousRuntime.formFieldsData;
+    pdfState.editAreasData = previousRuntime.editAreasData;
+
+    const previousTab = previousRuntime.bytes
+      ? pdfState.tabs.find(tab => tab.bytes === previousRuntime.bytes)
+      : null;
+    if (!previousRuntime.document) {
+      const failedIndex = pdfState.tabs.findIndex(tab => tab.id === attemptedTabId);
+      if (failedIndex >= 0) pdfState.tabs.splice(failedIndex, 1);
+      pdfState.activeTabId = null;
+    } else if (previousTab && previousTab.id !== attemptedTabId) {
+      pdfState.activeTabId = previousTab.id;
+    }
+
+    const rawMessage = String(error?.message || error || '');
+    const isInvalidPdf = /no pdf header|failed to parse pdf|invalid pdf|missing pdf|pdf_empty_input/i.test(rawMessage);
+    const userMessage = isInvalidPdf
+      ? '无法打开 PDF：文件格式无效或文件已损坏，请选择有效的 PDF 文件。'
+      : '无法打开 PDF：文件解析失败，请稍后重试或更换文件。';
+    console.error('[Render] PDF failed to load:', error);
+    if (loadingEl) loadingEl.innerText = userMessage;
+    if (window.showToast) window.showToast(userMessage, 4000);
+
+    const renderError = new Error(userMessage, { cause: error });
+    renderError.code = 'PDF_RENDER_FAILED';
+    renderError.cause = error;
+    throw renderError;
   }
 };
 
