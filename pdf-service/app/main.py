@@ -24,6 +24,12 @@ from .ocr import OCRExecutionError, OCRRuntimeUnavailable, run_ocr
 from .config import load_environment
 from .drafts_api import create_drafts_router
 from .page_operations import create_page_operations_router, execute_page_operation_job
+from .text_edit_engine import (
+    NativeTextEditRejected,
+    inspect_native_text_runs,
+    native_text_engine_available,
+    replace_native_text_run,
+)
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -154,6 +160,7 @@ class JobResponse(BaseModel):
     startedAt: str | None = None
     completedAt: str | None = None
     error: str | None = None
+    errorCode: str | None = None
     payload: dict[str, Any]
     readUrl: str | None = None
     downloadUrl: str | None = None
@@ -250,6 +257,8 @@ class TextRun(BaseModel):
     pdfY: float
     pdfW: float
     pdfH: float
+    editModes: list[str] = Field(default_factory=list)
+    editReason: str | None = None
     editable: bool = False
     reason: str | None = None
 
@@ -361,17 +370,22 @@ def capabilities() -> dict[str, Any]:
     else:
         ocr_full = False
         ocr_region = False
+    native_text = native_text_engine_available()
+    text_edit_modes = ["fixed-line-visual-replacement"]
+    if native_text:
+        text_edit_modes.insert(0, "native-content-stream")
     return {
         "upload": True,
         "draft": True,
         "export": True,
         "textExtraction": True,
-        # Replacing source content streams is deliberately not advertised yet.
-        "textReplacement": False,
+        # Source text replacement is advertised as a conditional capability;
+        # each run still passes an independent content-stream/visual check.
+        "textReplacement": True,
         "textLayout": True,
-        "nativeContentStream": False,
+        "nativeContentStream": native_text,
         "fixedLineVisualReplacement": True,
-        "textEditModes": ["fixed-line-visual-replacement"],
+        "textEditModes": text_edit_modes,
         # Keep the legacy aggregate flag for older clients while exposing the
         # operation scopes supported by the selected engine configuration.
         "ocr": ocr_full or ocr_region,
@@ -700,6 +714,58 @@ def _text_layout_id(content_version_value: str, page_num: int, block_index: int,
     return hashlib.sha256(source.encode("utf-8")).hexdigest()[:32]
 
 
+def _visual_replacement_blockers(page: fitz.Page) -> tuple[list[tuple[fitz.Rect, str]], str | None]:
+    blockers: list[tuple[fitz.Rect, str]] = []
+    try:
+        for kind, rect in page.get_bboxlog():
+            if not kind.endswith("-text"):
+                blockers.append((fitz.Rect(rect), "Visual replacement is disabled where artwork overlaps the source text."))
+    except Exception:
+        return [], "The page artwork could not be inspected safely."
+
+    try:
+        for image in page.get_images(full=True):
+            image_xref = int(image[0])
+            if image_xref:
+                blockers.extend(
+                    (rect, "Visual replacement is disabled where an image overlaps the source text.")
+                    for rect in page.get_image_rects(image_xref)
+                )
+    except Exception:
+        return [], "The page artwork could not be inspected safely."
+
+    try:
+        for widget in page.widgets() or []:
+            blockers.append((fitz.Rect(widget.rect), "Visual replacement is disabled where a form field overlaps the source text."))
+        blockers.extend(
+            (fitz.Rect(annot.rect), "Visual replacement is disabled where an annotation overlaps the source text.")
+            for annot in page.annots() or []
+        )
+    except Exception:
+        return [], "Page annotations or form fields could not be inspected safely."
+    return blockers, None
+
+
+def _visual_replacement_block_reason(
+    bbox: Any,
+    blockers: list[tuple[fitz.Rect, str]],
+    inspect_error: str | None,
+    other_text_boxes: list[fitz.Rect],
+) -> str | None:
+    """Reject visual masking when visible non-text content intersects a run."""
+    if not isinstance(bbox, (list, tuple)) or len(bbox) < 4:
+        return "The source text geometry is unavailable."
+    if inspect_error:
+        return inspect_error
+    target = fitz.Rect(bbox)
+    if target.is_empty:
+        return "The source text geometry is unavailable."
+    target += (-0.75, -0.75, 0.75, 0.75)
+    if any(rect.intersects(target) for rect in other_text_boxes):
+        return "Visual replacement is disabled where other text overlaps the source text."
+    return next((message for rect, message in blockers if rect.intersects(target)), None)
+
+
 def extract_text_layout(
     document_id: str,
     page_number: int | None = None,
@@ -722,7 +788,26 @@ def extract_text_layout(
         for page_index in page_indexes:
             page_num = page_index + 1
             page = document.load_page(page_index)
+            visual_blockers, visual_inspect_error = _visual_replacement_blockers(page)
             raw = page.get_text("rawdict")
+            native_candidates = [
+                "".join(
+                    str(char.get("c") or "")
+                    for char in span.get("chars", [])
+                    if str(char.get("c") or "") and (_pdf_rect_from_page_bbox(page, char.get("bbox")) is not None)
+                )
+                for block in raw.get("blocks", []) if block.get("type") == 0
+                for line in block.get("lines", [])
+                for span in line.get("spans", [])
+            ]
+            all_text_bboxes = [
+                fitz.Rect(span["bbox"]) if isinstance(span.get("bbox"), (list, tuple)) and len(span["bbox"]) >= 4 else None
+                for block in raw.get("blocks", []) if block.get("type") == 0
+                for line in block.get("lines", [])
+                for span in line.get("spans", [])
+            ]
+            native_checks = iter(inspect_native_text_runs(source_bytes, page_num, native_candidates))
+            native_candidate_index = 0
             blocks: list[dict[str, Any]] = []
             for block_index, block in enumerate(raw.get("blocks", [])):
                 if block.get("type") != 0:
@@ -731,6 +816,12 @@ def extract_text_layout(
                 for line_index, line in enumerate(block.get("lines", [])):
                     runs: list[dict[str, Any]] = []
                     for span_index, span in enumerate(line.get("spans", [])):
+                        native_check = next(native_checks, {"supported": False, "message": "The source text could not be mapped to a content-stream operator."})
+                        other_text_boxes = [
+                            rect for index, rect in enumerate(all_text_bboxes)
+                            if index != native_candidate_index and rect is not None
+                        ]
+                        native_candidate_index += 1
                         chars = []
                         char_text = []
                         for char in span.get("chars", []):
@@ -751,12 +842,24 @@ def extract_text_layout(
                             continue
                         run_id = _text_layout_id(source_version, page_num, block_index, line_index, span_index, text)
                         font_name = str(span.get("font") or "")
-                        reason = None
-                        # The first implementation uses an explicit visual replacement path.
-                        # Complex and CJK source runs remain selectable but are not declared native.
-                        editable = bool(text.strip()) and all(ord(char) < 128 for char in text)
-                        if not editable:
-                            reason = "This run requires a native font/content-stream engine."
+                        edit_modes: list[str] = []
+                        reason = native_check.get("message")
+                        if native_check.get("supported"):
+                            edit_modes.append("native-content-stream")
+                        visual_reason = _visual_replacement_block_reason(span.get("bbox"), visual_blockers, visual_inspect_error, other_text_boxes)
+                        is_ascii = bool(text.strip()) and all(32 <= ord(char) <= 126 for char in text)
+                        if not native_check.get("supported"):
+                            unsafe_document = native_check.get("code") in {"signed_pdf_unsupported", "encrypted_pdf_unsupported"}
+                            if is_ascii and visual_reason is None and not unsafe_document:
+                                edit_modes.append("fixed-line")
+                                reason = None
+                            elif unsafe_document:
+                                reason = native_check.get("message")
+                            elif not is_ascii:
+                                reason = "Visual replacement currently requires printable ASCII text."
+                            else:
+                                reason = visual_reason or reason
+                        editable = bool(edit_modes)
                         runs.append({
                             "id": run_id,
                             "pageNum": page_num,
@@ -770,6 +873,8 @@ def extract_text_layout(
                             "pdfY": rect.y0,
                             "pdfW": rect.width,
                             "pdfH": rect.height,
+                            "editModes": edit_modes,
+                            "editReason": None if editable else reason,
                             "editable": editable,
                             "reason": reason,
                         })
@@ -793,7 +898,7 @@ def extract_text_layout(
             "pageCount": document.page_count,
             "pages": pages,
             "capabilities": {
-                "nativeContentStream": False,
+                "nativeContentStream": native_text_engine_available(),
                 "fixedLineVisualReplacement": True,
             },
         }
@@ -813,58 +918,76 @@ def apply_text_edit_job(document_id: str, payload: dict[str, Any], base_url: str
     if len(operations) != 1:
         raise HTTPException(status_code=422, detail={"code": "unsupported_operation_count", "message": "One text run can be edited per request."})
     operation = operations[0]
-    if operation.get("op") != "replace" or operation.get("mode", "fixed-line") != "fixed-line":
-        raise HTTPException(status_code=422, detail={"code": "unsupported_text_operation", "message": "Only fixed-line run replacement is supported."})
+    mode = str(operation.get("mode") or "fixed-line")
+    if operation.get("op") != "replace" or mode not in {"fixed-line", "native-content-stream"}:
+        raise HTTPException(status_code=422, detail={"code": "unsupported_text_operation", "message": "The requested text replacement mode is not supported."})
     layout = extract_text_layout(document_id)
     run = next((run for page in layout["pages"] for block in page["blocks"] for line in block["lines"] for run in line["runs"] if run["id"] == operation.get("spanId")), None)
     if not run or run["text"] != operation.get("expectedText"):
         raise HTTPException(status_code=409, detail={"code": "stale_text_span", "message": "The selected source text changed. Reload the text layout."})
     if operation.get("expectedTextHash") and operation["expectedTextHash"] != run["textHash"]:
         raise HTTPException(status_code=409, detail={"code": "stale_text_hash", "message": "The selected source text changed. Reload the text layout."})
-    if not run["editable"]:
-        raise HTTPException(status_code=422, detail={"code": "native_text_edit_unsupported", "message": run.get("reason") or "This source text cannot be edited by the configured engine."})
+    if mode not in (run.get("editModes") or []):
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "text_edit_mode_unsupported",
+                "message": run.get("editReason") or "The selected text does not support the requested edit mode.",
+                "mode": mode,
+            },
+        )
     replacement = str(operation.get("replacementText") or "")
     if not replacement or "\n" in replacement or "\r" in replacement:
         raise HTTPException(status_code=422, detail={"code": "fixed_line_text_required", "message": "Replacement text must be non-empty and stay on one line."})
 
     page_num = int(run["pageNum"])
-    try:
-        with fitz.open(stream=source_bytes, filetype="pdf") as document:
-            signature_type = getattr(fitz, "PDF_WIDGET_TYPE_SIGNATURE", None)
-            if signature_type is not None:
-                for source_page in document:
-                    if any(
-                        widget.field_type == signature_type and widget.field_value
-                        for widget in (source_page.widgets() or [])
-                    ):
-                        raise HTTPException(
-                            status_code=422,
-                            detail={"code": "signed_pdf_unsupported", "message": "Text replacement is disabled for digitally signed PDFs because any modification invalidates the signature."},
-                        )
-            page = document.load_page(page_num - 1)
-            page_rect = get_edit_rect(run, page)
-            if page_rect is None or page_rect.is_empty:
-                raise HTTPException(status_code=422, detail="Invalid text geometry")
-            page.add_redact_annot(page_rect, fill=(1, 1, 1), cross_out=False)
-            page.apply_redactions(images=0, graphics=0, text=0)
-            width = fitz.get_text_length(replacement, fontname="helv", fontsize=max(float(run.get("fontSize") or 12), 1))
-            if width > page_rect.width * 1.04:
-                raise HTTPException(status_code=422, detail={"code": "replacement_overflow", "message": "Replacement does not fit the original text run. Shorten the text."})
-            # This is deliberately reported as visual replacement. The current
-            # open-source engine does not rewrite the original text operators.
-            page.insert_text(
-                (page_rect.x0, page_rect.y1 - max(float(run.get("fontSize") or 12) * 0.28, 1)),
-                replacement,
-                fontsize=max(float(run.get("fontSize") or 12), 1),
-                color=parse_hex_color(run.get("color")),
-                overlay=True,
-                **get_font_options(replacement),
-            )
-            result_bytes = document.tobytes(garbage=4, deflate=True)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=422, detail={"code": "text_edit_failed", "message": f"Text replacement failed: {exc}"}) from exc
+    if mode == "native-content-stream":
+        try:
+            result_bytes = replace_native_text_run(source_bytes, page_num, run["text"], replacement)
+        except NativeTextEditRejected as exc:
+            raise HTTPException(status_code=422, detail={"code": exc.code, "message": exc.message}) from exc
+        engine_name = "pikepdf-qpdf-content-stream"
+        result_mode = mode
+        warnings: list[str] = []
+    else:
+        try:
+            with fitz.open(stream=source_bytes, filetype="pdf") as document:
+                signature_type = getattr(fitz, "PDF_WIDGET_TYPE_SIGNATURE", None)
+                if signature_type is not None:
+                    for source_page in document:
+                        if any(
+                            widget.field_type == signature_type and widget.field_value
+                            for widget in (source_page.widgets() or [])
+                        ):
+                            raise HTTPException(
+                                status_code=422,
+                                detail={"code": "signed_pdf_unsupported", "message": "Text replacement is disabled for digitally signed PDFs because any modification invalidates the signature."},
+                            )
+                page = document.load_page(page_num - 1)
+                page_rect = get_edit_rect(run, page)
+                if page_rect is None or page_rect.is_empty:
+                    raise HTTPException(status_code=422, detail="Invalid text geometry")
+                width = fitz.get_text_length(replacement, fontname="helv", fontsize=max(float(run.get("fontSize") or 12), 1))
+                if width > page_rect.width * 1.04:
+                    raise HTTPException(status_code=422, detail={"code": "replacement_overflow", "message": "Replacement does not fit the original text run. Shorten the text."})
+                page.add_redact_annot(page_rect, fill=(1, 1, 1), cross_out=False)
+                page.apply_redactions(images=0, graphics=0, text=0)
+                page.insert_text(
+                    (page_rect.x0, page_rect.y1 - max(float(run.get("fontSize") or 12) * 0.28, 1)),
+                    replacement,
+                    fontsize=max(float(run.get("fontSize") or 12), 1),
+                    color=parse_hex_color(run.get("color")),
+                    overlay=True,
+                    **get_font_options(replacement),
+                )
+                result_bytes = document.tobytes(garbage=4, deflate=True)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail={"code": "text_edit_failed", "message": f"Text replacement failed: {exc}"}) from exc
+        engine_name = "pymupdf-redaction-and-redraw"
+        result_mode = "fixed-line-visual-replacement"
+        warnings = ["The original text operator was not rewritten; this is a visual replacement."]
 
     result_id = uuid.uuid4().hex
     stored = get_storage().put(document_key(result_id), result_bytes, content_type="application/pdf")
@@ -885,14 +1008,11 @@ def apply_text_edit_job(document_id: str, payload: dict[str, Any], base_url: str
     }
     write_json(metadata_key(result_id), result_metadata)
     return {
-        "engine": "pymupdf-redaction-and-redraw",
-        "mode": "fixed-line-visual-replacement",
+        "engine": engine_name,
+        "mode": result_mode,
         "applied": [{"operationId": operation.get("operationId"), "spanId": run["id"]}],
         "rejected": [],
-        "warnings": [
-            "The original text operator was not rewritten; this is a visual replacement.",
-            "The white redaction area may cover artwork or a non-white page background.",
-        ],
+        "warnings": warnings,
         "resultDocumentId": result_id,
         "document": result_metadata,
         "readUrl": result_metadata["readUrl"],
@@ -1570,7 +1690,7 @@ def create_queued_job(request: Request, document_id: str, kind: str, payload: di
                     except HTTPException:
                         pass
                     else:
-                        previous.update(status="succeeded", completedAt=now_iso(), error=None, retryable=None)
+                        previous.update(status="succeeded", completedAt=now_iso(), error=None, errorCode=None, retryable=None)
                         write_json(key, previous)
                         return previous
                 previous.update(
@@ -1579,6 +1699,7 @@ def create_queued_job(request: Request, document_id: str, kind: str, payload: di
                     startedAt=None,
                     completedAt=None,
                     error=None,
+                    errorCode=None,
                     heartbeatAt=None,
                     retryable=None,
                     stale=None,
@@ -1611,6 +1732,7 @@ def create_queued_job(request: Request, document_id: str, kind: str, payload: di
                 "startedAt": None,
                 "completedAt": None,
                 "error": None,
+                "errorCode": None,
                 "payload": payload,
                 "sourceRevision": source_revision,
                 "draftRevision": draft_revision,
@@ -1848,12 +1970,19 @@ def run_queued_job(job_id: str, base_url: str, delivery_token: str | None = None
                 "completedAt": now_iso(),
                 "heartbeatAt": now_iso(),
                 "error": None,
+                "errorCode": None,
             },
         )
     except Exception as exc:  # Persist worker failures for the polling client.
         try:
             job = read_json(job_key(job_id))
             detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+            error_code = exc.code if isinstance(exc, NativeTextEditRejected) else None
+            if isinstance(exc, NativeTextEditRejected):
+                detail = exc.message
+            elif isinstance(exc, HTTPException) and isinstance(exc.detail, dict):
+                error_code = str(exc.detail.get("code") or "") or None
+                detail = exc.detail.get("message") or exc.detail
             # Keep OCR failures actionable for clients. Missing engine or
             # unsupported engine configuration is a permanent capability
             # failure; process errors and timeouts can be retried with the
@@ -1863,6 +1992,8 @@ def run_queued_job(job_id: str, base_url: str, delivery_token: str | None = None
                 retryable = False
             elif isinstance(exc, OCRExecutionError):
                 retryable = True
+            elif isinstance(exc, NativeTextEditRejected):
+                retryable = False
             lease_token = locals().get("lease_token")
             if lease_token:
                 _write_job_if_lease(
@@ -1872,6 +2003,7 @@ def run_queued_job(job_id: str, base_url: str, delivery_token: str | None = None
                         "status": "failed",
                         "completedAt": now_iso(),
                         "error": str(detail),
+                        "errorCode": error_code,
                         "retryable": retryable,
                     },
                 )
@@ -1880,6 +2012,7 @@ def run_queued_job(job_id: str, base_url: str, delivery_token: str | None = None
                     status="failed",
                     completedAt=now_iso(),
                     error=str(detail),
+                    errorCode=error_code,
                     retryable=retryable,
                 )
                 write_json(job_key(job_id), job)

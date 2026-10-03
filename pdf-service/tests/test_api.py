@@ -5,6 +5,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import fitz
+import io
+import pikepdf
 import pytest
 from fastapi.testclient import TestClient
 
@@ -50,6 +52,43 @@ def make_pdf_bytes(text="Hello") -> bytes:
     return pdf_bytes
 
 
+def make_native_text_pdf_bytes(text="Hello") -> bytes:
+    document = fitz.open()
+    page = document.new_page(width=300, height=200)
+    page.insert_text((36, 60), text, fontname="helv", fontsize=12)
+    source = document.tobytes()
+    document.close()
+
+    pdf = pikepdf.Pdf.open(io.BytesIO(source))
+    page = pdf.pages[0]
+    contents = page.obj["/Contents"]
+    stream = contents[0] if isinstance(contents, pikepdf.Array) else contents
+    instructions = pikepdf.parse_content_stream(stream)
+    for index, (operands, operator) in enumerate(instructions):
+        if str(operator) == "TJ":
+            encoded = b"".join(bytes(part) for part in operands[0] if isinstance(part, pikepdf.String))
+            assert encoded.decode("ascii") == text
+            instructions[index] = ([pikepdf.String(encoded)], pikepdf.Operator("Tj"))
+            break
+    else:
+        raise AssertionError("Expected a simple TJ text instruction")
+    stream.write(pikepdf.unparse_content_stream(instructions))
+    output = io.BytesIO()
+    pdf.save(output)
+    pdf.close()
+    return output.getvalue()
+
+
+def make_artwork_text_pdf_bytes() -> bytes:
+    document = fitz.open()
+    page = document.new_page(width=300, height=200)
+    page.draw_rect(fitz.Rect(32, 42, 100, 64), color=(1, 0, 0), fill=(1, 0, 0))
+    page.insert_text((36, 60), "Hello", fontname="helv", fontsize=12)
+    output = document.tobytes()
+    document.close()
+    return output
+
+
 def make_pdf_with_text_widget() -> bytes:
     document = fitz.open()
     page = document.new_page(width=300, height=200)
@@ -64,11 +103,12 @@ def make_pdf_with_text_widget() -> bytes:
     return pdf_bytes
 
 
-def upload_valid_pdf(client, file_name="sample.pdf"):
+def upload_valid_pdf(client, file_name="sample.pdf", pdf_bytes=None):
+    pdf_bytes = pdf_bytes or make_pdf_bytes()
     response = client.post(
         "/documents",
         data={"fileName": file_name},
-        files={"file": (file_name, make_pdf_bytes(), "application/pdf")},
+        files={"file": (file_name, pdf_bytes, "application/pdf")},
     )
     assert response.status_code == 200
     return response.json()
@@ -112,9 +152,9 @@ def test_health(client):
     assert body["capabilities"]["upload"] is True
     assert "ocr" in body["capabilities"]
     assert body["capabilities"]["textExtraction"] is True
-    assert body["capabilities"]["textReplacement"] is False
+    assert body["capabilities"]["textReplacement"] is True
     assert body["capabilities"]["textLayout"] is True
-    assert body["capabilities"]["nativeContentStream"] is False
+    assert body["capabilities"]["nativeContentStream"] is True
     assert body["capabilities"]["fixedLineVisualReplacement"] is True
 
 
@@ -269,6 +309,72 @@ def test_text_layout_is_versioned_and_text_edit_job_returns_result_document(clie
     result_text = " ".join(span["text"] for page in result.json()["pages"] for span in page["spans"])
     assert "Hi" in result_text
     assert "Hello" not in result_text
+
+
+def test_native_text_edit_job_rewrites_simple_text_operator(client):
+    uploaded = upload_valid_pdf(client, pdf_bytes=make_native_text_pdf_bytes())
+    document_id = uploaded["documentId"]
+    layout = client.get(f"/documents/{document_id}/text-layout?mode=chars").json()
+    run = layout["pages"][0]["blocks"][0]["lines"][0]["runs"][0]
+    assert run["text"] == "Hello"
+    assert "native-content-stream" in run["editModes"]
+    assert layout["capabilities"]["nativeContentStream"] is True
+
+    response = client.post(
+        f"/documents/{document_id}/text-edits",
+        json={
+            "sourceRevision": uploaded["revision"],
+            "contentVersion": layout["contentVersion"],
+            "layoutVersion": layout["layoutVersion"],
+            "requestId": "native-replace-hello",
+            "operations": [{
+                "operationId": "native-op-1",
+                "op": "replace",
+                "spanId": run["id"],
+                "expectedText": run["text"],
+                "expectedTextHash": run["textHash"],
+                "replacementText": "Hi",
+                "mode": "native-content-stream",
+            }],
+        },
+    )
+    assert response.status_code == 200
+    job = wait_for_job(client, response)
+    assert job["status"] == "succeeded", job.get("error") or job
+    assert job["engine"] == "pikepdf-qpdf-content-stream"
+    assert job["mode"] == "native-content-stream"
+    result_text = client.get(f"/documents/{job['resultDocumentId']}/text").json()
+    assert result_text["pages"][0]["spans"][0]["text"] == "Hi"
+    source_text = client.get(f"/documents/{document_id}/text").json()
+    assert source_text["pages"][0]["spans"][0]["text"] == "Hello"
+
+
+def test_visual_text_edit_is_blocked_when_artwork_overlaps(client):
+    uploaded = upload_valid_pdf(client, pdf_bytes=make_artwork_text_pdf_bytes())
+    layout = client.get(f"/documents/{uploaded['documentId']}/text-layout").json()
+    run = layout["pages"][0]["blocks"][0]["lines"][0]["runs"][0]
+    assert run["editModes"] == []
+    assert "artwork overlaps" in run["editReason"]
+
+    response = client.post(
+        f"/documents/{uploaded['documentId']}/text-edits",
+        json={
+            "sourceRevision": uploaded["revision"],
+            "contentVersion": layout["contentVersion"],
+            "layoutVersion": layout["layoutVersion"],
+            "requestId": "reject-artwork-overlap",
+            "operations": [{
+                "spanId": run["id"],
+                "expectedText": run["text"],
+                "replacementText": "Hi",
+                "mode": "fixed-line",
+            }],
+        },
+    )
+    assert response.status_code == 200
+    job = wait_for_job(client, response)
+    assert job["status"] == "failed"
+    assert job["errorCode"] == "text_edit_mode_unsupported"
 
 
 def test_text_edit_rejects_stale_content_version(client):

@@ -40,7 +40,9 @@ const pageRenderStates = new Map();
 const textLayoutCache = new Map();
 const nativeTextEditState = {
   selectedRun: null,
+  selectedMode: null,
   pending: false,
+  resolving: false,
   editingElement: null,
   originalText: null
 };
@@ -590,6 +592,7 @@ const renderPageIntoWrapper = async (pageNum, sessionId = renderSessionId) => {
     if (sessionId !== renderSessionId) return;
 
     const viewport = page.getViewport({ scale: 1.5 });
+    wrapper.__pdfViewport = viewport;
     const canvas = document.createElement('canvas');
     const context = canvas.getContext('2d');
     canvas.height = viewport.height;
@@ -2206,6 +2209,19 @@ const flattenTextLayoutRuns = (layout) => (layout?.pages || []).flatMap(page =>
 
 const normalizedText = (value) => String(value || '').replace(/\s+/g, ' ').trim();
 
+const getRunMatchDistance = (run, target, textLayer, viewport) => {
+  if (!viewport || !Number.isFinite(run.pdfX) || !Number.isFinite(run.pdfY)) return Infinity;
+  const layerRect = textLayer.getBoundingClientRect();
+  const targetRect = target.getBoundingClientRect();
+  const [x0, y0] = viewport.convertToViewportPoint(run.pdfX, run.pdfY + run.pdfH);
+  const [x1, y1] = viewport.convertToViewportPoint(run.pdfX + run.pdfW, run.pdfY);
+  const runCenterX = layerRect.left + (x0 + x1) / 2;
+  const runCenterY = layerRect.top + (y0 + y1) / 2;
+  const targetCenterX = targetRect.left + targetRect.width / 2;
+  const targetCenterY = targetRect.top + targetRect.height / 2;
+  return Math.hypot(runCenterX - targetCenterX, runCenterY - targetCenterY);
+};
+
 const getTextLayoutForTab = async (tab, pageNum) => {
   const cacheKey = `${tab.documentId}:${tab.contentVersion || tab.bytesId || ''}:${pageNum}`;
   if (!textLayoutCache.has(cacheKey)) {
@@ -2217,12 +2233,18 @@ const getTextLayoutForTab = async (tab, pageNum) => {
 
 const finishNativeTextInlineEdit = async (element, commit) => {
   const run = nativeTextEditState.selectedRun;
+  const mode = nativeTextEditState.selectedMode;
   const originalText = nativeTextEditState.originalText;
+  if (!run || nativeTextEditState.editingElement !== element) return;
   nativeTextEditState.selectedRun = null;
+  nativeTextEditState.selectedMode = null;
   nativeTextEditState.editingElement = null;
   nativeTextEditState.originalText = null;
+  nativeTextEditState.resolving = false;
   element.contentEditable = 'false';
   element.classList.remove('text-run-editing');
+  element.onkeydown = null;
+  element.onblur = null;
   if (!commit || !run) {
     element.textContent = originalText;
     return;
@@ -2246,7 +2268,7 @@ const finishNativeTextInlineEdit = async (element, commit) => {
     await ensureBackendDocument(tab);
     await assertBackendCapability({
       document: tab,
-      capability: 'fixedLineVisualReplacement',
+      capability: mode === 'native-content-stream' ? 'nativeContentStream' : 'fixedLineVisualReplacement',
       label: '受限文字替换'
     });
     const cacheKey = `${tab.documentId}:${tab.contentVersion || tab.bytesId || ''}:${run.pageNum}`;
@@ -2263,7 +2285,7 @@ const finishNativeTextInlineEdit = async (element, commit) => {
         expectedText: run.text,
         expectedTextHash: run.textHash,
         replacementText,
-        mode: 'fixed-line'
+        mode
       }]
     });
     const completed = accepted?.jobId ? await waitForJob(accepted.jobId) : accepted;
@@ -2280,7 +2302,8 @@ const finishNativeTextInlineEdit = async (element, commit) => {
     await renderPdfFromBytes(resultBytes, tab.bytesId);
     if (window.saveHistoryState) window.saveHistoryState('Replace PDF text');
     const warning = (completed.warnings || []).join(' ');
-    if (window.showToast) window.showToast(`文字已替换。当前为固定行宽视觉重绘，尚非原内容流原位编辑。${warning}`, 7000);
+    const modeLabel = mode === 'native-content-stream' ? '原生内容流编辑' : '固定行宽视觉重绘';
+    if (window.showToast) window.showToast(`文字已替换。实际模式：${modeLabel}。${mode === 'fixed-line' ? '该模式不会原位改写 PDF 内容流。' : ''}${warning}`, 7000);
   } catch (error) {
     element.textContent = originalText;
     console.error('[Text edit] Replacement failed:', error);
@@ -2292,7 +2315,7 @@ const finishNativeTextInlineEdit = async (element, commit) => {
 };
 
 function handleNativeTextDoubleClick(event) {
-  if (!window.nativeTextEditEnabled || nativeTextEditState.pending) return;
+  if (!window.nativeTextEditEnabled || nativeTextEditState.pending || nativeTextEditState.resolving || nativeTextEditState.selectedRun) return;
   const target = event.target.closest('span');
   if (!target || target.isContentEditable) return;
   const pageWrapper = target.closest('.page-wrapper');
@@ -2301,28 +2324,40 @@ function handleNativeTextDoubleClick(event) {
   if (!tab || !pageNum) return;
   event.preventDefault();
   event.stopPropagation();
+  nativeTextEditState.resolving = true;
 
   void (async () => {
     try {
       await assertBackendReady();
       await ensureBackendDocument(tab);
-      await assertBackendCapability({
-        document: tab,
-        capability: 'fixedLineVisualReplacement',
-        label: '受限文字替换'
-      });
       const layout = await getTextLayoutForTab(tab, pageNum);
       const targetText = normalizedText(target.textContent);
       const runs = flattenTextLayoutRuns(layout);
       const exact = runs.filter(run => normalizedText(run.text) === targetText);
-      if (exact.length !== 1) {
-        throw new Error('无法唯一定位该文本片段。请尝试选择完整的一行文本。');
+      if (!exact.length) {
+        throw new Error('无法将此 PDF 文字与可编辑文本片段对应。请尝试双击完整的一行文本。');
       }
-      const run = exact[0];
-      if (!run.editable) throw new Error(run.reason || '该字体或文本结构暂不支持替换。');
+      const viewport = pageWrapper.__pdfViewport;
+      const ranked = exact
+        .map(run => ({ run, distance: getRunMatchDistance(run, target, target.closest('.text-layer'), viewport) }))
+        .sort((a, b) => a.distance - b.distance);
+      if (!Number.isFinite(ranked[0]?.distance) || (ranked[1] && ranked[1].distance - ranked[0].distance < 2)) {
+        throw new Error('无法可靠定位这段重复文字。请尝试选择更完整、且只出现一次的文本行。');
+      }
+      const run = ranked[0].run;
+      const editModes = Array.isArray(run.editModes) ? run.editModes : [];
+      if (!editModes.length) {
+        throw new Error(run.editReason || run.reason || '后端判定此段文本暂不支持编辑。');
+      }
+      const mode = editModes.includes('native-content-stream')
+        ? 'native-content-stream'
+        : editModes.includes('fixed-line') ? 'fixed-line' : null;
+      if (!mode) throw new Error(run.editReason || `后端返回了暂不支持的编辑模式：${editModes.join(', ')}`);
       nativeTextEditState.selectedRun = run;
+      nativeTextEditState.selectedMode = mode;
       nativeTextEditState.editingElement = target;
       nativeTextEditState.originalText = target.textContent;
+      nativeTextEditState.resolving = false;
       target.contentEditable = 'true';
       target.spellcheck = false;
       target.classList.add('text-run-editing');
@@ -2345,6 +2380,7 @@ function handleNativeTextDoubleClick(event) {
         if (nativeTextEditState.selectedRun === run) void finishNativeTextInlineEdit(target, true);
       };
     } catch (error) {
+      nativeTextEditState.resolving = false;
       console.error('[Text edit] Could not start source text editing:', error);
       if (window.showToast) window.showToast(error.message || '无法开始编辑该文本。', 5000);
     }
@@ -2359,7 +2395,7 @@ export const toggleNativeTextEdit = (e) => {
     layer.classList.toggle('native-text-edit', window.nativeTextEditEnabled);
   });
   if (window.nativeTextEditEnabled) {
-    if (window.showToast) window.showToast('双击文本可进行受限替换；仅支持简单 ASCII 单行内容。复杂字体暂不支持。', 6000);
+    if (window.showToast) window.showToast('受限原文替换已开启。双击文本后由后端检查该段支持的编辑模式；按 Enter 提交，Esc 取消。实际模式和支持范围会随文本而异。', 7000);
   }
 };
 

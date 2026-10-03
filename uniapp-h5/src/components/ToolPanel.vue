@@ -44,7 +44,8 @@
 
         <!-- Edit Panel -->
         <div id="panel-edit" class="tool-panel glass" :class="{ active: activePanel === 'edit', 'slide-left': getDirection('edit') === 'left', 'slide-right': getDirection('edit') === 'right' }">
-          <button id="btn-native-text-edit" @click="toggleNativeTextEdit"><span class="icon">T</span>原文替换（受限）</button>
+          <button id="btn-native-text-edit" :class="{ active: nativeTextEditEnabled }" :aria-pressed="nativeTextEditEnabled" title="双击文本，后端会按该段内容判断可用编辑模式" @click="onToggleNativeTextEdit"><span class="icon">T</span>{{ nativeTextEditEnabled ? '退出原文替换' : '原文替换（受限）' }}</button>
+          <p class="text-edit-capability" role="note">双击原文后由后端逐段检查能力。固定行宽模式是视觉替换，不改写原内容流；原生模式仅在后端白名单和能力均启用时可用。CJK、复杂字体或无法可靠定位的文本可能被拒绝。</p>
           <button id="btn-edit-area" @click="toggleEditArea"><span class="icon">🖍️</span>添加/遮盖文本</button>
           <button id="btn-edit-copy" @click="editCopy"><span class="icon">📄</span>复制</button>
           <button id="btn-edit-cut" @click="editCut"><span class="icon">✂️</span>剪切</button>
@@ -85,6 +86,12 @@ import {
 const panels = ['annotate', 'pages', 'form', 'edit', 'ocr'];
 const activePanel = ref('annotate');
 const previousPanelIndex = ref(0);
+const nativeTextEditEnabled = ref(false);
+
+const onToggleNativeTextEdit = (event) => {
+  toggleNativeTextEdit(event);
+  nativeTextEditEnabled.value = window.nativeTextEditEnabled === true;
+};
 
 const switchMenu = (panelName) => {
   previousPanelIndex.value = panels.indexOf(activePanel.value);
@@ -109,7 +116,10 @@ const switchMenu = (panelName) => {
   if (panelName !== 'edit') {
     // Clean up edit area toggle
     document.getElementById('btn-edit-area')?.classList.remove('active');
-    if (window.nativeTextEditEnabled) toggleNativeTextEdit();
+    if (window.nativeTextEditEnabled) {
+      toggleNativeTextEdit();
+      nativeTextEditEnabled.value = false;
+    }
   }
   
   if (panelName !== 'ocr') {
@@ -205,6 +215,15 @@ const getDirection = (panelName) => {
 .tool-panel button { background: transparent; border: none; color: #1d1d1f; display: flex; flex-direction: column; align-items: center; gap: 6px; font-size: 12px; font-weight: 500; cursor: pointer; padding: 8px 12px; border-radius: 12px; transition: all 0.2s; pointer-events: auto; }
 .tool-panel button.active { background: rgba(0, 122, 255, 0.1); color: #007aff; }
 .tool-panel button .icon { font-size: 22px; }
+.text-edit-capability {
+  flex-basis: 100%;
+  max-width: 460px;
+  margin: 0;
+  color: #59636e;
+  font-size: 12px;
+  line-height: 1.45;
+  text-align: center;
+}
 .annot-options { display: none; width: 100%; justify-content: center; gap: 16px; margin-top: 12px; padding-top: 12px; border-top: 1px solid rgba(0,0,0,0.05); position: relative; z-index: 100; pointer-events: auto; flex-wrap: wrap; }
 .annot-options.active { display: flex; }
 .color-picker { width: 24px; height: 24px; border-radius: 50%; border: 2px solid transparent; cursor: pointer; transition: transform 0.2s; z-index: 100; pointer-events: auto; }
@@ -228,6 +247,9 @@ const getDirection = (panelName) => {
   }
   .tool-panel button .icon {
     font-size: 20px;
+  }
+  .text-edit-capability {
+    font-size: 11px;
   }
   .annot-options {
     gap: 12px;
