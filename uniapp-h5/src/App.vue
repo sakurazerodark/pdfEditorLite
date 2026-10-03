@@ -286,6 +286,20 @@ body {
 .text-layer.can-select {
   pointer-events: auto;
 }
+.text-layer.native-text-edit {
+  pointer-events: auto;
+}
+.text-layer.native-text-edit span {
+  pointer-events: auto;
+}
+.text-layer .text-run-editing {
+  color: #111 !important;
+  background: rgba(255, 255, 255, 0.96);
+  outline: 2px solid #16835d;
+  min-width: 1ch;
+  white-space: pre;
+  cursor: text;
+}
 .text-layer span {
   position: absolute;
   white-space: pre;

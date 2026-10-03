@@ -113,6 +113,9 @@ def test_health(client):
     assert "ocr" in body["capabilities"]
     assert body["capabilities"]["textExtraction"] is True
     assert body["capabilities"]["textReplacement"] is False
+    assert body["capabilities"]["textLayout"] is True
+    assert body["capabilities"]["nativeContentStream"] is False
+    assert body["capabilities"]["fixedLineVisualReplacement"] is True
 
 
 def test_health_reports_ocr_scopes_for_selected_engine(client, monkeypatch):
@@ -140,6 +143,8 @@ def test_openapi_exposes_frontend_contract(client):
     assert schema["paths"]["/documents/{document_id}/draft"]["post"]["requestBody"]["content"]["application/json"]["schema"]["$ref"].endswith("/DraftPayload")
     assert schema["paths"]["/documents/{document_id}/drafts"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith("/DraftListResponse")
     assert schema["paths"]["/documents/{document_id}/text"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith("/TextExtractionResponse")
+    assert schema["paths"]["/documents/{document_id}/text-layout"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith("/TextLayoutResponse")
+    assert schema["paths"]["/documents/{document_id}/text-edits"]["post"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith("/JobResponse")
     file_response = schema["paths"]["/documents/{document_id}/file"]["get"]["responses"]["200"]
     assert file_response["content"]["application/pdf"]["schema"]["type"] == "string"
     assert file_response["content"]["application/pdf"]["schema"]["format"] == "binary"
@@ -158,6 +163,11 @@ def test_openapi_exposes_frontend_contract(client):
         "heartbeatAt",
         "retryable",
         "stale",
+        "engine",
+        "mode",
+        "applied",
+        "rejected",
+        "warnings",
     ):
         assert field in job_properties
     # Lease and delivery generations are durable worker coordination details,
@@ -213,6 +223,72 @@ def test_text_extraction_returns_source_spans_in_pdf_coordinates(client):
 
     missing_page = client.get(f"/documents/{document_id}/text?page=2")
     assert missing_page.status_code == 404
+
+
+def test_text_layout_is_versioned_and_text_edit_job_returns_result_document(client):
+    uploaded = upload_valid_pdf(client)
+    document_id = uploaded["documentId"]
+    layout_response = client.get(f"/documents/{document_id}/text-layout?mode=chars")
+    assert layout_response.status_code == 200
+    layout = layout_response.json()
+    run = layout["pages"][0]["blocks"][0]["lines"][0]["runs"][0]
+    assert layout["contentVersion"] == uploaded["contentVersion"]
+    assert layout["layoutVersion"] == "text-layout-v1"
+    assert run["text"] == "Hello"
+    assert run["editable"] is True
+    assert run["chars"]
+    repeated = client.get(f"/documents/{document_id}/text-layout?page=1").json()
+    assert repeated["pages"][0]["blocks"][0]["lines"][0]["runs"][0]["id"] == run["id"]
+
+    job_response = client.post(
+        f"/documents/{document_id}/text-edits",
+        json={
+            "sourceRevision": uploaded["revision"],
+            "contentVersion": layout["contentVersion"],
+            "layoutVersion": layout["layoutVersion"],
+            "requestId": "replace-hello-once",
+            "operations": [{
+                "operationId": "op-1",
+                "op": "replace",
+                "spanId": run["id"],
+                "expectedText": run["text"],
+                "expectedTextHash": run["textHash"],
+                "replacementText": "Hi",
+                "mode": "fixed-line",
+            }],
+        },
+    )
+    assert job_response.status_code == 200
+    job = wait_for_job(client, job_response)
+    assert job["status"] == "succeeded", job.get("error") or job
+    assert job["mode"] == "fixed-line-visual-replacement"
+    assert job["engine"] == "pymupdf-redaction-and-redraw"
+    assert job["resultDocumentId"]
+    result = client.get(f"/documents/{job['resultDocumentId']}/text")
+    assert result.status_code == 200
+    result_text = " ".join(span["text"] for page in result.json()["pages"] for span in page["spans"])
+    assert "Hi" in result_text
+    assert "Hello" not in result_text
+
+
+def test_text_edit_rejects_stale_content_version(client):
+    uploaded = upload_valid_pdf(client)
+    response = client.post(
+        f"/documents/{uploaded['documentId']}/text-edits",
+        json={
+            "sourceRevision": uploaded["revision"],
+            "contentVersion": "stale",
+            "layoutVersion": "text-layout-v1",
+            "requestId": "replace-stale",
+            "operations": [{
+                "spanId": "unknown",
+                "expectedText": "Hello",
+                "replacementText": "Hi",
+            }],
+        },
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "stale_content_version"
 
 
 def test_missing_draft_returns_404(client):

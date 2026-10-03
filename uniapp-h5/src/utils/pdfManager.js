@@ -19,10 +19,12 @@ import {
   getDocumentDownload,
   getDocumentId,
   getDocumentRevision,
+  getDocumentTextLayout,
   getDownloadUrl,
   getReadableUrl,
   uploadDocument,
-  waitForJob
+  waitForJob,
+  submitDocumentTextEdits
 } from './backendApi.js';
 
 // 使用可靠的 CDN 加载 worker，避免本地路径和构建工具（Vite/Webpack）的解析兼容问题
@@ -33,6 +35,15 @@ let pageObserver = null;
 let pageVirtualObserver = null;
 let renderSessionId = 0;
 const pageRenderStates = new Map();
+// Text layout snapshots are keyed by backend document revision. They stay
+// outside Vue state because they can be large and are only a render cache.
+const textLayoutCache = new Map();
+const nativeTextEditState = {
+  selectedRun: null,
+  pending: false,
+  editingElement: null,
+  originalText: null
+};
 
 const cloneJson = (value) => JSON.parse(JSON.stringify(value || []));
 
@@ -647,12 +658,15 @@ const renderPageIntoWrapper = async (pageNum, sessionId = renderSessionId) => {
 
     try {
       const textContent = await page.getTextContent();
+      const textDivs = [];
       pdfjsLib.renderTextLayer({
         textContentSource: textContent,
         container: textLayerDiv,
         viewport,
-        textDivs: []
+        textDivs
       });
+      if (window.nativeTextEditEnabled) textLayerDiv.classList.add('native-text-edit');
+      textLayerDiv.addEventListener('dblclick', handleNativeTextDoubleClick);
     } catch (e) {
       console.error('TextLayer render failed:', e);
     }
@@ -2181,6 +2195,171 @@ export const confirmSplitPage = async () => {
     if (window.showToast) window.showToast(`拆分页面失败: ${err.message}`);
   } finally {
     if (loadingEl) loadingEl.style.display = 'none';
+  }
+};
+
+const flattenTextLayoutRuns = (layout) => (layout?.pages || []).flatMap(page =>
+  (page.blocks || []).flatMap(block =>
+    (block.lines || []).flatMap(line => line.runs || [])
+  )
+);
+
+const normalizedText = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+
+const getTextLayoutForTab = async (tab, pageNum) => {
+  const cacheKey = `${tab.documentId}:${tab.contentVersion || tab.bytesId || ''}:${pageNum}`;
+  if (!textLayoutCache.has(cacheKey)) {
+    const layout = await getDocumentTextLayout(tab.documentId, pageNum, { mode: 'chars' });
+    textLayoutCache.set(cacheKey, layout);
+  }
+  return textLayoutCache.get(cacheKey);
+};
+
+const finishNativeTextInlineEdit = async (element, commit) => {
+  const run = nativeTextEditState.selectedRun;
+  const originalText = nativeTextEditState.originalText;
+  nativeTextEditState.selectedRun = null;
+  nativeTextEditState.editingElement = null;
+  nativeTextEditState.originalText = null;
+  element.contentEditable = 'false';
+  element.classList.remove('text-run-editing');
+  if (!commit || !run) {
+    element.textContent = originalText;
+    return;
+  }
+
+  const replacementText = element.textContent || '';
+  if (!replacementText.trim() || replacementText === run.text) {
+    element.textContent = originalText;
+    return;
+  }
+  const tab = pdfState.tabs.find(item => item.id === pdfState.activeTabId);
+  if (!tab) return;
+  nativeTextEditState.pending = true;
+  const loading = document.getElementById('loading');
+  if (loading) {
+    loading.innerText = '姝ｅ湪鏇挎崲 PDF 鏂囨湰...';
+    loading.style.display = 'block';
+  }
+  try {
+    await assertBackendReady();
+    await ensureBackendDocument(tab);
+    await assertBackendCapability({
+      document: tab,
+      capability: 'fixedLineVisualReplacement',
+      label: '受限文字替换'
+    });
+    const cacheKey = `${tab.documentId}:${tab.contentVersion || tab.bytesId || ''}:${run.pageNum}`;
+    const layout = textLayoutCache.get(cacheKey) || await getTextLayoutForTab(tab, run.pageNum);
+    const accepted = await submitDocumentTextEdits(tab.documentId, {
+      sourceRevision: layout.sourceRevision,
+      contentVersion: layout.contentVersion,
+      layoutVersion: layout.layoutVersion,
+      requestId: createRequestId('text-edit'),
+      operations: [{
+        operationId: createRequestId('text-op'),
+        op: 'replace',
+        spanId: run.id,
+        expectedText: run.text,
+        expectedTextHash: run.textHash,
+        replacementText,
+        mode: 'fixed-line'
+      }]
+    });
+    const completed = accepted?.jobId ? await waitForJob(accepted.jobId) : accepted;
+    if (!completed?.resultDocumentId) {
+      throw new Error(completed?.error || 'The text edit did not return a result document.');
+    }
+    const resultDocumentId = completed.resultDocumentId;
+    const documentMetadata = completed.document || await getDocument(resultDocumentId);
+    const resultBytes = await fetchPdfBytes(completed.readUrl || documentMetadata.readUrl || completed.downloadUrl);
+    tab.bytes = markRaw(resultBytes);
+    applyDocumentMetadataToSession(tab, { ...documentMetadata, documentId: resultDocumentId });
+    textLayoutCache.clear();
+    element.textContent = replacementText;
+    await renderPdfFromBytes(resultBytes, tab.bytesId);
+    if (window.saveHistoryState) window.saveHistoryState('Replace PDF text');
+    const warning = (completed.warnings || []).join(' ');
+    if (window.showToast) window.showToast(`文字已替换。当前为固定行宽视觉重绘，尚非原内容流原位编辑。${warning}`, 7000);
+  } catch (error) {
+    element.textContent = originalText;
+    console.error('[Text edit] Replacement failed:', error);
+    if (window.showToast) window.showToast(`文字替换失败：${error.message || '请重新加载文本后重试'}`, 5000);
+  } finally {
+    nativeTextEditState.pending = false;
+    if (loading) loading.style.display = 'none';
+  }
+};
+
+function handleNativeTextDoubleClick(event) {
+  if (!window.nativeTextEditEnabled || nativeTextEditState.pending) return;
+  const target = event.target.closest('span');
+  if (!target || target.isContentEditable) return;
+  const pageWrapper = target.closest('.page-wrapper');
+  const pageNum = Number(pageWrapper?.dataset.pageNum);
+  const tab = pdfState.tabs.find(item => item.id === pdfState.activeTabId);
+  if (!tab || !pageNum) return;
+  event.preventDefault();
+  event.stopPropagation();
+
+  void (async () => {
+    try {
+      await assertBackendReady();
+      await ensureBackendDocument(tab);
+      await assertBackendCapability({
+        document: tab,
+        capability: 'fixedLineVisualReplacement',
+        label: '受限文字替换'
+      });
+      const layout = await getTextLayoutForTab(tab, pageNum);
+      const targetText = normalizedText(target.textContent);
+      const runs = flattenTextLayoutRuns(layout);
+      const exact = runs.filter(run => normalizedText(run.text) === targetText);
+      if (exact.length !== 1) {
+        throw new Error('无法唯一定位该文本片段。请尝试选择完整的一行文本。');
+      }
+      const run = exact[0];
+      if (!run.editable) throw new Error(run.reason || '该字体或文本结构暂不支持替换。');
+      nativeTextEditState.selectedRun = run;
+      nativeTextEditState.editingElement = target;
+      nativeTextEditState.originalText = target.textContent;
+      target.contentEditable = 'true';
+      target.spellcheck = false;
+      target.classList.add('text-run-editing');
+      target.focus();
+      const selection = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(target);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      target.onkeydown = (keyEvent) => {
+        if (keyEvent.key === 'Enter') {
+          keyEvent.preventDefault();
+          void finishNativeTextInlineEdit(target, true);
+        } else if (keyEvent.key === 'Escape') {
+          keyEvent.preventDefault();
+          void finishNativeTextInlineEdit(target, false);
+        }
+      };
+      target.onblur = () => {
+        if (nativeTextEditState.selectedRun === run) void finishNativeTextInlineEdit(target, true);
+      };
+    } catch (error) {
+      console.error('[Text edit] Could not start source text editing:', error);
+      if (window.showToast) window.showToast(error.message || '无法开始编辑该文本。', 5000);
+    }
+  })();
+}
+
+export const toggleNativeTextEdit = (e) => {
+  window.nativeTextEditEnabled = !window.nativeTextEditEnabled;
+  const button = e ? e.currentTarget : document.getElementById('btn-native-text-edit');
+  button?.classList.toggle('active', window.nativeTextEditEnabled);
+  document.querySelectorAll('.text-layer').forEach(layer => {
+    layer.classList.toggle('native-text-edit', window.nativeTextEditEnabled);
+  });
+  if (window.nativeTextEditEnabled) {
+    if (window.showToast) window.showToast('双击文本可进行受限替换；仅支持简单 ASCII 单行内容。复杂字体暂不支持。', 6000);
   }
 };
 

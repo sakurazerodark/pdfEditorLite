@@ -281,3 +281,11 @@ PDF 相关改动完成前，至少确认：
 新的设计基线见 [`docs/backend-collaboration-design.md`](docs/backend-collaboration-design.md)。后续实现必须遵循：正式编辑会话在入口处创建后端 `documentId`；H5 只保留渲染缓存和结构化 edits；生产导出、OCR、页面操作统一由后端 job 生成结果文档；服务失败只能重试或报告错误，不得静默切换另一套 PDF 引擎。阶段 A/B/C 主链路、stale heartbeat 恢复、流式文件读取和 S3 URL 回退已完成；生产 RQ/Redis 恢复、OCR 引擎部署、身份隔离和真实对象存储凭证/生命周期验证仍属于后续阶段。
 
 任务幂等的进程内锁和 stale worker 的竞态边界已记录在设计文档；它们仍需在生产多实例队列中通过共享唯一约束及 lease token/CAS 完成治理。
+
+## 原文文本编辑当前边界
+
+- 后端提供 `/documents/{id}/text-layout`，返回绑定 `contentVersion/layoutVersion` 的文本 run、字符框和稳定 ID。
+- `/documents/{id}/text-edits` 通过 job 执行；当前仅允许简单 ASCII 单 run 固定行替换，结果模式必须标记为 `fixed-line-visual-replacement`。
+- 当前编辑路径通过删除旧字形并绘制替换文本生成独立结果文档，不是 PDF 原内容流原位修改，不得宣传为 Adobe 式原生编辑。
+- CJK、复杂字体、跨 run/跨行重排及溢出文本明确失败；`editAreas` 继续作为添加/遮盖文本 overlay。
+- 只有专用内容流编辑引擎完成字体编码、字宽、旋转页、共享资源及签名文档回归后，才能启用 `nativeContentStream` 能力。

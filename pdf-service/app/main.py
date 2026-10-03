@@ -178,6 +178,11 @@ class JobResponse(BaseModel):
     operation: str | None = None
     pageMap: list[int | None] | None = None
     document: dict[str, Any] | None = None
+    engine: str | None = None
+    mode: str | None = None
+    applied: list[dict[str, Any]] | None = None
+    rejected: list[dict[str, Any]] | None = None
+    warnings: list[str] | None = None
     splitDocument: dict[str, Any] | None = None
     splitDocumentId: str | None = None
     splitPageMap: list[int | None] | None = None
@@ -222,6 +227,77 @@ class TextExtractionResponse(BaseModel):
     pageCount: int
     editable: bool = False
     replacementSupported: bool = False
+
+
+class TextChar(BaseModel):
+    text: str
+    pdfX: float
+    pdfY: float
+    pdfW: float
+    pdfH: float
+
+
+class TextRun(BaseModel):
+    id: str
+    pageNum: int
+    text: str
+    textHash: str
+    chars: list[TextChar] = Field(default_factory=list)
+    font: str | None = None
+    fontSize: float | None = None
+    color: str | None = None
+    pdfX: float
+    pdfY: float
+    pdfW: float
+    pdfH: float
+    editable: bool = False
+    reason: str | None = None
+
+
+class TextLine(BaseModel):
+    id: str
+    runs: list[TextRun]
+
+
+class TextBlock(BaseModel):
+    id: str
+    lines: list[TextLine]
+
+
+class TextLayoutPage(BaseModel):
+    pageNum: int
+    width: float
+    height: float
+    rotation: int
+    blocks: list[TextBlock]
+
+
+class TextLayoutResponse(BaseModel):
+    documentId: str
+    sourceRevision: int
+    contentVersion: str
+    layoutVersion: str
+    pageCount: int
+    pages: list[TextLayoutPage]
+    capabilities: dict[str, Any]
+
+
+class TextEditOperation(BaseModel):
+    operationId: str | None = None
+    op: str = "replace"
+    spanId: str
+    expectedText: str
+    expectedTextHash: str | None = None
+    replacementText: str
+    mode: str = "fixed-line"
+
+
+class TextEditPayload(BaseModel):
+    sourceRevision: int
+    contentVersion: str
+    layoutVersion: str
+    requestId: str
+    operations: list[TextEditOperation] = Field(min_length=1, max_length=1)
 
 
 def now_iso() -> str:
@@ -292,6 +368,10 @@ def capabilities() -> dict[str, Any]:
         "textExtraction": True,
         # Replacing source content streams is deliberately not advertised yet.
         "textReplacement": False,
+        "textLayout": True,
+        "nativeContentStream": False,
+        "fixedLineVisualReplacement": True,
+        "textEditModes": ["fixed-line-visual-replacement"],
         # Keep the legacy aggregate flag for older clients while exposing the
         # operation scopes supported by the selected engine configuration.
         "ocr": ocr_full or ocr_region,
@@ -610,6 +690,214 @@ def load_pdf_page_count(document_id: str) -> int:
         return document.page_count
     finally:
         document.close()
+
+
+TEXT_LAYOUT_VERSION = "text-layout-v1"
+
+
+def _text_layout_id(content_version_value: str, page_num: int, block_index: int, line_index: int, span_index: int, text: str) -> str:
+    source = f"{content_version_value}:{page_num}:{block_index}:{line_index}:{span_index}:{text}"
+    return hashlib.sha256(source.encode("utf-8")).hexdigest()[:32]
+
+
+def extract_text_layout(
+    document_id: str,
+    page_number: int | None = None,
+    *,
+    include_chars: bool = True,
+) -> dict[str, Any]:
+    metadata = load_document_metadata(document_id)
+    source_bytes = get_storage().read(document_key(document_id))
+    source_version = content_version(source_bytes)
+    try:
+        document = fitz.open(stream=source_bytes, filetype="pdf")
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Failed to parse PDF document: {exc}") from exc
+
+    try:
+        if page_number is not None and page_number > document.page_count:
+            raise HTTPException(status_code=404, detail="PDF page not found")
+        page_indexes = range(document.page_count) if page_number is None else (page_number - 1,)
+        pages: list[dict[str, Any]] = []
+        for page_index in page_indexes:
+            page_num = page_index + 1
+            page = document.load_page(page_index)
+            raw = page.get_text("rawdict")
+            blocks: list[dict[str, Any]] = []
+            for block_index, block in enumerate(raw.get("blocks", [])):
+                if block.get("type") != 0:
+                    continue
+                lines: list[dict[str, Any]] = []
+                for line_index, line in enumerate(block.get("lines", [])):
+                    runs: list[dict[str, Any]] = []
+                    for span_index, span in enumerate(line.get("spans", [])):
+                        chars = []
+                        char_text = []
+                        for char in span.get("chars", []):
+                            char_rect = _pdf_rect_from_page_bbox(page, char.get("bbox"))
+                            value = str(char.get("c") or "")
+                            if value and char_rect and not char_rect.is_empty:
+                                char_text.append(value)
+                                chars.append({
+                                    "text": value,
+                                    "pdfX": char_rect.x0,
+                                    "pdfY": char_rect.y0,
+                                    "pdfW": char_rect.width,
+                                    "pdfH": char_rect.height,
+                                })
+                        text = "".join(char_text)
+                        rect = _pdf_rect_from_page_bbox(page, span.get("bbox"))
+                        if not text or rect is None or rect.is_empty:
+                            continue
+                        run_id = _text_layout_id(source_version, page_num, block_index, line_index, span_index, text)
+                        font_name = str(span.get("font") or "")
+                        reason = None
+                        # The first implementation uses an explicit visual replacement path.
+                        # Complex and CJK source runs remain selectable but are not declared native.
+                        editable = bool(text.strip()) and all(ord(char) < 128 for char in text)
+                        if not editable:
+                            reason = "This run requires a native font/content-stream engine."
+                        runs.append({
+                            "id": run_id,
+                            "pageNum": page_num,
+                            "text": text,
+                            "textHash": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                            "chars": chars if include_chars else [],
+                            "font": font_name or None,
+                            "fontSize": float(span.get("size") or 0) or None,
+                            "color": _span_color(span.get("color")),
+                            "pdfX": rect.x0,
+                            "pdfY": rect.y0,
+                            "pdfW": rect.width,
+                            "pdfH": rect.height,
+                            "editable": editable,
+                            "reason": reason,
+                        })
+                    if runs:
+                        lines.append({"id": f"{page_num}-{block_index}-{line_index}", "runs": runs})
+                if lines:
+                    blocks.append({"id": f"{page_num}-{block_index}", "lines": lines})
+            pages.append({
+                "pageNum": page_num,
+                "width": float(page.mediabox.width),
+                "height": float(page.mediabox.height),
+                "rotation": int(page.rotation),
+                "blocks": blocks,
+            })
+        revision = int(metadata.get("revision") or 1)
+        return {
+            "documentId": document_id,
+            "sourceRevision": revision,
+            "contentVersion": source_version,
+            "layoutVersion": TEXT_LAYOUT_VERSION,
+            "pageCount": document.page_count,
+            "pages": pages,
+            "capabilities": {
+                "nativeContentStream": False,
+                "fixedLineVisualReplacement": True,
+            },
+        }
+    finally:
+        document.close()
+
+
+def apply_text_edit_job(document_id: str, payload: dict[str, Any], base_url: str) -> dict[str, Any]:
+    metadata = load_document_metadata(document_id)
+    source_bytes = get_storage().read(document_key(document_id))
+    current_version = content_version(source_bytes)
+    if current_version != payload.get("contentVersion"):
+        raise HTTPException(status_code=409, detail={"code": "stale_content_version", "message": "The source document changed. Reload the text layout."})
+    if payload.get("layoutVersion") != TEXT_LAYOUT_VERSION:
+        raise HTTPException(status_code=409, detail={"code": "stale_text_layout", "message": "The text layout version is stale."})
+    operations = payload.get("operations") or []
+    if len(operations) != 1:
+        raise HTTPException(status_code=422, detail={"code": "unsupported_operation_count", "message": "One text run can be edited per request."})
+    operation = operations[0]
+    if operation.get("op") != "replace" or operation.get("mode", "fixed-line") != "fixed-line":
+        raise HTTPException(status_code=422, detail={"code": "unsupported_text_operation", "message": "Only fixed-line run replacement is supported."})
+    layout = extract_text_layout(document_id)
+    run = next((run for page in layout["pages"] for block in page["blocks"] for line in block["lines"] for run in line["runs"] if run["id"] == operation.get("spanId")), None)
+    if not run or run["text"] != operation.get("expectedText"):
+        raise HTTPException(status_code=409, detail={"code": "stale_text_span", "message": "The selected source text changed. Reload the text layout."})
+    if operation.get("expectedTextHash") and operation["expectedTextHash"] != run["textHash"]:
+        raise HTTPException(status_code=409, detail={"code": "stale_text_hash", "message": "The selected source text changed. Reload the text layout."})
+    if not run["editable"]:
+        raise HTTPException(status_code=422, detail={"code": "native_text_edit_unsupported", "message": run.get("reason") or "This source text cannot be edited by the configured engine."})
+    replacement = str(operation.get("replacementText") or "")
+    if not replacement or "\n" in replacement or "\r" in replacement:
+        raise HTTPException(status_code=422, detail={"code": "fixed_line_text_required", "message": "Replacement text must be non-empty and stay on one line."})
+
+    page_num = int(run["pageNum"])
+    try:
+        with fitz.open(stream=source_bytes, filetype="pdf") as document:
+            signature_type = getattr(fitz, "PDF_WIDGET_TYPE_SIGNATURE", None)
+            if signature_type is not None:
+                for source_page in document:
+                    if any(
+                        widget.field_type == signature_type and widget.field_value
+                        for widget in (source_page.widgets() or [])
+                    ):
+                        raise HTTPException(
+                            status_code=422,
+                            detail={"code": "signed_pdf_unsupported", "message": "Text replacement is disabled for digitally signed PDFs because any modification invalidates the signature."},
+                        )
+            page = document.load_page(page_num - 1)
+            page_rect = get_edit_rect(run, page)
+            if page_rect is None or page_rect.is_empty:
+                raise HTTPException(status_code=422, detail="Invalid text geometry")
+            page.add_redact_annot(page_rect, fill=(1, 1, 1), cross_out=False)
+            page.apply_redactions(images=0, graphics=0, text=0)
+            width = fitz.get_text_length(replacement, fontname="helv", fontsize=max(float(run.get("fontSize") or 12), 1))
+            if width > page_rect.width * 1.04:
+                raise HTTPException(status_code=422, detail={"code": "replacement_overflow", "message": "Replacement does not fit the original text run. Shorten the text."})
+            # This is deliberately reported as visual replacement. The current
+            # open-source engine does not rewrite the original text operators.
+            page.insert_text(
+                (page_rect.x0, page_rect.y1 - max(float(run.get("fontSize") or 12) * 0.28, 1)),
+                replacement,
+                fontsize=max(float(run.get("fontSize") or 12), 1),
+                color=parse_hex_color(run.get("color")),
+                overlay=True,
+                **get_font_options(replacement),
+            )
+            result_bytes = document.tobytes(garbage=4, deflate=True)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail={"code": "text_edit_failed", "message": f"Text replacement failed: {exc}"}) from exc
+
+    result_id = uuid.uuid4().hex
+    stored = get_storage().put(document_key(result_id), result_bytes, content_type="application/pdf")
+    stem = Path(str(metadata.get("name") or "document.pdf")).stem or "document"
+    result_metadata = {
+        "id": result_id,
+        "documentId": result_id,
+        "sourceDocumentId": document_id,
+        "name": f"{stem}-edited.pdf",
+        "bytesId": result_id,
+        "size": stored.size,
+        "revision": 1,
+        "contentVersion": content_version(result_bytes),
+        "capabilities": capabilities(),
+        "createdAt": now_iso(),
+        "readUrl": document_file_url(base_url, result_id),
+        "downloadUrl": document_file_url(base_url, result_id),
+    }
+    write_json(metadata_key(result_id), result_metadata)
+    return {
+        "engine": "pymupdf-redaction-and-redraw",
+        "mode": "fixed-line-visual-replacement",
+        "applied": [{"operationId": operation.get("operationId"), "spanId": run["id"]}],
+        "rejected": [],
+        "warnings": [
+            "The original text operator was not rewritten; this is a visual replacement.",
+            "The white redaction area may cover artwork or a non-white page background.",
+        ],
+        "resultDocumentId": result_id,
+        "document": result_metadata,
+        "readUrl": result_metadata["readUrl"],
+        "downloadUrl": result_metadata["downloadUrl"],
+    }
 
 
 def create_document_from_existing(
@@ -1097,6 +1385,38 @@ def read_document_text(
     }
 
 
+@app.get(
+    "/documents/{document_id}/text-layout",
+    response_model=TextLayoutResponse,
+    tags=["documents"],
+)
+def read_document_text_layout(
+    document_id: str,
+    page: int | None = Query(default=None, ge=1),
+    mode: str = Query(default="runs"),
+) -> dict[str, Any]:
+    if mode not in {"runs", "chars"}:
+        raise HTTPException(status_code=422, detail="mode must be 'runs' or 'chars'")
+    return extract_text_layout(document_id, page, include_chars=mode == "chars")
+
+
+@app.post("/documents/{document_id}/text-edits", response_model=JobResponse, tags=["jobs"])
+def submit_text_edits(
+    request: Request,
+    document_id: str,
+    payload: TextEditPayload,
+) -> dict[str, Any]:
+    metadata = load_document_metadata(document_id)
+    assert_source_revision(metadata, payload.model_dump())
+    current_version = content_version(get_storage().read(document_key(document_id)))
+    if current_version != payload.contentVersion:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "stale_content_version", "message": "The source document changed. Reload the text layout."},
+        )
+    return create_queued_job(request, document_id, "text_edit", payload.model_dump())
+
+
 @app.post("/documents/{document_id}/draft", response_model=DraftSaveResponse, tags=["drafts"])
 def save_draft(document_id: str, payload: DraftPayload) -> dict[str, Any]:
     metadata = load_document_metadata(document_id)
@@ -1504,6 +1824,13 @@ def run_queued_job(job_id: str, base_url: str, delivery_token: str | None = None
                 get_storage=get_storage,
                 load_document_metadata=load_document_metadata,
                 get_capabilities=capabilities,
+            )
+            job.update(result)
+        elif job["kind"] == "text_edit":
+            result = apply_text_edit_job(
+                document_id=document_id,
+                payload=job.get("payload") or {},
+                base_url=base_url,
             )
             job.update(result)
         else:

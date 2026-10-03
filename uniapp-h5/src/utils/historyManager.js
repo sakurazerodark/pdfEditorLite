@@ -37,6 +37,10 @@ export const saveHistoryState = (reason = '') => {
   const isStructuralChange = reason && reason.trim().length > 0;
   const state = {
     bytesId: pdfState.currentPdfBytesId,
+    documentId: file.documentId || null,
+    sourceRevision: file.sourceRevision ?? null,
+    contentVersion: file.contentVersion || file.bytesId || null,
+    capabilities: file.capabilities ? JSON.parse(JSON.stringify(file.capabilities)) : {},
     annotations: JSON.parse(JSON.stringify(pdfState.annotations)),
     formFieldsData: JSON.parse(JSON.stringify(pdfState.formFieldsData)),
     editAreasData: JSON.parse(JSON.stringify(pdfState.editAreasData))
@@ -88,6 +92,10 @@ export const restoreHistoryState = async (state) => {
       currentFile.bytes = new Uint8Array(state.bytes);
     }
     currentFile.bytesId = state.bytesId;
+    if (Object.prototype.hasOwnProperty.call(state, 'documentId')) currentFile.documentId = state.documentId;
+    if (Object.prototype.hasOwnProperty.call(state, 'sourceRevision')) currentFile.sourceRevision = state.sourceRevision;
+    if (Object.prototype.hasOwnProperty.call(state, 'contentVersion')) currentFile.contentVersion = state.contentVersion;
+    if (Object.prototype.hasOwnProperty.call(state, 'capabilities')) currentFile.capabilities = state.capabilities;
     currentFile.annotations = JSON.parse(JSON.stringify(state.annotations));
     currentFile.formFieldsData = JSON.parse(JSON.stringify(state.formFieldsData));
     currentFile.editAreasData = JSON.parse(JSON.stringify(state.editAreasData));

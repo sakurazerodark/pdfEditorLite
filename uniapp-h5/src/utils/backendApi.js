@@ -10,8 +10,12 @@ const parseJsonResponse = async (response) => {
   const text = await response.text();
   const data = text ? JSON.parse(text) : null;
   if (!response.ok) {
-    const message = data?.message || data?.detail || response.statusText;
-    throw new Error(message);
+    const detail = data?.detail;
+    const message = data?.message || (typeof detail === 'string' ? detail : detail?.message) || response.statusText;
+    const error = new Error(message || `Request failed (${response.status})`);
+    if (detail && typeof detail === 'object') error.code = detail.code;
+    error.status = response.status;
+    throw error;
   }
   return data;
 };
@@ -53,6 +57,35 @@ export const getDocument = async (documentId) => {
 export const getDocumentText = async (documentId, page = null) => {
   const query = Number.isInteger(page) && page > 0 ? `?page=${page}` : '';
   const response = await fetch(toUrl(`/documents/${encodeURIComponent(documentId)}/text${query}`));
+  return parseJsonResponse(response);
+};
+
+/**
+ * Fetch the versioned text layout used by the native text editor. Layout
+ * responses are deliberately separate from the legacy text extraction
+ * endpoint so callers can validate a snapshot before submitting edits.
+ */
+export const getDocumentTextLayout = async (documentId, page = null, { mode = 'runs' } = {}) => {
+  const params = new URLSearchParams();
+  if (Number.isInteger(page) && page > 0) params.set('page', String(page));
+  if (mode) params.set('mode', mode);
+  const query = params.toString() ? `?${params.toString()}` : '';
+  const response = await fetch(toUrl(`/documents/${encodeURIComponent(documentId)}/text-layout${query}`));
+  return parseJsonResponse(response);
+};
+
+/** Submit native text operations. The backend may return an async job or an
+ * immediate result; callers should inspect the returned payload accordingly. */
+export const submitDocumentTextEdits = async (documentId, payload = {}) => {
+  const requestPayload = {
+    ...payload,
+    requestId: payload?.requestId || createRequestId('text-edit')
+  };
+  const response = await fetch(toUrl(`/documents/${encodeURIComponent(documentId)}/text-edits`), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(requestPayload)
+  });
   return parseJsonResponse(response);
 };
 

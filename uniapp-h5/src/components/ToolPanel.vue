@@ -44,7 +44,8 @@
 
         <!-- Edit Panel -->
         <div id="panel-edit" class="tool-panel glass" :class="{ active: activePanel === 'edit', 'slide-left': getDirection('edit') === 'left', 'slide-right': getDirection('edit') === 'right' }">
-          <button id="btn-edit-area" @click="toggleEditArea"><span class="icon">🖍️</span>编辑区</button>
+          <button id="btn-native-text-edit" @click="toggleNativeTextEdit"><span class="icon">T</span>原文替换（受限）</button>
+          <button id="btn-edit-area" @click="toggleEditArea"><span class="icon">🖍️</span>添加/遮盖文本</button>
           <button id="btn-edit-copy" @click="editCopy"><span class="icon">📄</span>复制</button>
           <button id="btn-edit-cut" @click="editCut"><span class="icon">✂️</span>剪切</button>
           <button id="btn-edit-paste" @click="editPaste"><span class="icon">📋</span>粘贴</button>
@@ -76,7 +77,7 @@ import { ref, computed } from 'vue';
 import { pdfState } from '../utils/pdfState.js';
 import {
   setActiveTool, insertPage, deletePage, rotatePage, cropPage,
-  reorderPage, mergeFiles, splitPage, toggleEditArea,
+  reorderPage, mergeFiles, splitPage, toggleEditArea, toggleNativeTextEdit,
   addTextField, addCheckbox, showFormList, editCopy,
   editCut, editPaste, editDelete, toggleOcrMode, fullOcr
 } from '../utils/pdfManager.js';
@@ -108,6 +109,7 @@ const switchMenu = (panelName) => {
   if (panelName !== 'edit') {
     // Clean up edit area toggle
     document.getElementById('btn-edit-area')?.classList.remove('active');
+    if (window.nativeTextEditEnabled) toggleNativeTextEdit();
   }
   
   if (panelName !== 'ocr') {

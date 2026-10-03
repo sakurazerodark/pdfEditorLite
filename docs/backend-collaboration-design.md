@@ -303,19 +303,28 @@ selected region and draws replacement text with the backend font resources. This
 is useful for adding or redacting text, but it is not in-place editing of the
 original PDF content stream.
 
-The backend now exposes `GET /documents/{id}/text` (optionally with `page`) to
-return source text spans with font, size, color, and PDF user-space coordinates.
-H5 can use this contract to select an exact source span and preserve its
-positioning metadata. The response explicitly contains
-`replacementSupported: false`; it must not be turned into an overlay silently.
+The backend exposes `GET /documents/{id}/text` and the versioned
+`GET /documents/{id}/text-layout` (optionally with `page`) to return source text
+runs, character boxes, font metadata, stable IDs, and PDF user-space
+coordinates. H5 uses the layout snapshot to select a source run. Snapshot IDs
+are bound to the immutable content version and layout version.
 
-Adobe-style replacement remains a separate backend capability. A correct
-implementation must rewrite the page content stream, retain or subset the
-original font and encoding resources, preserve ligatures and line metrics, and
-handle rotated pages and shared resources. PyMuPDF `insert_textbox` plus a
-white mask cannot guarantee those properties, so production code must continue
-to report replacement as unsupported until a dedicated content-stream rewrite
-engine and regression corpus are available.
+`POST /documents/{id}/text-edits` currently supports a deliberately limited
+single-run, fixed-line visual replacement job for simple ASCII text. The
+backend checks source revision, content version, layout version, span ID, and
+expected text hash, then creates a separate result document. It reports the
+engine and mode explicitly. This path removes the old glyphs and redraws new
+text; it is not native content-stream replacement. CJK and unsupported runs
+remain unavailable, overlong text fails rather than reflowing silently, and
+digitally signed PDFs are rejected. White redaction can cover artwork or a
+non-white background, so the job reports that limitation explicitly.
+
+Adobe-style native replacement remains unsupported. It requires rewriting
+content-stream text operators, retaining or subsetting font and encoding
+resources, preserving ligatures and line metrics, and handling rotated pages
+and shared resources. A dedicated SDK or a much larger low-level engine plus a
+regression corpus is required before advertising `nativeContentStream=true`.
+The separate `editAreas` tool remains an overlay for adding or masking text.
 
 ## 12. External configuration
 
