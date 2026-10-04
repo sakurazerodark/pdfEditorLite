@@ -1,0 +1,178 @@
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+import fitz
+
+
+STANDARD_FONTS = {
+    "helvetica": "helv", "helveticabold": "hebo",
+    "helveticaoblique": "heit", "helveticaboldoblique": "hebi",
+    "courier": "cour", "courierbold": "cobo",
+    "courieroblique": "coit", "courierboldoblique": "cobi",
+    "timesroman": "tiro", "timesbold": "tibo",
+    "timesitalic": "tiit", "timesbolditalic": "tibi",
+}
+
+SYSTEM_FONTS = {
+    "couriernewpsmt": "cour.ttf", "couriernewpsboldmt": "courbd.ttf",
+    "couriernewpsitalicmt": "couri.ttf", "couriernewpsbolditalicmt": "courbi.ttf",
+    "arialmt": "arial.ttf", "arialboldmt": "arialbd.ttf",
+    "arialitalicmt": "ariali.ttf", "arialbolditalicmt": "arialbi.ttf",
+    "timesnewromanpsmt": "times.ttf", "timesnewromanpsboldmt": "timesbd.ttf",
+    "timesnewromanpsitalicmt": "timesi.ttf", "timesnewromanpsbolditalicmt": "timesbi.ttf",
+}
+
+
+def normalized_font_name(name: str) -> str:
+    return re.sub(r"[\s_-]", "", re.sub(r"^[A-Z]{6}\+", "", name)).lower()
+
+
+def unused_font_name(resources: list[tuple]) -> str:
+    used_names = {item[4] for item in resources}
+    suffix = 0
+    name = f"PdfTextEdit{suffix}"
+    while name in used_names:
+        suffix += 1
+        name = f"PdfTextEdit{suffix}"
+    return name
+
+
+def has_visible_glyphs(font: fitz.Font, buffer: bytes, text: str, glyph_bounds: dict[str, fitz.Rect]) -> bool:
+    if not all(font.has_glyph(ord(character), fallback=False) for character in text):
+        return False
+    characters_by_glyph = {}
+    for character in set(text):
+        glyph_id = font.has_glyph(ord(character), fallback=False)
+        if glyph_id > 65535 or (glyph_id in characters_by_glyph and characters_by_glyph[glyph_id] != character):
+            return False
+        characters_by_glyph[glyph_id] = character
+    characters = sorted({character for character in text if not character.isspace()})
+    if len(characters) > 256:
+        return False
+    bounds = font.bbox
+    if bounds.x0 * 12 + 16 < 2 or bounds.x1 * 12 + 16 > 62 or 44 - bounds.y1 * 12 < 2 or 44 - bounds.y0 * 12 > 62:
+        return False
+    with fitz.open() as probe:
+        for offset in range(0, len(characters), 64):
+            chunk = characters[offset:offset + 64]
+            page = probe.new_page(width=512, height=512)
+            page.insert_font(fontname="GlyphProbe", fontbuffer=buffer)
+            for index, character in enumerate(chunk):
+                page.insert_text(((index % 8) * 64 + 16, (index // 8) * 64 + 44), character, fontname="GlyphProbe", fontsize=12)
+            image = page.get_pixmap(colorspace=fitz.csGRAY, alpha=False, matrix=fitz.Matrix(2, 2))
+            samples = image.samples
+            for index in range(len(chunk)):
+                left, top = (index % 8) * 128 + 8, (index // 8) * 128 + 8
+                ink = []
+                for row in range(top, top + 112):
+                    segment = samples[row * image.stride + left:row * image.stride + left + 112]
+                    columns = [column for column, value in enumerate(segment) if value < 255]
+                    if columns:
+                        ink.append((row, left + min(columns), left + max(columns) + 1))
+                if not ink:
+                    return False
+                origin_x, origin_y = ((index % 8) * 64 + 16) * 2, ((index // 8) * 64 + 44) * 2
+                glyph_bounds[chunk[index]] = fitz.Rect(
+                    (min(item[1] for item in ink) - origin_x) / 24,
+                    (origin_y - ink[-1][0] - 1) / 24,
+                    (max(item[2] for item in ink) - origin_x) / 24,
+                    (origin_y - ink[0][0]) / 24,
+                )
+            probe.delete_page(0)
+    return True
+
+
+@dataclass
+class ReplacementFont:
+    font: fitz.Font
+    options: dict[str, Any]
+    source_name: str | None
+    substituted: bool
+    reason: str | None = None
+    buffer: bytes | None = None
+    glyph_bounds: dict[str, fitz.Rect] | None = None
+
+    def register(self, page: fitz.Page, text: str) -> None:
+        if self.buffer:
+            font_name = self.options["fontname"]
+            original_xref = page.insert_font(fontname=font_name, fontbuffer=self.buffer)
+            document = page.parent
+            if document.xref_get_key(original_xref, "Encoding") != ("name", "/Identity-H"):
+                raise ValueError("The replacement font does not use the verified glyph encoding.")
+            entries = [
+                f"<{self.font.has_glyph(ord(character), fallback=False):04x}> <{character.encode('utf-16-be').hex()}>"
+                for character in sorted(set(text))
+            ]
+            mapping = ["/CIDInit /ProcSet findresource begin", "12 dict begin", "begincmap",
+                       "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def",
+                       "/CMapName /PdfTextEditUnicode def", "/CMapType 2 def",
+                       "1 begincodespacerange", "<0000> <ffff>", "endcodespacerange"]
+            for offset in range(0, len(entries), 100):
+                chunk = entries[offset:offset + 100]
+                mapping.extend([f"{len(chunk)} beginbfchar", *chunk, "endbfchar"])
+            mapping.extend(["endcmap", "CMapName currentdict /CMap defineresource pop", "end", "end"])
+            unicode_xref = document.get_new_xref()
+            document.update_object(unicode_xref, "<<>>")
+            document.update_stream(unicode_xref, "\n".join(mapping).encode("ascii"))
+            font_xref = document.get_new_xref()
+            document.update_object(font_xref, document.xref_object(original_xref))
+            document.xref_set_key(font_xref, "ToUnicode", f"{unicode_xref} 0 R")
+            document.xref_set_key(page.xref, f"Resources/Font/{font_name}", f"{font_xref} 0 R")
+
+    def style(self, font_size: float) -> dict[str, Any]:
+        return {
+            "sourceFont": self.source_name, "fontName": self.font.name,
+            "fontSize": font_size, "fontSubstituted": self.substituted, "reason": self.reason,
+        }
+
+
+def select_replacement_font(
+    page: fitz.Page,
+    source_name: str | None,
+    text: str,
+    fallback: Callable[[str], dict[str, str]],
+) -> ReplacementFont:
+    reason = "无法唯一对应原字体，或选区包含不同字体"
+    resources = None
+    try:
+        resources = page.get_fonts(full=True)
+        matches = {int(item[0]): item for item in resources if source_name and normalized_font_name(item[3]) == normalized_font_name(source_name)}
+        if len(matches) == 1:
+            resource = next(iter(matches.values()))
+            _, extension, font_type, buffer = page.parent.extract_font(resource[0])
+            alias = STANDARD_FONTS.get(normalized_font_name(source_name or ""))
+            if buffer and extension in {"ttf", "otf", "cff", "cid"}:
+                font = fitz.Font(fontbuffer=buffer)
+                glyph_bounds = {}
+                if has_visible_glyphs(font, buffer, text, glyph_bounds):
+                    name = unused_font_name(resources)
+                    return ReplacementFont(font, {"fontname": name}, source_name, False, buffer=buffer, glyph_bounds=glyph_bounds)
+                reason = "原嵌入字体/子集的字符映射或字形覆盖无法验证"
+            elif alias and font_type == "Type1":
+                font = fitz.Font(fontname=alias)
+                if all(ord(character) <= 255 and font.has_glyph(ord(character), fallback=False) for character in text):
+                    return ReplacementFont(font, {"fontname": alias}, source_name, False)
+                reason = "原字体不支持替换文字的字符"
+            else:
+                reason = "原字体未嵌入或字体格式暂不支持安全复用"
+    except Exception:
+        reason = "原字体无法安全读取或重新嵌入"
+    filename = SYSTEM_FONTS.get(normalized_font_name(source_name or ""))
+    if resources is not None and filename:
+        path = Path("C:/Windows/Fonts") / filename
+        if path.is_file():
+            try:
+                font = fitz.Font(fontfile=str(path))
+                buffer = font.buffer
+                glyph_bounds = {}
+                if has_visible_glyphs(font, buffer, text, glyph_bounds):
+                    return ReplacementFont(font, {"fontname": unused_font_name(resources)}, source_name, False, buffer=buffer, glyph_bounds=glyph_bounds)
+            except Exception:
+                reason = "同名字体的系统字体文件无法安全复用"
+    options = fallback(text)
+    font = fitz.Font(fontfile=options["fontfile"]) if "fontfile" in options else fitz.Font(fontname=options["fontname"])
+    return ReplacementFont(font, options, source_name, True, reason)

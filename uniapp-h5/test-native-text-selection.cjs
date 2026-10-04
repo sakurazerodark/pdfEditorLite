@@ -35,7 +35,7 @@ after(async () => {
   await server?.close();
 });
 
-const withPdf = async (blockedIndexes, verify, { submitError = null, jobError = null, beforeSubmissionResponse = null } = {}) => {
+const withPdf = async (blockedIndexes, verify, { submitError = null, jobError = null, beforeSubmissionResponse = null, resultTextStyle = null } = {}) => {
   const page = await browser.newPage();
   await page.setViewport({ width: 1400, height: 1000 });
   let layout;
@@ -69,7 +69,7 @@ const withPdf = async (blockedIndexes, verify, { submitError = null, jobError = 
       jobQueries.push(url.pathname);
       const job = jobError
         ? { jobId: 'fixture-job', status: 'failed', ...jobError }
-        : { jobId: 'fixture-job', status: 'succeeded', resultDocumentId: resultDocument.documentId, document: resultDocument, readUrl: resultDocument.readUrl };
+        : { jobId: 'fixture-job', status: 'succeeded', resultDocumentId: resultDocument.documentId, document: resultDocument, readUrl: resultDocument.readUrl, textStyle: resultTextStyle };
       void request.respond({ status: 200, contentType: 'application/json', headers: { 'Access-Control-Allow-Origin': '*' }, body: JSON.stringify(job) });
     } else if (url.pathname === '/test-result.pdf') {
       void request.respond({ status: 200, contentType: 'application/pdf', body: Buffer.from(resultBytes) });
@@ -103,6 +103,7 @@ const withPdf = async (blockedIndexes, verify, { submitError = null, jobError = 
         const end = viewport.convertToPdfPoint(rect.right - layerRect.left, rect.bottom - layerRect.top);
         return { id: `line-${index}`, runs: [{
           id: `run-${index}`, pageNum: 1, text: span.textContent,
+          font: 'Helvetica', fontSize: 12,
           pdfX: Math.min(start[0], end[0]), pdfY: Math.min(start[1], end[1]),
           pdfW: Math.abs(end[0] - start[0]), pdfH: Math.abs(end[1] - start[1]),
           editModes: blocked.includes(index) ? [] : ['fixed-line'],
@@ -234,6 +235,60 @@ test('editing has an opaque ancestor layer and completely masks underlying canva
   });
 });
 
+test('editing preserves the loaded preview font and PDF point size at different viewport scales', async () => {
+  for (const scale of [0.75, 1.5, 2]) {
+    await withPdf([], async page => {
+      await dragLines(page, [0]);
+      const originalFamily = await page.$eval('.text-layer span', span => getComputedStyle(span).fontFamily);
+      await page.evaluate(value => {
+        const wrapper = document.querySelector('.page-wrapper');
+        wrapper.__pdfViewport = wrapper.__pdfViewport.clone({ scale: value });
+      }, scale);
+      await page.click('.text-run-editable-range');
+      await page.waitForFunction(() => document.activeElement?.classList.contains('text-run-editing'));
+      const style = await page.$eval('.text-run-editing', element => ({
+        fontSize: parseFloat(getComputedStyle(element).fontSize),
+        fontFamily: getComputedStyle(element).fontFamily,
+        title: element.title
+      }));
+      assert.equal(style.fontSize, 12 * scale);
+      assert.equal(style.fontFamily, originalFamily);
+      assert.ok(style.title.includes('Helvetica'));
+      assert.ok(style.title.includes('12 pt'));
+      await page.keyboard.press('Escape');
+    });
+  }
+});
+
+test('job polling starts quickly, backs off to one second, and keeps other jobs at the default interval', async () => {
+  await withPdf([], async page => {
+    const result = await page.evaluate(async () => {
+      const { waitForJob } = await import('/src/utils/backendApi.js');
+      const originalFetch = window.fetch;
+      const originalTimeout = window.setTimeout;
+      let calls = 0;
+      let queuedCount = 7;
+      const delays = [];
+      window.fetch = async () => new Response(JSON.stringify({ jobId: 'poll-fixture', status: ++calls > queuedCount ? 'succeeded' : 'running' }), { status: 200 });
+      window.setTimeout = (callback, delay) => { delays.push(delay); return originalTimeout(callback, 0); };
+      try {
+        await waitForJob('poll-fixture', { intervalMs: 150, maxIntervalMs: 1000, backoffFactor: 1.5 });
+        const fast = [...delays];
+        calls = 0;
+        queuedCount = 2;
+        delays.length = 0;
+        await waitForJob('poll-fixture');
+        return { fast, normal: delays };
+      } finally {
+        window.fetch = originalFetch;
+        window.setTimeout = originalTimeout;
+      }
+    });
+    assert.deepEqual(result.fast, [150, 225, 337.5, 506.25, 759.375, 1000, 1000]);
+    assert.deepEqual(result.normal, [1000, 1000]);
+  });
+});
+
 test('after multiline rejection each safe highlighted run is still clickable', async () => {
   await withPdf([1], async page => {
     await dragLines(page, [0, 1]);
@@ -338,6 +393,21 @@ test('pending submission uses readable progress text and removes the old editing
       ranges: document.querySelectorAll('.text-run-editable-range').length
     };
   }) });
+});
+
+test('a replacement reports a default-font substitution and retained point size', async () => {
+  await withPdf([], async page => {
+    await dragLines(page, [0]);
+    await page.click('.text-run-editable-range');
+    await page.waitForFunction(() => document.activeElement?.classList.contains('text-run-editing'));
+    await page.keyboard.type('Changed');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => window.__PDF_TEXT_EDIT_LOG__.some(entry => entry.event === 'finish:done'));
+    const toast = await page.evaluate(() => window.toasts.find(message => message.includes('文字已替换')));
+    assert.ok(toast.includes('已替换为默认字体 Helvetica'));
+    assert.ok(toast.includes('字号保持 12 pt'));
+    assert.ok(toast.includes('未嵌入'));
+  }, { resultTextStyle: { sourceFont: 'MissingFont', fontName: 'Helvetica', fontSize: 12, fontSubstituted: true, reason: '原字体未嵌入' } });
 });
 
 test('unchanged text reports no submission and explains why ranges are cleared', async () => {

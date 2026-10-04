@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 from .storage import StorageBackend, build_storage
 from .ocr import OCRExecutionError, OCRRuntimeUnavailable, run_ocr
 from .config import load_environment
+from .text_fonts import select_replacement_font
 from .drafts_api import create_drafts_router
 from .page_operations import create_page_operations_router, execute_page_operation_job
 from .text_edit_engine import (
@@ -161,6 +162,14 @@ class HealthResponse(BaseModel):
     capabilities: dict[str, Any]
 
 
+class TextEditStyle(BaseModel):
+    sourceFont: str | None = None
+    fontName: str
+    fontSize: float
+    fontSubstituted: bool
+    reason: str | None = None
+
+
 class JobResponse(BaseModel):
     model_config = {"extra": "allow"}
 
@@ -181,6 +190,7 @@ class JobResponse(BaseModel):
     ocrDocumentId: str | None = None
     text: str | None = None
     resultText: str | None = None
+    textStyle: TextEditStyle | None = None
     sourceRevision: int | None = None
     draftRevision: int | None = None
     requestId: str | None = None
@@ -265,6 +275,8 @@ class TextRun(BaseModel):
     chars: list[TextChar] = Field(default_factory=list)
     font: str | None = None
     fontSize: float | None = None
+    baselinePdfX: float | None = None
+    baselinePdfY: float | None = None
     color: str | None = None
     pdfX: float
     pdfY: float
@@ -896,6 +908,8 @@ def _line_edit_target(
         reason = reason or "The selected text must stay on one line."
     elif text_font_reason:
         reason = reason or text_font_reason
+    if len({run.get("fontSize") for run in runs}) > 1:
+        reason = reason or "选区包含不同字号，请分别编辑同一字号的文本。"
     if reason:
         edit_modes: list[str] = []
     else:
@@ -927,6 +941,8 @@ def _line_edit_target(
         "chars": [char for run, _ in ordered for char in (run.get("chars") or [])],
         "font": next(iter(fonts)) if len(fonts) == 1 else None,
         "fontSize": max_font_size or None,
+        "baselinePdfX": first.get("baselinePdfX"),
+        "baselinePdfY": first.get("baselinePdfY"),
         "color": next(iter(colors)) if len(colors) == 1 else first.get("color"),
         "pdfX": left,
         "pdfY": top,
@@ -1072,6 +1088,7 @@ def extract_text_layout(
                             visualReason=visual_reason,
                             textFontReason=text_font_reason,
                         )
+                        origin = fitz.Point(span["origin"]) * ~page.transformation_matrix if span.get("origin") else None
                         runs.append({
                             "id": run_id,
                             "pageNum": page_num,
@@ -1080,6 +1097,8 @@ def extract_text_layout(
                             "chars": chars if include_chars else [],
                             "font": font_name or None,
                             "fontSize": float(span.get("size") or 0) or None,
+                            "baselinePdfX": origin.x if origin is not None else None,
+                            "baselinePdfY": origin.y if origin is not None else None,
                             "color": _span_color(span.get("color")),
                             "pdfX": rect.x0,
                             "pdfY": rect.y0,
@@ -1245,6 +1264,7 @@ def apply_text_edit_job(document_id: str, payload: dict[str, Any], base_url: str
         right = max(float(item["pdfX"]) + float(item["pdfW"]) for item in selected)
         bottom = max(float(item["pdfY"]) + float(item["pdfH"]) for item in selected)
         combined_text = "".join(str(item.get("text") or "") for item in selected)
+        selected_fonts = {item.get("font") for item in selected}
         run = {
             **target,
             "id": str(operation.get("spanId") or f"line:{line_id}"),
@@ -1257,6 +1277,9 @@ def apply_text_edit_job(document_id: str, payload: dict[str, Any], base_url: str
             "pdfW": right - left,
             "pdfH": bottom - top,
             "fontSize": max(float(item.get("fontSize") or 0) for item in selected) or None,
+            "font": next(iter(selected_fonts)) if len(selected_fonts) == 1 else None,
+            "baselinePdfX": selected[0].get("baselinePdfX"),
+            "baselinePdfY": selected[0].get("baselinePdfY"),
         }
     if run is None:
         run = next((run for page in layout["pages"] for block in page["blocks"] for line in block["lines"] for run in line["runs"] if run["id"] == operation.get("spanId")), None)
@@ -1291,6 +1314,10 @@ def apply_text_edit_job(document_id: str, payload: dict[str, Any], base_url: str
         raise HTTPException(status_code=422, detail={"code": "fixed_line_text_required", "message": "Replacement text must be non-empty and stay on one line."})
 
     page_num = int(run["pageNum"])
+    text_style = {
+        "sourceFont": run.get("font"), "fontName": run.get("font") or "original",
+        "fontSize": float(run.get("fontSize") or 12), "fontSubstituted": False, "reason": None,
+    }
     if mode == "native-content-stream":
         if operation.get("allowHorizontalExpansion"):
             raise HTTPException(status_code=422, detail={"code": "native_expansion_unsupported", "message": "Horizontal expansion is only supported for visual replacement."})
@@ -1320,19 +1347,28 @@ def apply_text_edit_job(document_id: str, payload: dict[str, Any], base_url: str
                 page_rect = get_edit_rect(run, page)
                 if page_rect is None or page_rect.is_empty:
                     raise HTTPException(status_code=422, detail="Invalid text geometry")
-                font_options = get_font_options(replacement)
-                font = fitz.Font(fontfile=font_options["fontfile"]) if "fontfile" in font_options else fitz.Font(fontname=font_options["fontname"])
-                font_size = max(float(run.get("fontSize") or 12), 1)
+                selected_font = select_replacement_font(page, run.get("font"), replacement, get_font_options)
+                font_options, font = selected_font.options, selected_font.font
+                font_size = float(run.get("fontSize") or 12)
+                if not font_size > 0:
+                    raise HTTPException(status_code=422, detail="The source font size is invalid.")
+                text_style = selected_font.style(font_size)
+                text_left = page_rect.x0
                 baseline = page_rect.y1 - max(font_size * 0.28, 1)
+                if run.get("baselinePdfX") is not None and run.get("baselinePdfY") is not None:
+                    origin = pdf_point_to_page(page, (run["baselinePdfX"], run["baselinePdfY"]))
+                    text_left, baseline = origin.x, origin.y
                 width = font.text_length(replacement, fontsize=font_size)
                 _text_edit_debug("edit-width-check", measuredWidth=width, originalWidth=page_rect.width, fontName=font_options["fontname"], expansionRequested=operation.get("allowHorizontalExpansion", False))
-                if width > page_rect.width + 0.01:
+                if text_left + width > page_rect.x1 + 0.01:
                     if not operation.get("allowHorizontalExpansion"):
                         raise HTTPException(status_code=422, detail={"code": "replacement_overflow", "message": "Replacement does not fit the original text run. Shorten the text or enable safe horizontal expansion."})
-                    replacement_rect = fitz.Rect(page_rect.x0, page_rect.y0, page_rect.x0 + width + 1, page_rect.y1)
-                    cursor = page_rect.x0
+                    replacement_rect = page_rect | fitz.Rect(text_left, page_rect.y0, text_left + width + 1, page_rect.y1)
+                    cursor = text_left
                     for character in replacement:
-                        glyph = font.glyph_bbox(ord(character))
+                        glyph = fitz.Rect() if character.isspace() else (
+                            selected_font.glyph_bounds[character] if selected_font.glyph_bounds is not None else font.glyph_bbox(ord(character))
+                        )
                         if not glyph.is_empty:
                             replacement_rect |= fitz.Rect(
                                 cursor + glyph.x0 * font_size - 1, baseline - glyph.y1 * font_size - 1,
@@ -1343,14 +1379,17 @@ def apply_text_edit_job(document_id: str, payload: dict[str, Any], base_url: str
                     expanded = True
                 page.add_redact_annot(page_rect, fill=(1, 1, 1), cross_out=False)
                 page.apply_redactions(images=0, graphics=0, text=0)
+                selected_font.register(page, replacement)
                 page.insert_text(
-                    (page_rect.x0, baseline),
+                    (text_left, baseline),
                     replacement,
                     fontsize=font_size,
                     color=parse_hex_color(run.get("color")),
                     overlay=True,
                     **font_options,
                 )
+                if replacement not in page.get_text():
+                    raise HTTPException(status_code=422, detail={"code": "replacement_font_validation_failed", "message": "Replacement text could not be extracted correctly with the selected font."})
                 result_bytes = document.tobytes(garbage=4, deflate=True)
         except HTTPException:
             raise
@@ -1359,6 +1398,8 @@ def apply_text_edit_job(document_id: str, payload: dict[str, Any], base_url: str
         engine_name = "pymupdf-redaction-and-redraw"
         result_mode = "fixed-line-visual-replacement"
         warnings = ["The original text operator was not rewritten; this is a visual replacement."]
+        if text_style["fontSubstituted"]:
+            warnings.append(f"原字体 {text_style['sourceFont'] or '混合/未知字体'} 无法复用，已替换为默认字体 {text_style['fontName']}；字号保持 {text_style['fontSize']:g} pt。原因：{text_style['reason']}。")
         if expanded:
             warnings.append("The single line was extended into verified empty space; no text reflow was performed.")
 
@@ -1386,6 +1427,7 @@ def apply_text_edit_job(document_id: str, payload: dict[str, Any], base_url: str
         "applied": [{"operationId": operation.get("operationId"), "spanId": run["id"]}],
         "rejected": [],
         "warnings": warnings,
+        "textStyle": text_style,
         "resultDocumentId": result_id,
         "document": result_metadata,
         "readUrl": result_metadata["readUrl"],

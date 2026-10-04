@@ -289,8 +289,9 @@ export const getDocumentDownload = async (documentId) => {
   return parseJsonResponse(response);
 };
 
-export const waitForJob = async (jobId, { intervalMs = 1000, timeoutMs = 120000 } = {}) => {
+export const waitForJob = async (jobId, { intervalMs = 1000, timeoutMs = 120000, maxIntervalMs = intervalMs, backoffFactor = 1 } = {}) => {
   const startedAt = Date.now();
+  let nextIntervalMs = intervalMs;
 
   while (Date.now() - startedAt < timeoutMs) {
     const job = await getJob(jobId);
@@ -305,7 +306,9 @@ export const waitForJob = async (jobId, { intervalMs = 1000, timeoutMs = 120000 
       throw error;
     }
 
-    await new Promise(resolve => setTimeout(resolve, intervalMs));
+    const remainingMs = Math.max(0, timeoutMs - (Date.now() - startedAt));
+    await new Promise(resolve => setTimeout(resolve, Math.min(nextIntervalMs, remainingMs)));
+    nextIntervalMs = Math.min(maxIntervalMs, nextIntervalMs * backoffFactor);
   }
 
   throw new Error('Export job timed out');

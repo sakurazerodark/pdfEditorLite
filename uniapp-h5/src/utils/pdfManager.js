@@ -2451,7 +2451,7 @@ const finishNativeTextInlineEdit = async (element, commit, reason = 'unspecified
     reportStage('submit-job');
     nativeTextEditDebug('finish:job-accepted', { jobId: accepted?.jobId || null, response: accepted });
     if (loading) loading.innerText = '正在等待后端替换文本...';
-    const completed = accepted?.jobId ? await waitForJob(accepted.jobId) : accepted;
+    const completed = accepted?.jobId ? await waitForJob(accepted.jobId, { intervalMs: 150, maxIntervalMs: 1000, backoffFactor: 1.5 }) : accepted;
     reportStage('wait-for-job');
     nativeTextEditDebug('finish:job-completed', { jobId: accepted?.jobId || null, response: completed });
     if (!completed?.resultDocumentId) {
@@ -2477,10 +2477,17 @@ const finishNativeTextInlineEdit = async (element, commit, reason = 'unspecified
     reportStage('render-result');
     nativeTextEditDebug('finish:rendered', { documentId: tab.documentId, contentVersion: tab.contentVersion, pageCount: pdfState.numPages });
     if (window.saveHistoryState) window.saveHistoryState('Replace PDF text');
-    const warning = (completed.warnings || []).join(' ');
+    const fontStyle = completed.textStyle;
+    const warnings = [...(completed.warnings || [])];
+    if (fontStyle?.fontSubstituted && !warnings.some(message => message.includes('已替换为默认字体'))) {
+      warnings.push(`原字体 ${fontStyle.sourceFont || '未知'} 无法复用，已替换为默认字体 ${fontStyle.fontName}；字号保持 ${fontStyle.fontSize} pt。${fontStyle.reason || ''}`);
+    }
+    const warning = warnings.join(' ');
+    const fontLabel = fontStyle ? `字体：${fontStyle.fontName}，字号：${fontStyle.fontSize} pt。` : '';
+    nativeTextEditDebug('finish:font-selected', { textStyle: fontStyle || null });
     const modeLabel = mode === 'native-content-stream' ? '原生内容流编辑' : '单行视觉重绘';
     const elapsedSeconds = ((performance.now() - startedAt) / 1000).toFixed(1);
-    if (window.showToast) window.showToast(`文字已替换（耗时 ${elapsedSeconds} 秒）。实际模式：${modeLabel}。${mode === 'fixed-line' ? '该模式不会原位改写 PDF 内容流。' : ''}${warning}`, 7000);
+    if (window.showToast) window.showToast(`文字已替换（耗时 ${elapsedSeconds} 秒）。实际模式：${modeLabel}。${fontLabel}${mode === 'fixed-line' ? '该模式不会原位改写 PDF 内容流。' : ''}${warning}`, 7000);
   } catch (error) {
     nativeTextEditDebug('finish:error', { message: error?.message || String(error), name: error?.name || null, errorCode: error?.code || null });
     element.textContent = originalText;
@@ -2597,10 +2604,14 @@ const beginNativeTextInlineEdit = (target, run, mode) => {
   target.textContent = run.text;
   target.style.minWidth = target.style.width;
   target.style.width = 'max-content';
-  target.style.fontFamily = mode === 'native-content-stream'
-    ? getComputedStyle(sourceTarget).fontFamily
-    : 'Arial, Helvetica, sans-serif';
-  if (!Number(run.fontSize)) target.style.fontSize = getComputedStyle(sourceTarget).fontSize;
+  const originalSpan = sourceTarget.tagName === 'SPAN' ? sourceTarget : getRunSpan(run, textLayer, viewport);
+  const sourceStyle = originalSpan ? getComputedStyle(originalSpan) : null;
+  target.style.fontFamily = sourceStyle?.fontFamily || 'Arial, Helvetica, sans-serif';
+  target.style.fontWeight = sourceStyle?.fontWeight || 'normal';
+  target.style.fontStyle = sourceStyle?.fontStyle || 'normal';
+  if (!Number(run.fontSize) && sourceStyle) target.style.fontSize = sourceStyle.fontSize;
+  target.style.minWidth = `${Math.max(parseFloat(target.style.minWidth) || 0, target.scrollWidth)}px`;
+  target.title = `原字体：${run.font || '未知/混合字体'}；字号：${run.fontSize || '未知'} pt。无法复用时后端会明确提示默认字体替换。`;
   nativeTextEditDebug('edit:begin', {
     targetTag: target?.tagName || null,
     targetText: target?.textContent || null,
@@ -2609,6 +2620,10 @@ const beginNativeTextInlineEdit = (target, run, mode) => {
     runId: run?.id || null,
     lineId: run?.lineId || null,
     spanIds: run?.spanIds || null,
+    sourceFont: run.font || null,
+    sourceFontSizePt: run.fontSize || null,
+    previewFontFamily: target.style.fontFamily,
+    previewFontSizePx: parseFloat(target.style.fontSize),
     mode
   });
   disconnectNativeTextCandidateObserver();
@@ -2793,9 +2808,11 @@ const createNativeLineEditTarget = (runs, textLayer, viewport) => {
   target.style.pointerEvents = 'auto';
   target.style.whiteSpace = 'pre';
   const fontSize = Number(sourceRun.fontSize);
-  const pdfHeight = Number(sourceRun.pdfH);
-  if (fontSize > 0 && pdfHeight > 0) {
-    target.style.fontSize = `${fontSize * ((rect.bottom - rect.top) / pdfHeight)}px`;
+  if (fontSize > 0) {
+    const fontScale = viewport.transform
+      ? Math.hypot(viewport.transform[0], viewport.transform[1])
+      : Math.abs(viewport.scale || 1);
+    target.style.fontSize = `${fontSize * fontScale}px`;
   }
   target.style.lineHeight = `${Math.max(rect.bottom - rect.top, 1)}px`;
   textLayer.appendChild(target);

@@ -355,6 +355,38 @@ fails rather than searching another page or accepting client geometry; absent
 hints retain legacy all-page lookup. Document-wide signature checks are not
 restricted to the hinted page.
 
+Text layout exposes the source `font`, point `fontSize`, and optional
+`baselinePdfX/baselinePdfY`. Visual replacement preserves the point size and
+source baseline. It first attempts an unambiguous standard Type 1 font or a
+readable embedded font. If embedding cannot be reused, a static whitelist maps
+known original PostScript family/style names to installed Windows Courier New,
+Arial, or Times New Roman font files; other names/platforms are not guessed.
+Embedded and installed fonts require character coverage and bounded
+glyph-render validation: a subset can retain character mappings while omitting
+glyph outlines. Verified ink bounds, rather than a custom font's possibly global
+glyph bbox, are used for safe horizontal expansion. Font registration happens
+after redaction, which may discard unused resources. New Type 0 editing resources
+receive their own font dictionary and replacement-specific ToUnicode mapping,
+so shared glyph IDs do not cause spaces to extract as NBSP or mutate mappings
+used by unchanged text. Ambiguous glyph-to-character mappings are not reused.
+Replacement extraction is validated before publishing the
+result. Unsupported/missing/ambiguous fonts fall back explicitly through the
+existing default Latin/CJK font policy, never silently. `JobResponse.textStyle`
+reports `sourceFont`, actual `fontName`, retained `fontSize`, `fontSubstituted`
+and `reason`; warnings and the H5 success message explain default substitution.
+Mixed point sizes cannot be normalized silently by a combined line edit.
+
+H5 previews reuse the loaded pdf.js source span's font family/style and scale
+the original point size through the actual viewport transform, not an estimated
+bounding-box-height ratio or a fixed Arial family. The editor title shows the
+parsed font/size; its minimum width covers both the source range and original
+preview text. Browser preview font availability does not guarantee that the
+server can re-embed a PDF subset; the job's actual font metadata is authoritative.
+Only text jobs poll initially at 150ms with a 1.5x backoff capped at 1 second;
+other jobs retain the default interval. Results still require a new PDF parse
+and viewport-local rendering; incremental reuse of unchanged canvases/fonts is
+deferred until the document/render-task lifecycle has dedicated coverage.
+
 General Adobe-style native replacement remains unsupported. It requires rewriting
 content-stream text operators, retaining or subsetting font and encoding
 resources, preserving ligatures and line metrics, and handling rotated pages

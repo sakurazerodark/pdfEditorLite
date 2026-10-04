@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT))
 
 from app import main  # noqa: E402
 from app import ocr  # noqa: E402
+from app.text_fonts import ReplacementFont
 
 
 @pytest.fixture()
@@ -231,6 +232,10 @@ def test_openapi_exposes_frontend_contract(client):
     assert "pageNum" not in schema["components"]["schemas"]["TextEditOperation"]["required"]
     assert {"type": "null"} in page_hint["anyOf"]
     assert {"type": "integer", "minimum": 1} in page_hint["anyOf"]
+    assert "baselinePdfX" in schema["components"]["schemas"]["TextRun"]["properties"]
+    assert "baselinePdfY" in schema["components"]["schemas"]["TextRun"]["properties"]
+    assert "textStyle" in schema["components"]["schemas"]["JobResponse"]["properties"]
+    assert set(schema["components"]["schemas"]["TextEditStyle"]["properties"]) == {"sourceFont", "fontName", "fontSize", "fontSubstituted", "reason"}
     file_response = schema["paths"]["/documents/{document_id}/file"]["get"]["responses"]["200"]
     assert file_response["content"]["application/pdf"]["schema"]["type"] == "string"
     assert file_response["content"]["application/pdf"]["schema"]["format"] == "binary"
@@ -613,7 +618,7 @@ def test_visual_text_expansion_cannot_cover_neighbors_or_leave_page(client, barr
 
 
 def test_text_width_uses_the_font_selected_for_insertion(client, monkeypatch):
-    monkeypatch.setattr(main, "get_font_options", lambda text: {"fontname": "cour"})
+    monkeypatch.setattr(main, "select_replacement_font", lambda page, source_name, text, fallback: ReplacementFont(fitz.Font("cour"), {"fontname": "cour"}, source_name, True, "test font"))
     uploaded = upload_valid_pdf(client, pdf_bytes=make_pdf_bytes())
     replacement = "........"
     assert fitz.get_text_length(replacement, fontname="helv", fontsize=12) < fitz.get_text_length("Hello", fontsize=12)
@@ -622,6 +627,138 @@ def test_text_width_uses_the_font_selected_for_insertion(client, monkeypatch):
     assert refused["errorCode"] == "replacement_overflow"
     job, _ = submit_expanding_text(client, uploaded, replacement)
     assert job["status"] == "succeeded", job.get("error")
+
+
+@pytest.mark.parametrize("font_name", ["helv", "hebo", "heit", "hebi", "cour", "cobo", "coit", "cobi", "tiro", "tibo", "tiit", "tibi"])
+def test_visual_edit_preserves_standard_font_point_size_and_baseline(client, font_name):
+    with fitz.open() as document:
+        page = document.new_page(width=300, height=200)
+        page.insert_text((36, 60), "Hello", fontname=font_name, fontsize=13.75)
+        source_bytes = document.tobytes()
+    uploaded = upload_valid_pdf(client, pdf_bytes=source_bytes)
+    job, run = submit_expanding_text(client, uploaded, "Hi", page_num=1)
+    assert job["status"] == "succeeded", job.get("error")
+    assert job["textStyle"]["fontSubstituted"] is False
+    assert job["textStyle"]["fontSize"] == 13.75
+    assert run["fontSize"] == 13.75
+    assert run["baselinePdfX"] == 36
+    assert run["baselinePdfY"] == 140
+    with fitz.open(stream=client.get(f"/documents/{job['resultDocumentId']}/file").content, filetype="pdf") as result:
+        span = next(span for block in result[0].get_text("dict")["blocks"] for line in block["lines"] for span in line["spans"] if span["text"] == "Hi")
+        assert span["font"] == run["font"]
+        assert span["size"] == pytest.approx(13.75)
+        assert span["origin"] == pytest.approx((36, 60))
+
+
+@pytest.mark.parametrize("subset,replacement,substituted", [(False, "Help", False), (True, "Ho", False), (True, "Hip", True)])
+def test_embedded_font_reuse_checks_subset_character_coverage(client, subset, replacement, substituted):
+    with fitz.open() as document:
+        page = document.new_page(width=300, height=200)
+        page.insert_font(fontname="EmbeddedFixture", fontbuffer=fitz.Font("cour").buffer)
+        page.insert_text((36, 60), "Hello", fontname="EmbeddedFixture", fontsize=9.25)
+        if subset:
+            document.subset_fonts()
+        source_bytes = document.tobytes()
+    uploaded = upload_valid_pdf(client, pdf_bytes=source_bytes)
+    job, run = submit_expanding_text(client, uploaded, replacement, page_num=1)
+    assert job["status"] == "succeeded", job.get("error")
+    assert job["textStyle"]["fontSubstituted"] is substituted
+    assert job["textStyle"]["fontSize"] == 9.25
+    if substituted:
+        assert any("已替换为默认字体" in warning for warning in job["warnings"])
+        assert "覆盖" in job["textStyle"]["reason"]
+    with fitz.open(stream=client.get(f"/documents/{job['resultDocumentId']}/file").content, filetype="pdf") as result:
+        span = next(span for block in result[0].get_text("dict")["blocks"] for line in block["lines"] for span in line["spans"] if span["text"] == replacement)
+        assert span["size"] == pytest.approx(9.25)
+        assert span["origin"] == pytest.approx((36, 60))
+        if not substituted:
+            assert span["font"] == run["font"]
+
+
+def test_unavailable_original_font_is_explicitly_replaced_without_resizing(client):
+    with fitz.open() as source:
+        page = source.new_page(width=300, height=200)
+        page.insert_font(fontname="EmbeddedFixture", fontbuffer=fitz.Font("cour").buffer)
+        page.insert_text((36, 60), "Hello", fontname="EmbeddedFixture", fontsize=12)
+        source_bytes = source.tobytes()
+    with pikepdf.Pdf.open(io.BytesIO(source_bytes)) as document:
+        for resource in document.objects:
+            if isinstance(resource, pikepdf.Dictionary) and resource.get("/Type") == pikepdf.Name("/FontDescriptor"):
+                for key in ("/FontFile", "/FontFile2", "/FontFile3"):
+                    if key in resource:
+                        del resource[key]
+        output = io.BytesIO()
+        document.save(output)
+    uploaded = upload_valid_pdf(client, pdf_bytes=output.getvalue())
+    job, run = submit_expanding_text(client, uploaded, "Hi", page_num=1)
+    assert job["status"] == "succeeded", job.get("error")
+    assert job["textStyle"]["sourceFont"] == run["font"]
+    assert job["textStyle"]["fontSubstituted"] is True
+    assert job["textStyle"]["fontSize"] == run["fontSize"]
+    assert any("已替换为默认字体" in warning for warning in job["warnings"])
+
+
+def test_known_original_family_can_use_a_complete_system_font(client):
+    font_file = Path("C:/Windows/Fonts/cour.ttf")
+    if not font_file.is_file():
+        pytest.skip("The original Courier New system font is not installed")
+    with fitz.open() as document:
+        page = document.new_page(width=300, height=200)
+        page.insert_font(fontname="Fixture", fontfile=str(font_file))
+        page.insert_text((36, 60), "Hello", fontname="Fixture", fontsize=12)
+        source_bytes = document.tobytes()
+    with pikepdf.Pdf.open(io.BytesIO(source_bytes)) as document:
+        for resource in document.objects:
+            if isinstance(resource, pikepdf.Dictionary) and resource.get("/Type") == pikepdf.Name("/FontDescriptor"):
+                for key in ("/FontFile", "/FontFile2", "/FontFile3"):
+                    if key in resource:
+                        del resource[key]
+        output = io.BytesIO()
+        document.save(output)
+        source_bytes = output.getvalue()
+    uploaded = upload_valid_pdf(client, pdf_bytes=source_bytes)
+    replacement = "Help 111"
+    job, _ = submit_expanding_text(client, uploaded, replacement, page_num=1)
+    assert job["status"] == "succeeded", job.get("error")
+    assert job["textStyle"]["fontSubstituted"] is False
+    assert "Courier" in job["textStyle"]["fontName"]
+    assert job["textStyle"]["fontSize"] == 12
+    with fitz.open(stream=client.get(f"/documents/{job['resultDocumentId']}/file").content, filetype="pdf") as result:
+        assert replacement in result[0].get_text()
+
+
+def test_reused_font_resource_does_not_overwrite_existing_page_font(client):
+    with fitz.open() as document:
+        page = document.new_page(width=300, height=200)
+        page.insert_font(fontname="PdfTextEdit0", fontbuffer=fitz.Font("cour").buffer)
+        page.insert_text((36, 120), "Unchanged text", fontname="PdfTextEdit0", fontsize=12)
+        page.insert_font(fontname="Fixture", fontbuffer=fitz.Font("cour").buffer)
+        page.insert_text((36, 60), "Hello", fontname="Fixture", fontsize=9.25)
+        source_bytes = document.tobytes()
+    uploaded = upload_valid_pdf(client, pdf_bytes=source_bytes)
+    job, _ = submit_expanding_text(client, uploaded, "Help", page_num=1)
+    assert job["status"] == "succeeded", job.get("error")
+    assert job["textStyle"]["fontSubstituted"] is False
+    result_bytes = client.get(f"/documents/{job['resultDocumentId']}/file").content
+    with fitz.open(stream=source_bytes, filetype="pdf") as source, fitz.open(stream=result_bytes, filetype="pdf") as result:
+        region = fitz.Rect(25, 100, 180, 140)
+        assert source[0].get_text(clip=region) == result[0].get_text(clip=region)
+        assert "Unchanged text" in result[0].get_text()
+        assert source[0].get_pixmap(clip=region, matrix=fitz.Matrix(2, 2)).samples == result[0].get_pixmap(clip=region, matrix=fitz.Matrix(2, 2)).samples
+    assert client.get(f"/documents/{uploaded['documentId']}/file").content == source_bytes
+
+
+def test_mixed_point_sizes_cannot_be_silently_normalized_in_a_line_edit(client):
+    with fitz.open() as document:
+        page = document.new_page(width=300, height=200)
+        page.insert_text((36, 60), "Hello", fontsize=12)
+        page.insert_text((65, 60), " world", fontsize=8)
+        source_bytes = document.tobytes()
+    uploaded = upload_valid_pdf(client, pdf_bytes=source_bytes)
+    layout = client.get(f"/documents/{uploaded['documentId']}/text-layout").json()
+    target = next(line["editTarget"] for block in layout["pages"][0]["blocks"] for line in block["lines"] if line.get("editTarget"))
+    assert "fixed-line" not in target["editModes"]
+    assert "不同字号" in target["editReason"]
 
 
 def test_native_text_expansion_is_explicitly_rejected(client):
