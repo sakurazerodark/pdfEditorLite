@@ -852,6 +852,30 @@ def test_embedded_font_reuse_checks_subset_character_coverage(client, subset, re
             assert span["font"] == run["font"]
 
 
+def test_repeated_visual_edits_reuse_embedded_font_resources(client):
+    font_file = Path("C:/Windows/Fonts/cour.ttf")
+    if not font_file.is_file():
+        pytest.skip("The original Courier New system font is not installed")
+    with fitz.open() as document:
+        page = document.new_page(width=300, height=200)
+        page.insert_font(fontname="Fixture", fontfile=str(font_file))
+        page.insert_text((36, 60), "Hello", fontname="Fixture", fontsize=12)
+        source_bytes = document.tobytes()
+    uploaded = upload_valid_pdf(client, pdf_bytes=source_bytes)
+    first, _ = submit_expanding_text(client, uploaded, "Hi")
+    assert first["status"] == "succeeded", first.get("error") or first
+    first_bytes = client.get(f"/documents/{first['resultDocumentId']}/file").content
+    assert len(first_bytes) <= len(source_bytes)
+    second, _ = submit_expanding_text(client, first["document"], "Hey", expected_text="Hi")
+    assert second["status"] == "succeeded", second.get("error") or second
+    second_bytes = client.get(f"/documents/{second['resultDocumentId']}/file").content
+    assert len(second_bytes) <= len(first_bytes) + 8192
+    with pikepdf.Pdf.open(io.BytesIO(second_bytes)) as document:
+        assert len(document.pages) == 1
+    with fitz.open(stream=second_bytes, filetype="pdf") as document:
+        assert "Hey" in document[0].get_text()
+
+
 def test_unavailable_original_font_is_explicitly_replaced_without_resizing(client):
     with fitz.open() as source:
         page = source.new_page(width=300, height=200)
@@ -900,7 +924,9 @@ def test_known_original_family_can_use_a_complete_system_font(client):
     assert job["textStyle"]["fontSubstituted"] is False
     assert "Courier" in job["textStyle"]["fontName"]
     assert job["textStyle"]["fontSize"] == 12
-    with fitz.open(stream=client.get(f"/documents/{job['resultDocumentId']}/file").content, filetype="pdf") as result:
+    result_bytes = client.get(f"/documents/{job['resultDocumentId']}/file").content
+    assert len(result_bytes) < 100_000
+    with fitz.open(stream=result_bytes, filetype="pdf") as result:
         assert replacement in result[0].get_text()
 
 

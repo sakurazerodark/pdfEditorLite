@@ -672,6 +672,66 @@ test('ordinary Enter submits the replacement, polls the job and renders result P
   });
 });
 
+test('concurrent health checks share one request', async () => {
+  await withPdf([], async page => {
+    const result = await page.evaluate(async () => {
+      const { assertBackendReady } = await import('/src/api/backendHealth.js');
+      const originalFetch = window.fetch;
+      let calls = 0;
+      window.fetch = async url => {
+        if (new URL(url, window.location.href).pathname !== '/health') return originalFetch(url);
+        calls += 1;
+        await new Promise(resolve => setTimeout(resolve, 10));
+        return new Response(JSON.stringify({ status: 'ok' }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      };
+      try {
+        const [first, second] = await Promise.all([
+          assertBackendReady({ force: true }),
+          assertBackendReady({ force: true })
+        ]);
+        return { calls, sameStatus: first.status === second.status };
+      } finally {
+        window.fetch = originalFetch;
+      }
+    });
+    assert.deepEqual(result, { calls: 1, sameStatus: true });
+  });
+});
+
+test('concurrent waits for one job share a single polling stream', async () => {
+  await withPdf([], async page => {
+    const result = await page.evaluate(async () => {
+      const { waitForJob } = await import('/src/api/jobApi.js');
+      const originalFetch = window.fetch;
+      const requests = [];
+      let statusCalls = 0;
+      window.fetch = async url => {
+        const parsed = new URL(url, window.location.href);
+        requests.push(`${parsed.pathname}${parsed.search}`);
+        statusCalls += 1;
+        const payload = statusCalls === 1
+          ? { jobId: 'shared-job', status: 'running' }
+          : { jobId: 'shared-job', status: 'succeeded', resultDocumentId: 'result' };
+        return new Response(JSON.stringify(payload), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      };
+      try {
+        const [first, second] = await Promise.all([
+          waitForJob('shared-job', { intervalMs: 1, maxIntervalMs: 2 }),
+          waitForJob('shared-job', { intervalMs: 1, maxIntervalMs: 2 })
+        ]);
+        return { requests, sameResult: first === second, resultDocumentId: first.resultDocumentId };
+      } finally {
+        window.fetch = originalFetch;
+      }
+    });
+    assert.deepEqual(result, {
+      requests: ['/jobs/shared-job', '/jobs/shared-job'],
+      sameResult: true,
+      resultDocumentId: 'result'
+    });
+  });
+});
+
 test('pending submission uses readable progress text and removes the old editing overlay', async () => {
   await withPdf([], async page => {
     await dragLines(page, [0]);

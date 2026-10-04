@@ -1,6 +1,8 @@
 import { parseJsonResponse, toUrl } from './backendClient.js';
 import { createRequestId } from './requestIds.js';
 
+const pendingJobPolls = new Map();
+
 export const createExportJob = async (documentId, draft) => {
   const payload = {
     ...(draft || {}),
@@ -37,7 +39,7 @@ export const getDocumentDownload = async (documentId) => {
   return parseJsonResponse(response);
 };
 
-export const waitForJob = async (
+const waitForJobInternal = async (
   jobId,
   { intervalMs = 1000, timeoutMs = 120000, maxIntervalMs = intervalMs, backoffFactor = 1 } = {}
 ) => {
@@ -61,4 +63,20 @@ export const waitForJob = async (
   }
 
   throw new Error('Export job timed out');
+};
+
+export const waitForJob = (jobId, options = {}) => {
+  const key = String(jobId || '');
+  if (!key) return waitForJobInternal(jobId, options);
+
+  const pending = pendingJobPolls.get(key);
+  if (pending) return pending;
+
+  const request = waitForJobInternal(jobId, options);
+  pendingJobPolls.set(key, request);
+  const clearPending = () => {
+    if (pendingJobPolls.get(key) === request) pendingJobPolls.delete(key);
+  };
+  request.then(clearPending, clearPending);
+  return request;
 };

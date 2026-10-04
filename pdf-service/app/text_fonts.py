@@ -17,6 +17,15 @@ STANDARD_FONTS = {
     "timesitalic": "tiit", "timesbolditalic": "tibi",
 }
 
+BUILTIN_FAMILY_FONTS = {
+    "couriernew": "cour", "couriernewbold": "cobo",
+    "couriernewitalic": "coit", "couriernewbolditalic": "cobi",
+    "arial": "helv", "arialbold": "hebo",
+    "arialitalic": "heit", "arialbolditalic": "hebi",
+    "timesnewroman": "tiro", "timesnewromanbold": "tibo",
+    "timesnewromanitalic": "tiit", "timesnewromanbolditalic": "tibi",
+}
+
 SYSTEM_FONTS = {
     "couriernewpsmt": "cour.ttf", "couriernewpsboldmt": "courbd.ttf",
     "couriernewpsitalicmt": "couri.ttf", "couriernewpsbolditalicmt": "courbi.ttf",
@@ -29,6 +38,15 @@ SYSTEM_FONTS = {
 
 def normalized_font_name(name: str) -> str:
     return re.sub(r"[\s_-]", "", re.sub(r"^[A-Z]{6}\+", "", name)).lower()
+
+
+def font_family_key(name: str | None) -> str:
+    normalized = normalized_font_name(name or "")
+    for suffix in ("psmt", "regular", "roman", "mt"):
+        if normalized.endswith(suffix):
+            normalized = normalized[:-len(suffix)]
+            break
+    return normalized
 
 
 def unused_font_name(resources: list[tuple]) -> str:
@@ -95,33 +113,40 @@ class ReplacementFont:
     reason: str | None = None
     buffer: bytes | None = None
     glyph_bounds: dict[str, fitz.Rect] | None = None
+    reuse_xref: int | None = None
+
+    def _attach_unicode_map(self, document: fitz.Document, font_xref: int, text: str) -> None:
+        entries = [
+            f"<{self.font.has_glyph(ord(character), fallback=False):04x}> <{character.encode('utf-16-be').hex()}>"
+            for character in sorted(set(text))
+        ]
+        mapping = [
+            "/CIDInit /ProcSet findresource begin", "12 dict begin", "begincmap",
+            "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def",
+            "/CMapName /PdfTextEditUnicode def", "/CMapType 2 def",
+            "1 begincodespacerange", "<0000> <ffff>", "endcodespacerange",
+        ]
+        for offset in range(0, len(entries), 100):
+            chunk = entries[offset:offset + 100]
+            mapping.extend([f"{len(chunk)} beginbfchar", *chunk, "endbfchar"])
+        mapping.extend(["endcmap", "CMapName currentdict /CMap defineresource pop", "end", "end"])
+        unicode_xref = document.get_new_xref()
+        document.update_object(unicode_xref, "<<>>")
+        document.update_stream(unicode_xref, "\n".join(mapping).encode("ascii"))
+        document.xref_set_key(font_xref, "ToUnicode", f"{unicode_xref} 0 R")
 
     def register(self, page: fitz.Page, text: str) -> None:
-        if self.buffer:
-            font_name = self.options["fontname"]
+        font_name = self.options["fontname"]
+        document = page.parent
+        if self.reuse_xref is not None:
+            if document.xref_get_key(self.reuse_xref, "Encoding") != ("name", "/Identity-H"):
+                raise ValueError("The replacement font does not use the verified glyph encoding.")
+            document.xref_set_key(page.xref, f"Resources/Font/{font_name}", f"{self.reuse_xref} 0 R")
+        elif self.buffer:
             original_xref = page.insert_font(fontname=font_name, fontbuffer=self.buffer)
-            document = page.parent
             if document.xref_get_key(original_xref, "Encoding") != ("name", "/Identity-H"):
                 raise ValueError("The replacement font does not use the verified glyph encoding.")
-            entries = [
-                f"<{self.font.has_glyph(ord(character), fallback=False):04x}> <{character.encode('utf-16-be').hex()}>"
-                for character in sorted(set(text))
-            ]
-            mapping = ["/CIDInit /ProcSet findresource begin", "12 dict begin", "begincmap",
-                       "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def",
-                       "/CMapName /PdfTextEditUnicode def", "/CMapType 2 def",
-                       "1 begincodespacerange", "<0000> <ffff>", "endcodespacerange"]
-            for offset in range(0, len(entries), 100):
-                chunk = entries[offset:offset + 100]
-                mapping.extend([f"{len(chunk)} beginbfchar", *chunk, "endbfchar"])
-            mapping.extend(["endcmap", "CMapName currentdict /CMap defineresource pop", "end", "end"])
-            unicode_xref = document.get_new_xref()
-            document.update_object(unicode_xref, "<<>>")
-            document.update_stream(unicode_xref, "\n".join(mapping).encode("ascii"))
-            font_xref = document.get_new_xref()
-            document.update_object(font_xref, document.xref_object(original_xref))
-            document.xref_set_key(font_xref, "ToUnicode", f"{unicode_xref} 0 R")
-            document.xref_set_key(page.xref, f"Resources/Font/{font_name}", f"{font_xref} 0 R")
+            self._attach_unicode_map(document, original_xref, text)
 
     def style(self, font_size: float) -> dict[str, Any]:
         return {
@@ -140,9 +165,10 @@ def select_replacement_font(
     resources = None
     try:
         resources = page.get_fonts(full=True)
-        matches = {int(item[0]): item for item in resources if source_name and normalized_font_name(item[3]) == normalized_font_name(source_name)}
-        if len(matches) == 1:
-            resource = next(iter(matches.values()))
+        source_family = font_family_key(source_name)
+        matches = [item for item in resources if source_family and font_family_key(item[3]) == source_family]
+        if matches:
+            resource = sorted(matches, key=lambda item: not str(item[4]).startswith("PdfTextEdit"))[0]
             _, extension, font_type, buffer = page.parent.extract_font(resource[0])
             alias = STANDARD_FONTS.get(normalized_font_name(source_name or ""))
             if buffer and extension in {"ttf", "otf", "cff", "cid"}:
@@ -150,7 +176,7 @@ def select_replacement_font(
                 glyph_bounds = {}
                 if has_visible_glyphs(font, buffer, text, glyph_bounds):
                     name = unused_font_name(resources)
-                    return ReplacementFont(font, {"fontname": name}, source_name, False, buffer=buffer, glyph_bounds=glyph_bounds)
+                    return ReplacementFont(font, {"fontname": name}, source_name, False, glyph_bounds=glyph_bounds, reuse_xref=resource[0])
                 reason = "原嵌入字体/子集的字符映射或字形覆盖无法验证"
             elif alias and font_type == "Type1":
                 font = fitz.Font(fontname=alias)
@@ -161,6 +187,15 @@ def select_replacement_font(
                 reason = "原字体未嵌入或字体格式暂不支持安全复用"
     except Exception:
         reason = "原字体无法安全读取或重新嵌入"
+    builtin_alias = (
+        STANDARD_FONTS.get(normalized_font_name(source_name or ""))
+        or BUILTIN_FAMILY_FONTS.get(font_family_key(source_name))
+    )
+    if resources is not None and builtin_alias:
+        builtin_font = fitz.Font(fontname=builtin_alias)
+        if all(ord(character) <= 255 and builtin_font.has_glyph(ord(character), fallback=False) for character in text):
+            return ReplacementFont(builtin_font, {"fontname": builtin_alias}, source_name, False)
+
     filename = SYSTEM_FONTS.get(normalized_font_name(source_name or ""))
     if resources is not None and filename:
         path = Path("C:/Windows/Fonts") / filename
