@@ -110,8 +110,8 @@ export const createAnnotationController = ({ pdfState, nextZIndex, ensureZIndex 
     };
   
     const handleMouseUp = (e) => {
-      if (e.type === 'touchend' && e.cancelable) e.preventDefault();
       if (!isDrawing) return;
+      if (e.type === 'touchend' && e.cancelable) e.preventDefault();
       isDrawing = false;
       if (pdfState.currentTool === 'pan') return;
       
