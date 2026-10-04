@@ -82,6 +82,7 @@ export const submitDocumentTextEdits = async (documentId, payload = {}) => {
     requestId: payload?.requestId || createRequestId('text-edit'),
     operations: (payload.operations || []).map(operation => ({
       ...operation,
+      pageNum: operation.pageNum ?? null,
       allowHorizontalExpansion: operation.mode === 'fixed-line' && operation.allowHorizontalExpansion === true
     }))
   };

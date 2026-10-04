@@ -35,7 +35,7 @@ after(async () => {
   await server?.close();
 });
 
-const withPdf = async (blockedIndexes, verify, { submitError = null, jobError = null } = {}) => {
+const withPdf = async (blockedIndexes, verify, { submitError = null, jobError = null, beforeSubmissionResponse = null } = {}) => {
   const page = await browser.newPage();
   await page.setViewport({ width: 1400, height: 1000 });
   let layout;
@@ -51,7 +51,7 @@ const withPdf = async (blockedIndexes, verify, { submitError = null, jobError = 
     if (entry.type() === 'info' && entry.text().includes('[PDF text edit]')) infoLogs.push(entry.text());
   });
   await page.setRequestInterception(true);
-  page.on('request', request => {
+  page.on('request', async request => {
     const url = new URL(request.url());
     if (url.pathname.endsWith('/pdf.worker.min.js')) {
       void request.respond({ status: 200, contentType: 'application/javascript', headers: { 'Access-Control-Allow-Origin': '*' }, body: workerSource });
@@ -63,6 +63,7 @@ const withPdf = async (blockedIndexes, verify, { submitError = null, jobError = 
       void request.respond({ status: 204, headers: { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'POST', 'Access-Control-Allow-Headers': 'Content-Type' } });
     } else if (url.pathname.endsWith('/text-edits')) {
       submissions.push(JSON.parse(request.postData()));
+      if (beforeSubmissionResponse) await beforeSubmissionResponse(page);
       void request.respond({ status: submitError ? 422 : 200, contentType: 'application/json', headers: { 'Access-Control-Allow-Origin': '*' }, body: JSON.stringify(submitError ? { detail: submitError } : { jobId: 'fixture-job', status: 'queued' }) });
     } else if (url.pathname === '/jobs/fixture-job') {
       jobQueries.push(url.pathname);
@@ -194,6 +195,45 @@ test('editor masks the canvas once and grows horizontally without shrinking belo
   });
 });
 
+test('editing has an opaque ancestor layer and completely masks underlying canvas glyphs', async () => {
+  await withPdf([], async page => {
+    await dragLines(page, [0]);
+    await page.click('.text-run-editable-range');
+    await page.waitForFunction(() => document.activeElement?.classList.contains('text-run-editing'));
+    const opacity = await page.$eval('.text-run-editing', element => {
+      let effective = 1;
+      for (let ancestor = element; ancestor; ancestor = ancestor.parentElement) {
+        effective *= Number(getComputedStyle(ancestor).opacity);
+      }
+      return effective;
+    });
+    assert.equal(opacity, 1);
+    await page.evaluate(async () => {
+      await Promise.all(document.querySelector('.page-wrapper').getAnimations().map(animation => animation.finished));
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    const clip = await page.$eval('.text-run-editing', element => {
+      element.textContent = ' ';
+      element.style.caretColor = 'transparent';
+      window.getSelection().removeAllRanges();
+      const rect = element.getBoundingClientRect();
+      return { x: Math.ceil(rect.left + 2), y: Math.ceil(rect.top + 2), width: Math.floor(rect.width - 4), height: Math.floor(rect.height - 4) };
+    });
+    const withCanvas = await page.screenshot({ clip });
+    await page.$eval('.page-wrapper canvas', canvas => { canvas.style.visibility = 'hidden'; });
+    const withoutCanvas = await page.screenshot({ clip });
+    assert.ok(withCanvas.equals(withoutCanvas), 'Canvas glyphs must not show through the editing background');
+    await page.$eval('.page-wrapper canvas', canvas => { canvas.style.visibility = ''; });
+    await page.keyboard.press('Escape');
+    const previewOpacity = await page.evaluate(async () => {
+      const { toggleNativeTextEdit } = await import('/src/utils/pdfManager.js');
+      toggleNativeTextEdit();
+      return getComputedStyle(document.querySelector('.text-layer')).opacity;
+    });
+    assert.equal(previewOpacity, '0.25');
+  });
+});
+
 test('after multiline rejection each safe highlighted run is still clickable', async () => {
   await withPdf([1], async page => {
     await dragLines(page, [0, 1]);
@@ -247,10 +287,14 @@ test('ordinary Enter submits the replacement, polls the job and renders result P
     await page.waitForFunction(() => [...document.querySelectorAll('.text-layer span')].some(span => span.textContent === 'Changed'));
     assert.equal(submissions.length, 1);
     assert.equal(submissions[0].operations[0].replacementText, 'Changed');
+    assert.equal(submissions[0].operations[0].pageNum, 1);
     assert.equal(submissions[0].operations[0].allowHorizontalExpansion, true);
     assert.equal(submissions[0].operations[0].expectedText, 'First editable line');
     assert.equal(submissions[0].contentVersion, 'fixture-v1');
     assert.equal(submissions[0].layoutVersion, 'fixture-layout');
+    const timings = await page.evaluate(() => window.__PDF_TEXT_EDIT_LOG__.filter(entry => entry.event === 'finish:stage'));
+    assert.deepEqual(timings.map(entry => entry.stage), ['backend-ready', 'backend-document', 'backend-capability', 'text-layout', 'submit-job', 'wait-for-job', 'download-result', 'render-result']);
+    assert.ok(timings.every(entry => entry.durationMs >= 0 && entry.totalMs >= entry.durationMs));
     assert.equal(jobQueries.length, 1);
     const result = await page.evaluate(async () => {
       const { pdfState } = await import('/src/utils/pdfState.js');
@@ -265,6 +309,35 @@ test('ordinary Enter submits the replacement, polls the job and renders result P
     assert.ok(!result.text.includes('First editable line'));
     assert.ok(result.text.includes('Second editable line'));
   });
+});
+
+test('pending submission uses readable progress text and removes the old editing overlay', async () => {
+  await withPdf([], async page => {
+    await dragLines(page, [0]);
+    await page.click('.text-run-editable-range');
+    await page.waitForFunction(() => document.activeElement?.classList.contains('text-run-editing'));
+    await page.evaluate(() => {
+      window.progressMessages = [];
+      new MutationObserver(() => window.progressMessages.push(document.getElementById('loading').innerText))
+        .observe(document.getElementById('loading'), { childList: true, subtree: true, characterData: true });
+    });
+    await page.keyboard.type('Changed');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => Boolean(window.pendingEditSnapshot));
+    const pending = await page.evaluate(() => window.pendingEditSnapshot);
+    assert.equal(pending.progress, '正在提交文字替换任务...');
+    assert.equal(pending.overlays, 0);
+    assert.equal(pending.ranges, 0);
+    await page.waitForFunction(() => window.__PDF_TEXT_EDIT_LOG__.some(entry => entry.event === 'finish:rendered'));
+    assert.ok(await page.evaluate(() => window.progressMessages.includes('正在替换 PDF 文本...')));
+    assert.ok(await page.evaluate(() => window.toasts.some(message => /文字已替换（耗时 \d+\.\d 秒）/.test(message))));
+  }, { beforeSubmissionResponse: page => page.evaluate(() => {
+    window.pendingEditSnapshot = {
+      progress: document.getElementById('loading').innerText,
+      overlays: document.querySelectorAll('[data-native-text-line-overlay]').length,
+      ranges: document.querySelectorAll('.text-run-editable-range').length
+    };
+  }) });
 });
 
 test('unchanged text reports no submission and explains why ranges are cleared', async () => {

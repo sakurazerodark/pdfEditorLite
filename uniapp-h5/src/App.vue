@@ -287,6 +287,7 @@ body {
   pointer-events: auto;
 }
 .text-layer.native-text-edit {
+  opacity: 1;
   pointer-events: auto;
 }
 .text-layer.native-text-edit span {

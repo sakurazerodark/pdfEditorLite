@@ -2343,6 +2343,17 @@ const finishNativeTextInlineEdit = async (element, commit, reason = 'unspecified
     nativeTextEditDebug('finish:ignored', { reason: 'state-mismatch' });
     return;
   }
+  const startedAt = performance.now();
+  let stageStartedAt = startedAt;
+  const reportStage = (stage) => {
+    const completedAt = performance.now();
+    nativeTextEditDebug('finish:stage', {
+      stage,
+      durationMs: Math.round(completedAt - stageStartedAt),
+      totalMs: Math.round(completedAt - startedAt)
+    });
+    stageStartedAt = completedAt;
+  };
   stopNativeTextEditTrace(`finish:${reason}`);
   nativeTextEditState.selectedRun = null;
   nativeTextEditState.selectedMode = null;
@@ -2355,7 +2366,7 @@ const finishNativeTextInlineEdit = async (element, commit, reason = 'unspecified
   element.onblur = null;
   element.onpointerdown = null;
   const removeLineOverlay = () => {
-    if (element.dataset.nativeTextLineOverlay === 'true') {
+    if (element.dataset.nativeTextLineOverlay === 'true' && element.isConnected) {
       nativeTextEditDebug('overlay:remove', { reason: 'finish', runId: run.id, text: element.textContent });
       element.remove();
     }
@@ -2381,8 +2392,12 @@ const finishNativeTextInlineEdit = async (element, commit, reason = 'unspecified
   const tab = pdfState.tabs.find(item => item.id === pdfState.activeTabId);
   if (!tab) {
     nativeTextEditDebug('finish:abort', { reason: 'active-tab-missing' });
+    removeLineOverlay();
+    clearTextRangeIndicators('finish:active-tab-missing');
     return;
   }
+  removeLineOverlay();
+  clearTextRangeIndicators('finish:submit');
   nativeTextEditDebug('finish:submit', {
     documentId: tab.documentId,
     pageNum: run.pageNum,
@@ -2396,19 +2411,24 @@ const finishNativeTextInlineEdit = async (element, commit, reason = 'unspecified
   nativeTextEditState.pending = true;
   const loading = document.getElementById('loading');
   if (loading) {
-    loading.innerText = '姝ｅ湪鏇挎崲 PDF 鏂囨湰...';
+    loading.innerText = '正在替换 PDF 文本...';
     loading.style.display = 'block';
   }
   try {
     await assertBackendReady();
+    reportStage('backend-ready');
     await ensureBackendDocument(tab);
+    reportStage('backend-document');
     await assertBackendCapability({
       document: tab,
       capability: mode === 'native-content-stream' ? 'nativeContentStream' : 'fixedLineVisualReplacement',
       label: '受限文字替换'
     });
+    reportStage('backend-capability');
     const cacheKey = `${tab.documentId}:${tab.contentVersion || tab.bytesId || ''}:${run.pageNum}`;
     const layout = textLayoutCache.get(cacheKey) || await getTextLayoutForTab(tab, run.pageNum);
+    reportStage('text-layout');
+    if (loading) loading.innerText = '正在提交文字替换任务...';
     const accepted = await submitDocumentTextEdits(tab.documentId, {
       sourceRevision: layout.sourceRevision,
       contentVersion: layout.contentVersion,
@@ -2418,6 +2438,7 @@ const finishNativeTextInlineEdit = async (element, commit, reason = 'unspecified
         operationId: createRequestId('text-op'),
         op: 'replace',
         spanId: run.id,
+        pageNum: run.pageNum,
         lineId: run.lineId,
         spanIds: run.spanIds,
         expectedText: run.text,
@@ -2427,15 +2448,20 @@ const finishNativeTextInlineEdit = async (element, commit, reason = 'unspecified
         allowHorizontalExpansion: mode === 'fixed-line'
       }]
     });
+    reportStage('submit-job');
     nativeTextEditDebug('finish:job-accepted', { jobId: accepted?.jobId || null, response: accepted });
+    if (loading) loading.innerText = '正在等待后端替换文本...';
     const completed = accepted?.jobId ? await waitForJob(accepted.jobId) : accepted;
+    reportStage('wait-for-job');
     nativeTextEditDebug('finish:job-completed', { jobId: accepted?.jobId || null, response: completed });
     if (!completed?.resultDocumentId) {
       throw new Error(completed?.error || 'The text edit did not return a result document.');
     }
     const resultDocumentId = completed.resultDocumentId;
+    if (loading) loading.innerText = '正在读取替换结果...';
     const documentMetadata = completed.document || await getDocument(resultDocumentId);
     const resultBytes = await fetchPdfBytes(completed.readUrl || documentMetadata.readUrl || completed.downloadUrl);
+    reportStage('download-result');
     nativeTextEditDebug('finish:result-loaded', {
       sourceDocumentId: tab.documentId,
       resultDocumentId,
@@ -2446,12 +2472,15 @@ const finishNativeTextInlineEdit = async (element, commit, reason = 'unspecified
     applyDocumentMetadataToSession(tab, { ...documentMetadata, documentId: resultDocumentId });
     textLayoutCache.clear();
     element.textContent = replacementText;
+    if (loading) loading.innerText = '正在渲染替换后的 PDF...';
     await renderPdfFromBytes(resultBytes, tab.bytesId);
+    reportStage('render-result');
     nativeTextEditDebug('finish:rendered', { documentId: tab.documentId, contentVersion: tab.contentVersion, pageCount: pdfState.numPages });
     if (window.saveHistoryState) window.saveHistoryState('Replace PDF text');
     const warning = (completed.warnings || []).join(' ');
     const modeLabel = mode === 'native-content-stream' ? '原生内容流编辑' : '单行视觉重绘';
-    if (window.showToast) window.showToast(`文字已替换。实际模式：${modeLabel}。${mode === 'fixed-line' ? '该模式不会原位改写 PDF 内容流。' : ''}${warning}`, 7000);
+    const elapsedSeconds = ((performance.now() - startedAt) / 1000).toFixed(1);
+    if (window.showToast) window.showToast(`文字已替换（耗时 ${elapsedSeconds} 秒）。实际模式：${modeLabel}。${mode === 'fixed-line' ? '该模式不会原位改写 PDF 内容流。' : ''}${warning}`, 7000);
   } catch (error) {
     nativeTextEditDebug('finish:error', { message: error?.message || String(error), name: error?.name || null, errorCode: error?.code || null });
     element.textContent = originalText;
@@ -2464,7 +2493,7 @@ const finishNativeTextInlineEdit = async (element, commit, reason = 'unspecified
     if (window.showToast) window.showToast(`文字替换失败：${message}`, 7000);
   } finally {
     nativeTextEditState.pending = false;
-    nativeTextEditDebug('finish:done', { runId: run.id, elementConnected: Boolean(element?.isConnected) });
+    nativeTextEditDebug('finish:done', { runId: run.id, elementConnected: Boolean(element?.isConnected), totalMs: Math.round(performance.now() - startedAt) });
     if (loading) loading.style.display = 'none';
   }
 };

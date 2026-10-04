@@ -311,6 +311,7 @@ class TextEditOperation(BaseModel):
     operationId: str | None = None
     op: str = "replace"
     spanId: str
+    pageNum: int | None = Field(default=None, ge=1)
     lineId: str | None = None
     spanIds: list[str] = Field(default_factory=list)
     expectedText: str
@@ -1200,7 +1201,7 @@ def apply_text_edit_job(document_id: str, payload: dict[str, Any], base_url: str
     mode = str(operation.get("mode") or "fixed-line")
     if operation.get("op") != "replace" or mode not in {"fixed-line", "native-content-stream"}:
         raise HTTPException(status_code=422, detail={"code": "unsupported_text_operation", "message": "The requested text replacement mode is not supported."})
-    layout = extract_text_layout(document_id)
+    layout = extract_text_layout(document_id, operation.get("pageNum"))
     run = None
     line_id = operation.get("lineId")
     span_ids = [str(span_id) for span_id in (operation.get("spanIds") or []) if span_id]

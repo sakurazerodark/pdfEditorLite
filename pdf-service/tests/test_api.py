@@ -226,6 +226,11 @@ def test_openapi_exposes_frontend_contract(client):
     expansion = schema["components"]["schemas"]["TextEditOperation"]["properties"]["allowHorizontalExpansion"]
     assert expansion["type"] == "boolean"
     assert expansion["default"] is False
+    page_hint = schema["components"]["schemas"]["TextEditOperation"]["properties"]["pageNum"]
+    assert page_hint.get("default") is None
+    assert "pageNum" not in schema["components"]["schemas"]["TextEditOperation"]["required"]
+    assert {"type": "null"} in page_hint["anyOf"]
+    assert {"type": "integer", "minimum": 1} in page_hint["anyOf"]
     file_response = schema["paths"]["/documents/{document_id}/file"]["get"]["responses"]["200"]
     assert file_response["content"]["application/pdf"]["schema"]["type"] == "string"
     assert file_response["content"]["application/pdf"]["schema"]["format"] == "binary"
@@ -458,7 +463,7 @@ def test_visual_text_edit_is_blocked_when_artwork_overlaps(client):
     assert job["errorCode"] == "text_edit_mode_unsupported"
 
 
-def submit_expanding_text(client, uploaded, replacement, *, expand=True, mode="fixed-line"):
+def submit_expanding_text(client, uploaded, replacement, *, expand=True, mode="fixed-line", page_num=None):
     layout = client.get(f"/documents/{uploaded['documentId']}/text-layout").json()
     run = next(
         run for page in layout["pages"] for block in page["blocks"]
@@ -468,15 +473,75 @@ def submit_expanding_text(client, uploaded, replacement, *, expand=True, mode="f
         f"/documents/{uploaded['documentId']}/text-edits",
         json={
             "sourceRevision": uploaded["revision"], "contentVersion": layout["contentVersion"],
-            "layoutVersion": layout["layoutVersion"], "requestId": f"expand-{expand}-{mode}-{replacement}",
+            "layoutVersion": layout["layoutVersion"], "requestId": f"expand-{expand}-{mode}-{replacement}-{page_num}",
             "operations": [{
                 "spanId": run["id"], "expectedText": run["text"], "expectedTextHash": run["textHash"],
-                "replacementText": replacement, "mode": mode, "allowHorizontalExpansion": expand,
+                "replacementText": replacement, "mode": mode, "allowHorizontalExpansion": expand, "pageNum": page_num,
             }],
         },
     )
     assert response.status_code == 200
     return wait_for_job(client, response), run
+
+
+@pytest.mark.parametrize("page_num", [None, 1])
+def test_text_job_uses_page_hint_but_preserves_legacy_lookup_and_other_pages(client, monkeypatch, page_num):
+    with fitz.open() as document:
+        for page_index in range(3):
+            page = document.new_page(width=300, height=200)
+            page.insert_text((36, 60), "Hello", fontsize=12)
+        source_bytes = document.tobytes()
+    uploaded = upload_valid_pdf(client, pdf_bytes=source_bytes)
+    observed_pages = []
+    original_extract = main.extract_text_layout
+
+    def tracked_extract(document_id, page_number=None, **kwargs):
+        observed_pages.append(page_number)
+        return original_extract(document_id, page_number, **kwargs)
+
+    monkeypatch.setattr(main, "extract_text_layout", tracked_extract)
+    job, _ = submit_expanding_text(client, uploaded, "Hi", page_num=page_num)
+    assert job["status"] == "succeeded", job.get("error")
+    assert observed_pages == [None, page_num]
+    assert job["payload"]["operations"][0]["pageNum"] == page_num
+    result_bytes = client.get(f"/documents/{job['resultDocumentId']}/file").content
+    with fitz.open(stream=source_bytes, filetype="pdf") as source, fitz.open(stream=result_bytes, filetype="pdf") as result:
+        assert "Hi" in result[0].get_text()
+        assert "Hello" not in result[0].get_text()
+        for page_index in (1, 2):
+            assert "Hello" in result[page_index].get_text()
+            assert source[page_index].get_pixmap().samples == result[page_index].get_pixmap().samples
+
+
+@pytest.mark.parametrize("page_num", [2, 3])
+def test_text_job_does_not_trust_a_wrong_page_hint(client, page_num):
+    with fitz.open() as document:
+        for page_index in range(2):
+            page = document.new_page(width=300, height=200)
+            page.insert_text((36, 60), "Hello", fontsize=12)
+        source_bytes = document.tobytes()
+    uploaded = upload_valid_pdf(client, pdf_bytes=source_bytes)
+    job, _ = submit_expanding_text(client, uploaded, "Hi", page_num=page_num)
+    assert job["status"] == "failed"
+    if page_num == 2:
+        assert job["errorCode"] == "stale_text_span"
+    assert not job["resultDocumentId"]
+    assert client.get(f"/documents/{uploaded['documentId']}/file").content == source_bytes
+
+
+@pytest.mark.parametrize("page_num", [0, -1, "not-a-page"])
+def test_text_edit_page_hint_has_a_validated_api_type(client, page_num):
+    uploaded = upload_valid_pdf(client, pdf_bytes=make_pdf_bytes())
+    response = client.post(
+        f"/documents/{uploaded['documentId']}/text-edits",
+        json={
+            "sourceRevision": uploaded["revision"], "contentVersion": uploaded["contentVersion"],
+            "layoutVersion": main.TEXT_LAYOUT_VERSION, "requestId": "invalid-page-hint",
+            "operations": [{"spanId": "untrusted", "expectedText": "Hello", "replacementText": "Hi", "pageNum": page_num}],
+        },
+    )
+    assert response.status_code == 422
+    assert any(error["loc"] == ["body", "operations", 0, "pageNum"] for error in response.json()["detail"])
 
 
 def test_visual_text_can_expand_into_white_space_without_changing_other_content(client):

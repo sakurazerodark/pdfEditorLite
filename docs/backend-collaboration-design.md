@@ -339,6 +339,21 @@ source spans remain transparent to avoid duplicating canvas glyphs. The
 overlay grows with input and retains the original minimum width to mask old
 text when shortened. Preview growth does not bypass backend safety checks;
 cancelled and failed edits remove the overlay and leave source bytes unchanged.
+The original-text editing mode also overrides pdf.js's default 25% opacity on
+the parent text layer; an opaque child background alone cannot mask canvas
+glyphs under a translucent ancestor. Normal preview retains pdf.js opacity.
+Submitting removes the temporary editor and range markers immediately rather
+than leaving an editable-looking overlay while the job runs. Progress messages
+and `finish:stage` timings distinguish submission, job execution, download,
+and rendering.
+
+Text operations accept an optional validated `pageNum` hint. H5 sends the
+selected run's page, and the worker re-extracts that page's authoritative layout
+instead of all pages. IDs, expected text/hash, content/layout versions, source
+revision, signature and expansion checks remain enforced. A wrong page hint
+fails rather than searching another page or accepting client geometry; absent
+hints retain legacy all-page lookup. Document-wide signature checks are not
+restricted to the hinted page.
 
 General Adobe-style native replacement remains unsupported. It requires rewriting
 content-stream text operators, retaining or subsetting font and encoding
