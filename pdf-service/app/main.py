@@ -5,6 +5,7 @@ import os
 import uuid
 import importlib
 import hashlib
+import logging
 import shutil
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -30,6 +31,18 @@ from .text_edit_engine import (
     native_text_engine_available,
     replace_native_text_run,
 )
+
+
+logger = logging.getLogger("pdf-service.text-edit")
+
+
+def _text_edit_debug_enabled() -> bool:
+    return os.getenv("PDF_SERVICE_TEXT_EDIT_DEBUG", "0").strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _text_edit_debug(event: str, **details: Any) -> None:
+    if _text_edit_debug_enabled():
+        logger.warning("[text-edit] %s %s", event, details)
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -261,11 +274,14 @@ class TextRun(BaseModel):
     editReason: str | None = None
     editable: bool = False
     reason: str | None = None
+    lineId: str | None = None
+    spanIds: list[str] = Field(default_factory=list)
 
 
 class TextLine(BaseModel):
     id: str
     runs: list[TextRun]
+    editTarget: TextRun | None = None
 
 
 class TextBlock(BaseModel):
@@ -295,6 +311,8 @@ class TextEditOperation(BaseModel):
     operationId: str | None = None
     op: str = "replace"
     spanId: str
+    lineId: str | None = None
+    spanIds: list[str] = Field(default_factory=list)
     expectedText: str
     expectedTextHash: str | None = None
     replacementText: str
@@ -759,11 +777,28 @@ def _visual_replacement_block_reason(
         return inspect_error
     target = fitz.Rect(bbox)
     if target.is_empty:
+        _text_edit_debug("visual-block-empty-target", bbox=bbox)
         return "The source text geometry is unavailable."
-    target += (-0.75, -0.75, 0.75, 0.75)
-    if any(rect.intersects(target) for rect in other_text_boxes):
-        return "Visual replacement is disabled where other text overlaps the source text."
-    return next((message for rect, message in blockers if rect.intersects(target)), None)
+    for rect in other_text_boxes:
+        intersection = target & rect
+        if not intersection.is_empty and intersection.get_area() > 0.25:
+            _text_edit_debug(
+                "visual-block-other-text",
+                target=tuple(round(value, 3) for value in target),
+                other=tuple(round(value, 3) for value in rect),
+                intersection_area=round(intersection.get_area(), 3),
+            )
+            return "Visual replacement is disabled where other text overlaps the source text."
+    for rect, message in blockers:
+        if rect.intersects(target):
+            _text_edit_debug(
+                "visual-block-artwork",
+                target=tuple(round(value, 3) for value in target),
+                blocker=tuple(round(value, 3) for value in rect),
+                message=message,
+            )
+            return message
+    return None
 
 
 def _visual_replacement_text_reason(text: str) -> str | None:
@@ -776,6 +811,110 @@ def _visual_replacement_text_reason(text: str) -> str | None:
     except HTTPException as exc:
         return str(exc.detail)
     return f"CJK visual replacement requires a font file. Set {CJK_FONT_ENV} or install a supported system font."
+
+
+def _line_edit_target(
+    line_id: str,
+    runs: list[dict[str, Any]],
+    source_indexes: list[int],
+    all_text_bboxes: list[fitz.Rect | None],
+    visual_blockers: list[tuple[fitz.Rect, str]],
+    visual_inspect_error: str | None,
+) -> dict[str, Any] | None:
+    """Build a safe fixed-line target for adjacent spans from one PDF line."""
+    if len(runs) < 2 or len(runs) != len(source_indexes):
+        _text_edit_debug("line-target-skip", lineId=line_id, runCount=len(runs), sourceIndexCount=len(source_indexes))
+        return None
+    ordered = sorted(
+        zip(runs, source_indexes),
+        key=lambda item: (float(item[0].get("pdfX") or 0), float(item[0].get("pdfY") or 0)),
+    )
+    max_font_size = max((float(run.get("fontSize") or 0) for run in runs), default=12.0)
+    max_gap = max(6.0, max_font_size * 1.75)
+    for previous, current in zip(ordered, ordered[1:]):
+        previous_run, _ = previous
+        current_run, _ = current
+        gap = float(current_run.get("pdfX") or 0) - (
+            float(previous_run.get("pdfX") or 0) + float(previous_run.get("pdfW") or 0)
+        )
+        if gap > max_gap:
+            _text_edit_debug("line-target-gap", lineId=line_id, gap=round(gap, 3), maxGap=round(max_gap, 3))
+            return None
+
+    member_indexes = set(source_indexes)
+    member_boxes = [all_text_bboxes[index] for index in member_indexes if 0 <= index < len(all_text_bboxes)]
+    member_boxes = [box for box in member_boxes if box is not None and not box.is_empty]
+    if not member_boxes:
+        _text_edit_debug("line-target-no-geometry", lineId=line_id, sourceIndexes=source_indexes)
+        return None
+    raw_bbox = [
+        min(box.x0 for box in member_boxes),
+        min(box.y0 for box in member_boxes),
+        max(box.x1 for box in member_boxes),
+        max(box.y1 for box in member_boxes),
+    ]
+    other_text_boxes = [
+        box for index, box in enumerate(all_text_bboxes)
+        if index not in member_indexes and box is not None and not box.is_empty
+    ]
+    reason = _visual_replacement_block_reason(raw_bbox, visual_blockers, visual_inspect_error, other_text_boxes)
+    text = "".join(str(run.get("text") or "") for run, _ in ordered)
+    text_font_reason = _visual_replacement_text_reason(text)
+    if not text.strip() or any(char in "\r\n" for char in text):
+        reason = reason or "The selected text must stay on one line."
+    elif text_font_reason:
+        reason = reason or text_font_reason
+    if reason:
+        edit_modes: list[str] = []
+    else:
+        edit_modes = ["fixed-line"]
+
+    pdf_rects = [
+        fitz.Rect(
+            float(run.get("pdfX") or 0),
+            float(run.get("pdfY") or 0),
+            float(run.get("pdfX") or 0) + float(run.get("pdfW") or 0),
+            float(run.get("pdfY") or 0) + float(run.get("pdfH") or 0),
+        )
+        for run, _ in ordered
+    ]
+    left = min(rect.x0 for rect in pdf_rects)
+    top = min(rect.y0 for rect in pdf_rects)
+    right = max(rect.x1 for rect in pdf_rects)
+    bottom = max(rect.y1 for rect in pdf_rects)
+    first = ordered[0][0]
+    colors = {run.get("color") for run, _ in ordered}
+    fonts = {run.get("font") for run, _ in ordered}
+    target = {
+        "id": f"line:{line_id}",
+        "lineId": line_id,
+        "spanIds": [run["id"] for run, _ in ordered],
+        "pageNum": first["pageNum"],
+        "text": text,
+        "textHash": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        "chars": [char for run, _ in ordered for char in (run.get("chars") or [])],
+        "font": next(iter(fonts)) if len(fonts) == 1 else None,
+        "fontSize": max_font_size or None,
+        "color": next(iter(colors)) if len(colors) == 1 else first.get("color"),
+        "pdfX": left,
+        "pdfY": top,
+        "pdfW": right - left,
+        "pdfH": bottom - top,
+        "editModes": edit_modes,
+        "editReason": reason,
+        "editable": bool(edit_modes),
+        "reason": reason,
+    }
+    _text_edit_debug(
+        "line-target",
+        lineId=line_id,
+        text=text,
+        spanIds=target["spanIds"],
+        bbox=[round(value, 3) for value in (left, top, right, bottom)],
+        editModes=edit_modes,
+        editReason=reason,
+    )
+    return target
 
 
 def extract_text_layout(
@@ -801,6 +940,17 @@ def extract_text_layout(
             page_num = page_index + 1
             page = document.load_page(page_index)
             visual_blockers, visual_inspect_error = _visual_replacement_blockers(page)
+            _text_edit_debug(
+                "layout-page",
+                documentId=document_id,
+                pageNum=page_num,
+                blockerCount=len(visual_blockers),
+                blockers=[
+                    {"rect": tuple(round(value, 3) for value in rect), "message": message}
+                    for rect, message in visual_blockers
+                ],
+                inspectError=visual_inspect_error,
+            )
             raw = page.get_text("rawdict")
             native_candidates = [
                 "".join(
@@ -827,12 +977,14 @@ def extract_text_layout(
                 lines: list[dict[str, Any]] = []
                 for line_index, line in enumerate(block.get("lines", [])):
                     runs: list[dict[str, Any]] = []
+                    line_source_indexes: list[int] = []
                     for span_index, span in enumerate(line.get("spans", [])):
                         native_check = next(native_checks, {"supported": False, "message": "The source text could not be mapped to a content-stream operator."})
                         other_text_boxes = [
                             rect for index, rect in enumerate(all_text_bboxes)
                             if index != native_candidate_index and rect is not None
                         ]
+                        source_index = native_candidate_index
                         native_candidate_index += 1
                         chars = []
                         char_text = []
@@ -852,6 +1004,7 @@ def extract_text_layout(
                         rect = _pdf_rect_from_page_bbox(page, span.get("bbox"))
                         if not text or rect is None or rect.is_empty:
                             continue
+                        line_source_indexes.append(source_index)
                         run_id = _text_layout_id(source_version, page_num, block_index, line_index, span_index, text)
                         font_name = str(span.get("font") or "")
                         edit_modes: list[str] = []
@@ -873,6 +1026,20 @@ def extract_text_layout(
                             else:
                                 reason = visual_reason or reason
                         editable = bool(edit_modes)
+                        _text_edit_debug(
+                            "layout-run",
+                            documentId=document_id,
+                            pageNum=page_num,
+                            lineId=f"{page_num}-{block_index}-{line_index}",
+                            spanIndex=span_index,
+                            runId=run_id,
+                            text=text,
+                            bbox=[round(value, 3) for value in (rect.x0, rect.y0, rect.x1, rect.y1)],
+                            editModes=edit_modes,
+                            editReason=reason,
+                            visualReason=visual_reason,
+                            textFontReason=text_font_reason,
+                        )
                         runs.append({
                             "id": run_id,
                             "pageNum": page_num,
@@ -892,7 +1059,19 @@ def extract_text_layout(
                             "reason": reason,
                         })
                     if runs:
-                        lines.append({"id": f"{page_num}-{block_index}-{line_index}", "runs": runs})
+                        line_id = f"{page_num}-{block_index}-{line_index}"
+                        line = {"id": line_id, "runs": runs}
+                        target = _line_edit_target(
+                            line_id,
+                            runs,
+                            line_source_indexes,
+                            all_text_bboxes,
+                            visual_blockers,
+                            visual_inspect_error,
+                        )
+                        if target:
+                            line["editTarget"] = target
+                        lines.append(line)
                 if lines:
                     blocks.append({"id": f"{page_num}-{block_index}", "lines": lines})
             pages.append({
@@ -920,6 +1099,14 @@ def extract_text_layout(
 
 
 def apply_text_edit_job(document_id: str, payload: dict[str, Any], base_url: str) -> dict[str, Any]:
+    _text_edit_debug(
+        "edit-job-start",
+        documentId=document_id,
+        requestId=payload.get("requestId"),
+        contentVersion=payload.get("contentVersion"),
+        layoutVersion=payload.get("layoutVersion"),
+        operations=payload.get("operations"),
+    )
     metadata = load_document_metadata(document_id)
     source_bytes = get_storage().read(document_key(document_id))
     current_version = content_version(source_bytes)
@@ -935,12 +1122,71 @@ def apply_text_edit_job(document_id: str, payload: dict[str, Any], base_url: str
     if operation.get("op") != "replace" or mode not in {"fixed-line", "native-content-stream"}:
         raise HTTPException(status_code=422, detail={"code": "unsupported_text_operation", "message": "The requested text replacement mode is not supported."})
     layout = extract_text_layout(document_id)
-    run = next((run for page in layout["pages"] for block in page["blocks"] for line in block["lines"] for run in line["runs"] if run["id"] == operation.get("spanId")), None)
+    run = None
+    line_id = operation.get("lineId")
+    span_ids = [str(span_id) for span_id in (operation.get("spanIds") or []) if span_id]
+    if line_id and span_ids:
+        source_line = next(
+            (
+                line
+                for page in layout["pages"]
+                for block in page["blocks"]
+                for line in block["lines"]
+                if line["id"] == line_id
+            ),
+            None,
+        )
+        if not source_line:
+            raise HTTPException(status_code=409, detail={"code": "stale_text_span", "message": "The selected source text changed. Reload the text layout."})
+        if len(set(span_ids)) != len(span_ids):
+            raise HTTPException(status_code=422, detail={"code": "duplicate_text_spans", "message": "A line edit cannot contain duplicate text spans."})
+        line_runs = list(source_line.get("runs") or [])
+        line_run_ids = [str(item.get("id")) for item in line_runs]
+        selected_indexes = [line_run_ids.index(span_id) if span_id in line_run_ids else -1 for span_id in span_ids]
+        if any(index < 0 for index in selected_indexes):
+            raise HTTPException(status_code=409, detail={"code": "stale_text_span", "message": "The selected source text changed. Reload the text layout."})
+        if selected_indexes != list(range(min(selected_indexes), max(selected_indexes) + 1)):
+            raise HTTPException(status_code=422, detail={"code": "non_contiguous_text_spans", "message": "A line edit must contain adjacent text spans from one visual line."})
+        target = source_line.get("editTarget")
+        selected = [line_runs[index] for index in selected_indexes]
+        _text_edit_debug(
+            "edit-line-request",
+            documentId=document_id,
+            lineId=line_id,
+            spanIds=span_ids,
+            selectedTexts=[item.get("text") for item in selected],
+            expectedText=operation.get("expectedText"),
+            target=target,
+        )
+        if not target or "fixed-line" not in (target.get("editModes") or []):
+            raise HTTPException(status_code=422, detail={"code": "line_text_edit_unsupported", "message": (target or {}).get("editReason") or "The selected line is not safe for visual replacement."})
+        left = min(float(item["pdfX"]) for item in selected)
+        top = min(float(item["pdfY"]) for item in selected)
+        right = max(float(item["pdfX"]) + float(item["pdfW"]) for item in selected)
+        bottom = max(float(item["pdfY"]) + float(item["pdfH"]) for item in selected)
+        combined_text = "".join(str(item.get("text") or "") for item in selected)
+        run = {
+            **target,
+            "id": str(operation.get("spanId") or f"line:{line_id}"),
+            "lineId": line_id,
+            "spanIds": span_ids,
+            "text": combined_text,
+            "textHash": hashlib.sha256(combined_text.encode("utf-8")).hexdigest(),
+            "pdfX": left,
+            "pdfY": top,
+            "pdfW": right - left,
+            "pdfH": bottom - top,
+            "fontSize": max(float(item.get("fontSize") or 0) for item in selected) or None,
+        }
+    if run is None:
+        run = next((run for page in layout["pages"] for block in page["blocks"] for line in block["lines"] for run in line["runs"] if run["id"] == operation.get("spanId")), None)
     if not run or run["text"] != operation.get("expectedText"):
+        _text_edit_debug("edit-stale-text", documentId=document_id, spanId=operation.get("spanId"), actual=run and run.get("text"), expected=operation.get("expectedText"))
         raise HTTPException(status_code=409, detail={"code": "stale_text_span", "message": "The selected source text changed. Reload the text layout."})
     if operation.get("expectedTextHash") and operation["expectedTextHash"] != run["textHash"]:
         raise HTTPException(status_code=409, detail={"code": "stale_text_hash", "message": "The selected source text changed. Reload the text layout."})
     if mode not in (run.get("editModes") or []):
+        _text_edit_debug("edit-mode-rejected", documentId=document_id, runId=run.get("id"), mode=mode, editModes=run.get("editModes"), editReason=run.get("editReason"))
         raise HTTPException(
             status_code=422,
             detail={
@@ -950,6 +1196,17 @@ def apply_text_edit_job(document_id: str, payload: dict[str, Any], base_url: str
             },
         )
     replacement = str(operation.get("replacementText") or "")
+    _text_edit_debug(
+        "edit-validated",
+        documentId=document_id,
+        runId=run.get("id"),
+        lineId=run.get("lineId"),
+        spanIds=run.get("spanIds"),
+        mode=mode,
+        sourceText=run.get("text"),
+        replacementText=replacement,
+        bbox=[run.get("pdfX"), run.get("pdfY"), run.get("pdfW"), run.get("pdfH")],
+    )
     if not replacement or "\n" in replacement or "\r" in replacement:
         raise HTTPException(status_code=422, detail={"code": "fixed_line_text_required", "message": "Replacement text must be non-empty and stay on one line."})
 

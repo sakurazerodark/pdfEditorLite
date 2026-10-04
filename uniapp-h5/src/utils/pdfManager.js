@@ -4,6 +4,7 @@ import { pdfState, pdfDocRef } from './pdfState.js';
 import { markRaw } from 'vue';
 import { createPdfTab } from './pdfRuntimeStore.js';
 import { createPageOperationManager } from './pageOperationManager.js';
+import { describeTextEditNode, observeNativeTextEdit } from './nativeTextEditDiagnostics.js';
 import {
   assertBackendCapability,
   assertBackendReady,
@@ -47,6 +48,54 @@ const nativeTextEditState = {
   selectionCandidate: null,
   editingElement: null,
   originalText: null
+};
+
+const disconnectNativeTextCandidateObserver = (candidate = nativeTextEditState.selectionCandidate) => {
+  candidate?.observer?.disconnect?.();
+};
+
+const isNativeTextEditDebugEnabled = () => globalThis.window?.__PDF_TEXT_EDIT_DEBUG__ !== false;
+let nativeTextEditTrace = null;
+let nativeTextEditLogSequence = 0;
+
+const nativeTextEditDebug = (event, details = {}) => {
+  if (!isNativeTextEditDebugEnabled()) return;
+  const payload = {
+    time: new Date().toISOString(),
+    sequence: ++nativeTextEditLogSequence,
+    elapsedMs: performance.now(),
+    event,
+    state: {
+      resolving: nativeTextEditState.resolving,
+      pending: nativeTextEditState.pending,
+      selectedRunId: nativeTextEditState.selectedRun?.id || null,
+      candidateRunId: nativeTextEditState.selectionCandidate?.run?.id || null,
+      candidateTarget: nativeTextEditState.selectionCandidate?.target?.tagName || null,
+      candidateConnected: Boolean(nativeTextEditState.selectionCandidate?.target?.isConnected),
+      editingElement: describeTextEditNode(nativeTextEditState.editingElement),
+      activeElement: describeTextEditNode(document.activeElement),
+      activeTabId: pdfState.activeTabId,
+      renderSessionId
+    },
+    ...details
+  };
+  globalThis.window.__PDF_TEXT_EDIT_LOG__ ||= [];
+  globalThis.window.__PDF_TEXT_EDIT_LOG__.push(payload);
+  if (globalThis.window.__PDF_TEXT_EDIT_LOG__.length > 200) globalThis.window.__PDF_TEXT_EDIT_LOG__.splice(0, globalThis.window.__PDF_TEXT_EDIT_LOG__.length - 200);
+  globalThis.window.dumpPdfTextEditLogs ||= () => JSON.stringify(globalThis.window.__PDF_TEXT_EDIT_LOG__ || [], null, 2);
+  console.debug('[PDF text edit]', payload);
+};
+
+const stopNativeTextEditTrace = (reason) => {
+  nativeTextEditTrace?.stop(reason);
+  nativeTextEditTrace = null;
+};
+
+const startNativeTextEditTrace = (target) => {
+  stopNativeTextEditTrace('new-edit');
+  if (isNativeTextEditDebugEnabled()) {
+    nativeTextEditTrace = observeNativeTextEdit(target, nativeTextEditDebug, isNativeTextEditDebugEnabled);
+  }
 };
 
 const cloneJson = (value) => JSON.parse(JSON.stringify(value || []));
@@ -349,6 +398,14 @@ const releasePageRender = (pageNum) => {
 
   const wrapper = document.querySelector(`.page-wrapper[data-page-num="${pageNum}"]`);
   if (wrapper) {
+    const releasesTrace = wrapper.contains(nativeTextEditTrace?.target || null);
+    if (wrapper.contains(nativeTextEditState.editingElement) || wrapper.contains(nativeTextEditState.selectionCandidate?.target || null)) {
+      nativeTextEditDebug('render:release-edit-page', {
+        pageNum,
+        renderStatus: state.status,
+        stack: new Error('Page render released during text edit').stack
+      });
+    }
     wrapper.querySelectorAll('canvas').forEach(canvas => {
       canvas.width = 0;
       canvas.height = 0;
@@ -356,6 +413,10 @@ const releasePageRender = (pageNum) => {
     });
     wrapper.querySelectorAll('.text-layer, .annot-layer, .form-overlay').forEach(node => node.remove());
     wrapper.dataset.rendered = 'false';
+    if (releasesTrace) {
+      nativeTextEditTrace.snapshot('after-page-release');
+      stopNativeTextEditTrace('page-released');
+    }
   }
 
   pageRenderStates.set(pageNum, { ...state, status: 'idle', renderTask: null });
@@ -2208,7 +2269,12 @@ export const confirmSplitPage = async () => {
 
 const flattenTextLayoutRuns = (layout) => (layout?.pages || []).flatMap(page =>
   (page.blocks || []).flatMap(block =>
-    (block.lines || []).flatMap(line => line.runs || [])
+    (block.lines || []).flatMap(line => (line.runs || []).map(run => ({
+      ...run,
+      lineId: line.id,
+      blockId: block.id,
+      lineEditTarget: line.editTarget || null
+    })))
   )
 );
 
@@ -2236,11 +2302,26 @@ const getTextLayoutForTab = async (tab, pageNum) => {
   return textLayoutCache.get(cacheKey);
 };
 
-const finishNativeTextInlineEdit = async (element, commit) => {
+const finishNativeTextInlineEdit = async (element, commit, reason = 'unspecified') => {
   const run = nativeTextEditState.selectedRun;
   const mode = nativeTextEditState.selectedMode;
   const originalText = nativeTextEditState.originalText;
-  if (!run || nativeTextEditState.editingElement !== element) return;
+  nativeTextEditDebug('finish:called', {
+    commit,
+    reason,
+    stack: new Error('Text edit finish requested').stack,
+    elementTag: element?.tagName || null,
+    elementText: element?.textContent || null,
+    elementConnected: Boolean(element?.isConnected),
+    runId: run?.id || null,
+    mode,
+    originalText
+  });
+  if (!run || nativeTextEditState.editingElement !== element) {
+    nativeTextEditDebug('finish:ignored', { reason: 'state-mismatch' });
+    return;
+  }
+  stopNativeTextEditTrace(`finish:${reason}`);
   nativeTextEditState.selectedRun = null;
   nativeTextEditState.selectedMode = null;
   nativeTextEditState.editingElement = null;
@@ -2250,18 +2331,44 @@ const finishNativeTextInlineEdit = async (element, commit) => {
   element.classList.remove('text-run-editing');
   element.onkeydown = null;
   element.onblur = null;
+  element.onpointerdown = null;
+  const removeLineOverlay = () => {
+    if (element.dataset.nativeTextLineOverlay === 'true') {
+      nativeTextEditDebug('overlay:remove', { reason: 'finish', runId: run.id, text: element.textContent });
+      element.remove();
+    }
+  };
   if (!commit || !run) {
+    nativeTextEditDebug('finish:cancel', { reason: 'explicit-cancel' });
     element.textContent = originalText;
+    removeLineOverlay();
+    clearTextRangeIndicators();
     return;
   }
 
   const replacementText = element.textContent || '';
   if (!replacementText.trim() || replacementText === run.text) {
+    nativeTextEditDebug('finish:no-change', { replacementText, sourceText: run.text });
     element.textContent = originalText;
+    removeLineOverlay();
+    clearTextRangeIndicators();
     return;
   }
   const tab = pdfState.tabs.find(item => item.id === pdfState.activeTabId);
-  if (!tab) return;
+  if (!tab) {
+    nativeTextEditDebug('finish:abort', { reason: 'active-tab-missing' });
+    return;
+  }
+  nativeTextEditDebug('finish:submit', {
+    documentId: tab.documentId,
+    pageNum: run.pageNum,
+    runId: run.id,
+    lineId: run.lineId,
+    spanIds: run.spanIds,
+    sourceText: run.text,
+    replacementText,
+    mode
+  });
   nativeTextEditState.pending = true;
   const loading = document.getElementById('loading');
   if (loading) {
@@ -2287,13 +2394,17 @@ const finishNativeTextInlineEdit = async (element, commit) => {
         operationId: createRequestId('text-op'),
         op: 'replace',
         spanId: run.id,
+        lineId: run.lineId,
+        spanIds: run.spanIds,
         expectedText: run.text,
         expectedTextHash: run.textHash,
         replacementText,
         mode
       }]
     });
+    nativeTextEditDebug('finish:job-accepted', { jobId: accepted?.jobId || null, response: accepted });
     const completed = accepted?.jobId ? await waitForJob(accepted.jobId) : accepted;
+    nativeTextEditDebug('finish:job-completed', { jobId: accepted?.jobId || null, response: completed });
     if (!completed?.resultDocumentId) {
       throw new Error(completed?.error || 'The text edit did not return a result document.');
     }
@@ -2310,11 +2421,13 @@ const finishNativeTextInlineEdit = async (element, commit) => {
     const modeLabel = mode === 'native-content-stream' ? '原生内容流编辑' : '固定行宽视觉重绘';
     if (window.showToast) window.showToast(`文字已替换。实际模式：${modeLabel}。${mode === 'fixed-line' ? '该模式不会原位改写 PDF 内容流。' : ''}${warning}`, 7000);
   } catch (error) {
+    nativeTextEditDebug('finish:error', { message: error?.message || String(error), name: error?.name || null });
     element.textContent = originalText;
     console.error('[Text edit] Replacement failed:', error);
     if (window.showToast) window.showToast(`文字替换失败：${error.message || '请重新加载文本后重试'}`, 5000);
   } finally {
     nativeTextEditState.pending = false;
+    nativeTextEditDebug('finish:done', { runId: run.id, elementConnected: Boolean(element?.isConnected) });
     if (loading) loading.style.display = 'none';
   }
 };
@@ -2363,6 +2476,7 @@ function legacyNativeTextDoubleClick(event) {
       nativeTextEditState.editingElement = target;
       nativeTextEditState.originalText = target.textContent;
       nativeTextEditState.resolving = false;
+      startNativeTextEditTrace(target);
       target.contentEditable = 'true';
       target.spellcheck = false;
       target.classList.add('text-run-editing');
@@ -2375,14 +2489,11 @@ function legacyNativeTextDoubleClick(event) {
       target.onkeydown = (keyEvent) => {
         if (keyEvent.key === 'Enter') {
           keyEvent.preventDefault();
-          void finishNativeTextInlineEdit(target, true);
+          void finishNativeTextInlineEdit(target, true, 'enter-key');
         } else if (keyEvent.key === 'Escape') {
           keyEvent.preventDefault();
-          void finishNativeTextInlineEdit(target, false);
+          void finishNativeTextInlineEdit(target, false, 'escape-key');
         }
-      };
-      target.onblur = () => {
-        if (nativeTextEditState.selectedRun === run) void finishNativeTextInlineEdit(target, true);
       };
     } catch (error) {
       nativeTextEditState.resolving = false;
@@ -2393,7 +2504,19 @@ function legacyNativeTextDoubleClick(event) {
 }
 
 const clearTextRangeIndicators = () => {
-  document.querySelectorAll('.text-run-editable-range, .text-run-unsupported-range').forEach(node => {
+  const nodes = [...document.querySelectorAll('.text-run-editable-range, .text-run-unsupported-range')];
+  if (nodes.length) nativeTextEditDebug('range-indicators:clear', {
+    count: nodes.length,
+    nodes: nodes.map(node => ({
+      tag: node.tagName,
+      text: node.textContent,
+      className: node.className,
+      isEditing: node.classList.contains('text-run-editing'),
+      isOverlay: node.dataset.nativeTextLineOverlay === 'true',
+      connected: node.isConnected
+    }))
+  });
+  nodes.forEach(node => {
     node.classList.remove('text-run-editable-range', 'text-run-unsupported-range');
     node.removeAttribute('data-edit-mode');
     node.removeAttribute('title');
@@ -2416,12 +2539,24 @@ const getRunRangeDistance = (run, range, textLayer, viewport) => {
 };
 
 const beginNativeTextInlineEdit = (target, run, mode) => {
+  nativeTextEditDebug('edit:begin', {
+    targetTag: target?.tagName || null,
+    targetText: target?.textContent || null,
+    targetRect: target?.getBoundingClientRect?.().toJSON?.() || null,
+    targetConnected: Boolean(target?.isConnected),
+    runId: run?.id || null,
+    lineId: run?.lineId || null,
+    spanIds: run?.spanIds || null,
+    mode
+  });
+  disconnectNativeTextCandidateObserver();
   nativeTextEditState.selectionCandidate = null;
   nativeTextEditState.selectedRun = run;
   nativeTextEditState.selectedMode = mode;
   nativeTextEditState.editingElement = target;
   nativeTextEditState.originalText = target.textContent;
   nativeTextEditState.resolving = false;
+  startNativeTextEditTrace(target);
   target.contentEditable = 'true';
   target.spellcheck = false;
   target.classList.remove('text-run-editable-range');
@@ -2429,23 +2564,34 @@ const beginNativeTextInlineEdit = (target, run, mode) => {
   target.onkeydown = (keyEvent) => {
     if (keyEvent.key === 'Enter') {
       keyEvent.preventDefault();
-      void finishNativeTextInlineEdit(target, true);
+      void finishNativeTextInlineEdit(target, true, 'enter-key');
     } else if (keyEvent.key === 'Escape') {
       keyEvent.preventDefault();
-      void finishNativeTextInlineEdit(target, false);
+      void finishNativeTextInlineEdit(target, false, 'escape-key');
     }
   };
   // The pointerdown that enters edit mode can move focus before the browser
   // finishes dispatching the event. Defer focus and selection until the next
   // frame so that the editable span remains visible and stable.
   requestAnimationFrame(() => {
-    if (nativeTextEditState.editingElement !== target || nativeTextEditState.selectedRun !== run) return;
+    nativeTextEditTrace?.snapshot('before-deferred-focus');
+    if (nativeTextEditState.editingElement !== target || nativeTextEditState.selectedRun !== run) {
+      nativeTextEditDebug('edit:focus-skipped', { reason: 'state-changed', runId: run?.id || null });
+      return;
+    }
     target.focus();
     const selection = window.getSelection();
     const range = document.createRange();
     range.selectNodeContents(target);
     selection.removeAllRanges();
     selection.addRange(range);
+    nativeTextEditTrace?.snapshot('after-deferred-focus');
+    nativeTextEditDebug('edit:focused', {
+      activeElement: document.activeElement === target,
+      targetConnected: Boolean(target.isConnected),
+      targetRect: target.getBoundingClientRect().toJSON(),
+      text: target.textContent
+    });
   });
 };
 
@@ -2549,6 +2695,43 @@ const getRunViewportRect = (run, viewport) => {
   };
 };
 
+const getRunsViewportRect = (runs, viewport) => {
+  const rects = runs.map(run => getRunViewportRect(run, viewport)).filter(Boolean);
+  if (!rects.length) return null;
+  return {
+    left: Math.min(...rects.map(rect => rect.left)),
+    top: Math.min(...rects.map(rect => rect.top)),
+    right: Math.max(...rects.map(rect => rect.right)),
+    bottom: Math.max(...rects.map(rect => rect.bottom))
+  };
+};
+
+const createNativeLineEditTarget = (runs, textLayer, viewport) => {
+  const rect = getRunsViewportRect(runs, viewport);
+  if (!rect) return null;
+  const sourceRun = runs[0] || {};
+  const target = document.createElement('div');
+  target.className = 'text-run-editable-range text-run-line-editable';
+  target.dataset.nativeTextLineOverlay = 'true';
+  target.textContent = runs.map(run => run.text || '').join('');
+  target.style.left = `${rect.left}px`;
+  target.style.top = `${rect.top}px`;
+  target.style.width = `${Math.max(rect.right - rect.left, 1)}px`;
+  target.style.height = `${Math.max(rect.bottom - rect.top, 1)}px`;
+  target.style.position = 'absolute';
+  target.style.zIndex = '21';
+  target.style.pointerEvents = 'auto';
+  target.style.whiteSpace = 'pre';
+  const fontSize = Number(sourceRun.fontSize);
+  const pdfHeight = Number(sourceRun.pdfH);
+  if (fontSize > 0 && pdfHeight > 0) {
+    target.style.fontSize = `${fontSize * ((rect.bottom - rect.top) / pdfHeight)}px`;
+  }
+  target.style.lineHeight = `${Math.max(rect.bottom - rect.top, 1)}px`;
+  textLayer.appendChild(target);
+  return target;
+};
+
 const getRunSpan = (run, textLayer, viewport) => {
   const runText = normalizedText(run.text);
   const spans = [...textLayer.querySelectorAll('span')];
@@ -2575,51 +2758,202 @@ const markNativeSelectionRuns = (runs, textLayer, viewport, modeByRun = new Map(
 
 const resolveNativeSelectionBox = async (state, box) => {
   const { textLayer, pageWrapper, pageNum, tab } = state;
+  nativeTextEditDebug('box:resolve-start', {
+    documentId: tab?.documentId || null,
+    pageNum,
+    box,
+    textLayerRect: textLayer?.getBoundingClientRect?.().toJSON?.() || null,
+    viewport: pageWrapper?.__pdfViewport ? {
+      width: pageWrapper.__pdfViewport.width,
+      height: pageWrapper.__pdfViewport.height,
+      scale: pageWrapper.__pdfViewport.scale,
+      rotation: pageWrapper.__pdfViewport.rotation
+    } : null
+  });
   await assertBackendReady();
   await ensureBackendDocument(tab);
   const layout = await getTextLayoutForTab(tab, pageNum);
   const runs = flattenTextLayoutRuns(layout).filter(run => run.pageNum === pageNum);
   const viewport = pageWrapper.__pdfViewport;
+  nativeTextEditDebug('box:layout-loaded', {
+    documentId: tab?.documentId || null,
+    pageNum,
+    layoutVersion: layout?.layoutVersion,
+    contentVersion: layout?.contentVersion,
+    runCount: runs.length,
+    runs: runs.map(run => ({ id: run.id, lineId: run.lineId, text: run.text, pdfX: run.pdfX, pdfY: run.pdfY, pdfW: run.pdfW, pdfH: run.pdfH, editModes: run.editModes, editReason: run.editReason }))
+  });
   const selectedRuns = runs.filter(run => {
     const rect = getRunViewportRect(run, viewport);
     if (!rect) return false;
     const overlapWidth = Math.max(0, Math.min(rect.right, box.right) - Math.max(rect.left, box.left));
     const overlapHeight = Math.max(0, Math.min(rect.bottom, box.bottom) - Math.max(rect.top, box.top));
-    const overlap = overlapWidth * overlapHeight;
-    const runArea = Math.max(1, (rect.right - rect.left) * (rect.bottom - rect.top));
-    return overlap > 0 && (overlap / runArea >= 0.18 || (box.width >= rect.right - rect.left && box.height >= rect.bottom - rect.top));
+    const runWidth = Math.max(1, rect.right - rect.left);
+    const runHeight = Math.max(1, rect.bottom - rect.top);
+    const horizontalCoverage = overlapWidth / runWidth;
+    const verticalCoverage = overlapHeight / runHeight;
+    return overlapWidth > 0 && horizontalCoverage >= 0.18 && verticalCoverage >= 0.55;
   });
   if (!selectedRuns.length) throw new Error('未框选到 PDF 文本，请在文字范围上按住鼠标左键拖拽。');
+  nativeTextEditDebug('box:runs-selected', {
+    selectedRuns: selectedRuns.map(run => ({ id: run.id, lineId: run.lineId, text: run.text, editModes: run.editModes, editReason: run.editReason }))
+  });
 
   const modeByRun = new Map();
   selectedRuns.forEach(run => {
     const modes = Array.isArray(run.editModes) ? run.editModes : [];
     modeByRun.set(run.id, modes.includes('native-content-stream') ? 'native-content-stream' : modes.includes('fixed-line') ? 'fixed-line' : null);
   });
-  markNativeSelectionRuns(selectedRuns, textLayer, viewport, modeByRun);
-  if (selectedRuns.length !== 1) {
-    throw new Error('当前框选包含多个文本段，请缩小选框后再编辑。已用颜色标出各文本段的可编辑范围。');
+  const lineIds = new Set(selectedRuns.map(run => run.lineId).filter(Boolean));
+  if (lineIds.size > 1) {
+    markNativeSelectionRuns(selectedRuns, textLayer, viewport, modeByRun);
+    throw new Error('当前框选包含多行文本，请缩小选框后再编辑。已用颜色标出各文本行的可编辑范围。');
   }
-  const run = selectedRuns[0];
-  const mode = modeByRun.get(run.id);
-  const target = getRunSpan(run, textLayer, viewport);
-  if (!mode || !target) throw new Error(run.editReason || run.reason || '后端暂不支持此文本范围。');
-  nativeTextEditState.selectionCandidate = { target, run, mode, textLayer };
+  markNativeSelectionRuns(selectedRuns, textLayer, viewport, modeByRun);
+  const orderedRuns = [...selectedRuns].sort((a, b) => a.pdfX - b.pdfX);
+  const lineId = orderedRuns[0]?.lineId || null;
+  const composite = orderedRuns.length > 1 && lineId;
+  const backendLineTarget = composite && orderedRuns[0]?.lineEditTarget
+    ? {
+        ...orderedRuns[0].lineEditTarget,
+        lineId: orderedRuns[0].lineEditTarget.lineId || lineId,
+        spanIds: orderedRuns[0].lineEditTarget.spanIds?.length
+          ? orderedRuns[0].lineEditTarget.spanIds
+          : orderedRuns.map(item => item.id)
+      }
+    : null;
+  const run = backendLineTarget || (composite
+    ? (() => {
+        const rect = {
+          left: Math.min(...orderedRuns.map(item => item.pdfX)),
+          top: Math.min(...orderedRuns.map(item => item.pdfY)),
+          right: Math.max(...orderedRuns.map(item => item.pdfX + item.pdfW)),
+          bottom: Math.max(...orderedRuns.map(item => item.pdfY + item.pdfH))
+        };
+        return {
+          id: `line:${lineId}`,
+          lineId,
+          spanIds: orderedRuns.map(item => item.id),
+          pageNum,
+          text: orderedRuns.map(item => item.text || '').join(''),
+          pdfX: rect.left,
+          pdfY: rect.top,
+          pdfW: rect.right - rect.left,
+          pdfH: rect.bottom - rect.top,
+          fontSize: Math.max(...orderedRuns.map(item => Number(item.fontSize) || 0)),
+          color: orderedRuns[0].color,
+          editModes: orderedRuns.every(item => (item.editModes || []).includes('fixed-line')) ? ['fixed-line'] : [],
+          editable: orderedRuns.every(item => (item.editModes || []).includes('fixed-line'))
+        };
+      })()
+    : orderedRuns[0]);
+  const runModes = Array.isArray(run.editModes) ? run.editModes : [];
+  const mode = composite
+    ? (runModes.includes('native-content-stream')
+      ? 'native-content-stream'
+      : runModes.includes('fixed-line') ? 'fixed-line' : null)
+    : modeByRun.get(run.id);
+  const target = composite
+    ? createNativeLineEditTarget(backendLineTarget ? [run] : orderedRuns, textLayer, viewport)
+    : getRunSpan(run, textLayer, viewport);
+  if (!mode || !target) {
+    nativeTextEditDebug('box:target-rejected', {
+      runId: run?.id || null,
+      lineId: run?.lineId || null,
+      mode,
+      targetCreated: Boolean(target),
+      targetRect: target?.getBoundingClientRect?.().toJSON?.() || null,
+      editReason: run?.editReason || run?.reason || null
+    });
+    if (target?.dataset.nativeTextLineOverlay === 'true') target.remove();
+    throw new Error(run.editReason || run.reason || '后端暂不支持此文本范围。');
+  }
+  target.onpointerdown = (event) => {
+    nativeTextEditDebug('overlay:pointerdown', {
+      button: event.button,
+      clientX: event.clientX,
+      clientY: event.clientY,
+      targetText: target.textContent,
+      targetConnected: Boolean(target.isConnected),
+      selectedRunId: nativeTextEditState.selectedRun?.id || null
+    });
+    if (event.button !== 0 || nativeTextEditState.selectedRun) return;
+    event.preventDefault();
+    event.stopPropagation();
+    nativeTextEditDebug('overlay:enter-edit', { runId: run.id, mode });
+    beginNativeTextInlineEdit(target, run, mode);
+  };
+  const candidate = { target, run, mode, textLayer, selectionBox: box, observer: null };
+  if (globalThis.MutationObserver) {
+    candidate.observer = new MutationObserver(() => {
+      if (!target.isConnected) {
+        nativeTextEditDebug('candidate:detached', {
+          runId: run.id,
+          targetText: target.textContent,
+          textLayerConnected: Boolean(textLayer.isConnected)
+        });
+        candidate.observer?.disconnect?.();
+      }
+    });
+    candidate.observer.observe(textLayer, { childList: true, subtree: true });
+  }
+  nativeTextEditState.selectionCandidate = candidate;
   nativeTextEditState.resolving = false;
+  nativeTextEditDebug('box:candidate-created', {
+    runId: run.id,
+    lineId: run.lineId || null,
+    mode,
+    targetTag: target.tagName,
+    targetText: target.textContent,
+    targetRect: target.getBoundingClientRect().toJSON(),
+    selectionBox: box
+  });
 };
 
 function handleNativeTextPointerDown(event) {
-  if (event.button !== 0 || !window.nativeTextEditEnabled || nativeTextEditState.pending || nativeTextEditState.resolving || nativeTextEditState.selectedRun) return;
+  nativeTextEditDebug('pointer:down', {
+    button: event.button,
+    clientX: event.clientX,
+    clientY: event.clientY,
+    targetTag: event.target?.tagName || null,
+    targetClass: event.target?.className || null,
+    targetText: event.target?.textContent || null
+  });
+  if (event.button !== 0 || !window.nativeTextEditEnabled || nativeTextEditState.pending || nativeTextEditState.resolving || nativeTextEditState.selectedRun) {
+    nativeTextEditDebug('pointer:down-ignored', { reason: 'guard' });
+    return;
+  }
   const textLayer = event.currentTarget;
   const candidate = nativeTextEditState.selectionCandidate;
   const target = event.target.closest?.('span');
   if (candidate && candidate.textLayer === textLayer) {
-    if (target === candidate.target || candidate.target.contains(target)) {
+    const candidateRect = candidate.target?.getBoundingClientRect?.();
+    const pointerInCandidate = candidateRect && event.clientX >= candidateRect.left && event.clientX <= candidateRect.right
+      && event.clientY >= candidateRect.top && event.clientY <= candidateRect.bottom;
+    const layerRect = textLayer.getBoundingClientRect();
+    const localX = event.clientX - layerRect.left;
+    const localY = event.clientY - layerRect.top;
+    const box = candidate.selectionBox;
+    const pointerInSelectionBox = box && localX >= box.left && localX <= box.right && localY >= box.top && localY <= box.bottom;
+    nativeTextEditDebug('pointer:candidate-hit-test', {
+      eventTargetIsCandidate: event.target === candidate.target,
+      eventTargetInsideCandidate: candidate.target.contains(event.target),
+      spanTargetIsCandidate: target === candidate.target,
+      pointerInCandidate: Boolean(pointerInCandidate),
+      pointerInSelectionBox: Boolean(pointerInSelectionBox),
+      candidateRect: candidateRect?.toJSON?.() || null,
+      selectionBox: box || null,
+      candidateConnected: Boolean(candidate.target?.isConnected)
+    });
+    if (event.target === candidate.target || candidate.target.contains(event.target) || target === candidate.target || candidate.target.contains(target) || pointerInCandidate || pointerInSelectionBox) {
       event.preventDefault();
       event.stopPropagation();
+      nativeTextEditDebug('pointer:enter-edit', { runId: candidate.run?.id || null });
       beginNativeTextInlineEdit(candidate.target, candidate.run, candidate.mode);
       return;
     }
+    nativeTextEditDebug('overlay:remove', { reason: 'candidate-miss', runId: candidate.run?.id || null, targetText: candidate.target?.textContent || null });
+    if (candidate.target.dataset.nativeTextLineOverlay === 'true') candidate.target.remove();
     nativeTextEditState.selectionCandidate = null;
   }
   const pageWrapper = textLayer.closest('.page-wrapper');
@@ -2633,6 +2967,7 @@ function handleNativeTextPointerDown(event) {
   element.className = 'text-selection-box';
   textLayer.appendChild(element);
   nativeTextEditState.selectionBox = { textLayer, pageWrapper, pageNum, tab, start, element, pointerId: event.pointerId };
+  nativeTextEditDebug('box:start', { pageNum, start, pointerId: event.pointerId });
   textLayer.setPointerCapture?.(event.pointerId);
   updateNativeSelectionBoxElement(nativeTextEditState.selectionBox, normalizeSelectionBox(start, start));
 };
@@ -2649,6 +2984,7 @@ function handleNativeTextPointerUp(event) {
   if (!state || state.textLayer !== event.currentTarget) return;
   event.preventDefault();
   const box = normalizeSelectionBox(state.start, getPointerPointInLayer(event, state.textLayer));
+  nativeTextEditDebug('box:end', { pageNum: state.pageNum, box, pointerId: state.pointerId });
   state.textLayer.releasePointerCapture?.(state.pointerId);
   state.element.remove();
   nativeTextEditState.selectionBox = null;
@@ -2656,6 +2992,7 @@ function handleNativeTextPointerUp(event) {
   nativeTextEditState.resolving = true;
   void resolveNativeSelectionBox(state, box).catch(error => {
     nativeTextEditState.resolving = false;
+    nativeTextEditDebug('box:error', { pageNum: state.pageNum, box, message: error?.message || String(error), name: error?.name || null });
     console.error('[Text edit] Could not match selected box:', error);
     if (window.showToast) window.showToast(error.message || '无法匹配当前框选范围。', 5000);
   });
@@ -2663,7 +3000,11 @@ function handleNativeTextPointerUp(event) {
 
 export const toggleNativeTextEdit = (e) => {
   window.nativeTextEditEnabled = !window.nativeTextEditEnabled;
+  nativeTextEditDebug('mode:toggle', { enabled: window.nativeTextEditEnabled });
   if (!window.nativeTextEditEnabled) {
+    stopNativeTextEditTrace('mode-disabled');
+    const candidate = nativeTextEditState.selectionCandidate;
+    if (candidate?.target?.dataset.nativeTextLineOverlay === 'true') candidate.target.remove();
     nativeTextEditState.selectionCandidate = null;
     clearTextRangeIndicators();
   }

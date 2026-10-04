@@ -306,6 +306,12 @@ body {
   outline: 1px solid rgba(22, 131, 93, 0.75);
   border-radius: 2px;
 }
+.text-layer .text-run-line-editable {
+  display: block;
+  overflow: hidden;
+  cursor: text;
+  box-sizing: border-box;
+}
 .text-layer .text-run-unsupported-range {
   color: #111 !important;
   background: rgba(180, 72, 54, 0.12);

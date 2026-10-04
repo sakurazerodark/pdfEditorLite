@@ -309,15 +309,18 @@ runs, character boxes, font metadata, stable IDs, and PDF user-space
 coordinates. H5 uses the layout snapshot to select a source run. Snapshot IDs
 are bound to the immutable content version and layout version.
 
-`POST /documents/{id}/text-edits` currently supports a deliberately limited
-single-run, fixed-line visual replacement job for simple ASCII text. The
-backend checks source revision, content version, layout version, span ID, and
-expected text hash, then creates a separate result document. It reports the
+`POST /documents/{id}/text-edits` supports a deliberately limited fixed-line
+visual replacement job for simple text. A request may target one source run or
+several adjacent runs from the same visual line using `lineId` and `spanIds`;
+the backend validates the snapshot and replaces the union of those runs as one
+line-level region. Native content-stream replacement remains single-run only.
+The backend checks source revision, content version, layout version, source IDs,
+and expected text, then creates a separate result document. It reports the
 engine and mode explicitly. This path removes the old glyphs and redraws new
 text; it is not native content-stream replacement. CJK runs can use the
 fixed-line visual path when a configured/system CJK font is available; missing
-fonts, unsupported runs, and overlong text fail rather than reflowing silently, and
-digitally signed PDFs are rejected. White redaction can cover artwork or a
+fonts, unsupported runs, and overlong text fail rather than reflowing silently,
+and digitally signed PDFs are rejected. White redaction can cover artwork or a
 non-white background, so the job reports that limitation explicitly.
 
 Adobe-style native replacement remains unsupported. It requires rewriting
@@ -342,6 +345,15 @@ phase.
 When pdf.js or PyMuPDF cannot parse an uploaded file, H5 restores the previous
 document session, removes an unusable newly selected tab, and shows an explicit
 user-facing error. The failure is not routed to a second PDF engine silently.
+
+For temporary source-text editing diagnostics, set
+`PDF_SERVICE_TEXT_EDIT_DEBUG=1` in the service environment. The backend logs
+layout runs, visual blockers, line targets, selection IDs, and edit validation
+to the service log. H5 source-text diagnostics are enabled by default while the
+feature is active; set `window.__PDF_TEXT_EDIT_DEBUG__ = false` to suppress
+them. Browser console entries use the `[PDF text edit]` prefix and the latest
+200 structured events remain in `window.__PDF_TEXT_EDIT_LOG__` for copying into
+a bug report.
 
 ## 13. 原文编辑增强路线图
 

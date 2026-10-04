@@ -284,13 +284,16 @@ PDF 相关改动完成前，至少确认：
 
 ## 原文文本编辑当前边界
 
-- 后端提供 `/documents/{id}/text-layout`，返回绑定 `contentVersion/layoutVersion` 的文本 run、字符框和稳定 ID。
-- `/documents/{id}/text-edits` 通过 job 执行；严格白名单文本可返回 `native-content-stream`，其余符合背景安全条件的 ASCII 单 run 使用 `fixed-line-visual-replacement`。
+- 后端提供 `/documents/{id}/text-layout`，返回绑定 `contentVersion/layoutVersion` 的文本 run、字符框和稳定 ID；同一视觉行的相邻 run 可额外返回 `editTarget` 行级目标。
+- `/documents/{id}/text-edits` 通过 job 执行；严格白名单单 run 可返回 `native-content-stream`，同一视觉行的相邻 run 可在安全条件满足时使用 `fixed-line-visual-replacement` 联合替换。
 - 当前编辑路径通过删除旧字形并绘制替换文本生成独立结果文档，不是 PDF 原内容流原位修改，不得宣传为 Adobe 式原生编辑。
 - 复杂字体、跨 run/跨行重排及溢出文本明确失败；CJK 仅在服务端 CJK 字体可用且背景安全时走视觉替换；`editAreas` 继续作为添加/遮盖文本 overlay。
 - 已接入严格白名单的 pikepdf/QPDF 内容流引擎 MVP：仅支持单页唯一 `Tj`、标准 Type 1 字体、可验证 ASCII、无签名/加密和简单文本状态；服务能力会报告引擎已部署，但每个 run 仍按输入特征决定是否可用。
 - 视觉替换不再以 ASCII 作为唯一门槛；当 `PDF_SERVICE_CJK_FONT` 或常见系统 CJK 字体可用且背景安全时，中文/CJK run 可进入 `fixed-line`。缺少字体或页面绘制重叠时仍返回明确拒绝原因。
-- H5 原文编辑使用鼠标左键拖拽矩形框选页面区域，按 PDF 坐标匹配后端 text-layout；匹配结果会高亮可编辑范围并自动进入编辑，不依赖浏览器文字选择或双击文本。
+- H5 原文编辑使用鼠标左键拖拽矩形框选页面区域，按 PDF 坐标匹配后端 text-layout；同一视觉行会显示联合可编辑范围，跨行选择才提示缩小选框，范围高亮后单击进入编辑，不依赖浏览器文字选择或双击文本。
+- 原文编辑诊断默认记录浏览器 `[PDF text edit]` 结构化日志，可通过 `window.__PDF_TEXT_EDIT_DEBUG__ = false` 关闭；最近 200 条事件保存在 `window.__PDF_TEXT_EDIT_LOG__`。后端通过 `PDF_SERVICE_TEXT_EDIT_DEBUG=1` 记录文本布局、阻挡区域和编辑任务校验日志。
+- 前端编辑态诊断补充捕获阶段与事件派发后的鼠标/焦点/输入事件、延迟聚焦前后快照、元素及祖先可见性、命中元素、DOM 属性变化与整页移除；结束编辑、退出模式或释放页面时清理观察器和监听。此轮仅增强日志，尚未确认或修复“框选后点击编辑区立即消失”的根因。
+- 排查时刷新 H5、打开控制台并启用 Verbose/详细日志，执行 `window.__PDF_TEXT_EDIT_LOG__ = []` 后复现一次，再执行 `copy(window.dumpPdfTextEditLogs())` 导出日志；重点检查 `edit:detached`、`edit:event:blur`、`edit:dom-change`、`render:release-edit-page` 与 `finish:called`。日志可能包含选中文字，分享前须脱敏。诊断回归脚本：在 `uniapp-h5` 执行 `node --test test-native-text-edit-diagnostics.cjs`。
 
 ## 原文编辑增强计划（待实施）
 

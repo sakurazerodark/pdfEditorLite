@@ -89,6 +89,16 @@ def make_artwork_text_pdf_bytes() -> bytes:
     return output
 
 
+def make_multi_span_line_pdf_bytes() -> bytes:
+    document = fitz.open()
+    page = document.new_page(width=300, height=200)
+    page.insert_text((36, 60), "Hello", fontname="helv", fontsize=12)
+    page.insert_text((72, 60), " world", fontname="tiro", fontsize=12)
+    output = document.tobytes()
+    document.close()
+    return output
+
+
 def make_cjk_text_pdf_bytes() -> bytes:
     font_path = r"C:\Windows\Fonts\msyh.ttc"
     if not Path(font_path).exists():
@@ -359,6 +369,46 @@ def test_native_text_edit_job_rewrites_simple_text_operator(client):
     assert result_text["pages"][0]["spans"][0]["text"] == "Hi"
     source_text = client.get(f"/documents/{document_id}/text").json()
     assert source_text["pages"][0]["spans"][0]["text"] == "Hello"
+
+
+def test_fixed_line_text_edit_accepts_multiple_spans_from_one_visual_line(client):
+    uploaded = upload_valid_pdf(client, pdf_bytes=make_multi_span_line_pdf_bytes())
+    layout = client.get(f"/documents/{uploaded['documentId']}/text-layout").json()
+    line = layout["pages"][0]["blocks"][0]["lines"][0]
+    runs = line["runs"]
+    assert len(runs) >= 2
+    assert line["editTarget"]["lineId"] == line["id"]
+    assert line["editTarget"]["spanIds"] == [run["id"] for run in runs]
+    assert "fixed-line" in line["editTarget"]["editModes"]
+    assert all("fixed-line" in run["editModes"] for run in runs)
+    expected_text = "".join(run["text"] for run in runs)
+
+    response = client.post(
+        f"/documents/{uploaded['documentId']}/text-edits",
+        json={
+            "sourceRevision": uploaded["revision"],
+            "contentVersion": layout["contentVersion"],
+            "layoutVersion": layout["layoutVersion"],
+            "requestId": "replace-multi-span-line",
+            "operations": [{
+                "operationId": "multi-span-op-1",
+                "op": "replace",
+                "spanId": f"line:{line['id']}",
+                "lineId": line["id"],
+                "spanIds": [run["id"] for run in runs],
+                "expectedText": expected_text,
+                "replacementText": "Hi",
+                "mode": "fixed-line",
+            }],
+        },
+    )
+    assert response.status_code == 200
+    job = wait_for_job(client, response)
+    assert job["status"] == "succeeded", job.get("error") or job
+    result = client.get(f"/documents/{job['resultDocumentId']}/text").json()
+    result_text = " ".join(span["text"] for page in result["pages"] for span in page["spans"])
+    assert "Hi" in result_text
+    assert "Hello" not in result_text
 
 
 def test_visual_text_edit_is_blocked_when_artwork_overlaps(client):
