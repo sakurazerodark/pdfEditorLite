@@ -1,3 +1,5 @@
+import hashlib
+import json
 import sys
 import threading
 import time
@@ -8,6 +10,7 @@ import fitz
 import io
 import pikepdf
 import pytest
+from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -180,6 +183,154 @@ def find_test_cjk_font() -> str | None:
         if Path(candidate).exists():
             return candidate
     return None
+
+
+def test_result_document_copy_facade_uses_current_callbacks(client, monkeypatch):
+    source = upload_valid_pdf(client, file_name="\u6587\u6863.pdf")
+    source_bytes = main.get_storage().read(main.document_key(source["documentId"]))
+    monkeypatch.setattr(main, "capabilities", lambda: {"migration": True})
+    monkeypatch.setattr(main, "content_version", lambda data: "copied-version")
+    monkeypatch.setattr(main, "now_iso", lambda: "2026-10-04T00:00:00+00:00")
+    monkeypatch.setattr(main, "document_file_url", lambda base, document: f"{base}/copy/{document}")
+    result = main.create_document_from_existing(
+        None, source["documentId"], name_suffix="-copied", base_url="http://result"
+    )
+    assert result["documentId"] != source["documentId"]
+    assert result["sourceDocumentId"] == source["documentId"]
+    assert result["name"] == "\u6587\u6863-copied.pdf"
+    assert result["contentVersion"] == "copied-version"
+    assert result["capabilities"] == {"migration": True}
+    assert result["createdAt"] == "2026-10-04T00:00:00+00:00"
+    assert result["readUrl"] == result["downloadUrl"] == f"http://result/copy/{result['documentId']}"
+    assert main.read_json(main.metadata_key(result["documentId"])) == result
+    assert main.get_storage().read(main.document_key(result["documentId"])) == source_bytes
+    assert main.get_storage().read(main.document_key(source["documentId"])) == source_bytes
+
+
+def test_export_document_facade_keeps_copy_monkeypatch_entry(monkeypatch):
+    result = {"documentId": "copied-result"}
+    calls = []
+
+    def fake_copy(request, source_document_id, *, name_suffix, base_url):
+        calls.append((request, source_document_id, name_suffix, base_url))
+        return result
+
+    monkeypatch.setattr(main, "has_export_edits", lambda payload: False)
+    monkeypatch.setattr(main, "create_document_from_existing", fake_copy)
+    assert main.create_export_document(
+        None, "source", {"edits": {"annotations": [{}]}}, base_url="http://result"
+    ) is result
+    assert calls == [(None, "source", "-exported", "http://result")]
+
+
+def test_export_document_facade_keeps_render_monkeypatch_entries(client, monkeypatch):
+    source = upload_valid_pdf(client)
+    source_bytes = main.get_storage().read(main.document_key(source["documentId"]))
+    calls = []
+    edits = {"annotations": [{"id": "annotation"}], "formFields": [{"id": "form"}], "editAreas": [{"id": "area"}]}
+
+    def track_renderer(name):
+        def render(document, items):
+            assert isinstance(document, fitz.Document)
+            calls.append((name, items))
+        return render
+
+    for helper, key in (("apply_annotations", "annotations"), ("apply_form_fields", "formFields"), ("apply_edit_areas", "editAreas")):
+        monkeypatch.setattr(main, helper, track_renderer(key))
+    result = main.create_export_document(None, source["documentId"], {"edits": edits}, base_url="http://result")
+    assert calls == list(edits.items())
+    assert result["sourceDocumentId"] == source["documentId"]
+    assert result["documentId"] != source["documentId"]
+    assert main.read_json(main.metadata_key(result["documentId"])) == result
+    with fitz.open(stream=main.get_storage().read(main.document_key(result["documentId"])), filetype="pdf") as document:
+        assert document[0].get_text().strip() == "Hello"
+    assert main.get_storage().read(main.document_key(source["documentId"])) == source_bytes
+
+
+def test_export_document_facade_preserves_renderer_error(client, monkeypatch):
+    source = upload_valid_pdf(client)
+
+    def fail_renderer(document, annotations):
+        raise ValueError("migration renderer failure")
+
+    monkeypatch.setattr(main, "apply_annotations", fail_renderer)
+    with pytest.raises(HTTPException) as failure:
+        main.create_export_document(None, source["documentId"], {"edits": {"annotations": [{}]}}, base_url="http://result")
+    assert failure.value.status_code == 422
+    assert failure.value.detail == "Failed to export PDF: migration renderer failure"
+
+
+def test_job_router_health_and_status_use_current_callbacks(client, monkeypatch):
+    monkeypatch.setattr(main, "capabilities", lambda: {"migration": True})
+    expected_health = {"status": "ok", "apiVersion": "1", "capabilities": {"migration": True}}
+    assert client.get("/health").json() == main.health() == expected_health
+    job = {"id": "patched-job", "jobId": "patched-job", "documentId": "source", "kind": "export", "status": "succeeded", "createdAt": "2026-10-04T00:00:00+00:00", "payload": {}}
+    calls = []
+
+    def reconcile(job_id):
+        calls.append(job_id)
+        return job
+
+    monkeypatch.setattr(main, "reconcile_stale_job", reconcile)
+    response = client.get("/jobs/patched-job")
+    assert response.status_code == 200
+    assert all(response.json()[key] == value for key, value in job.items())
+    assert main.get_job("patched-job") is job
+    assert calls == ["patched-job", "patched-job"]
+
+
+@pytest.mark.parametrize("path,kind,facade", [
+    ("export", "export", "export_document"),
+    ("ocr", "ocr", "ocr_document"),
+    ("text-edits", "text_edit", "submit_text_edits"),
+])
+def test_job_submission_router_and_facade_keep_queue_callback(client, monkeypatch, path, kind, facade):
+    source = upload_valid_pdf(client)
+    payload = {"sourceRevision": source["revision"], "requestId": "migration-request"}
+    payload_model = main.JsonPayload
+    if kind == "text_edit":
+        payload.update(contentVersion=source["contentVersion"], layoutVersion=main.TEXT_LAYOUT_VERSION, operations=[{
+            "spanId": "test-span", "expectedText": "Hello", "replacementText": "Hi",
+        }])
+        payload_model = main.TextEditPayload
+    calls = []
+
+    def create_job(request, document_id, job_kind, job_payload):
+        calls.append((document_id, job_kind, job_payload))
+        return {"id": "patched-job", "jobId": "patched-job", "documentId": document_id, "kind": job_kind, "status": "queued", "createdAt": "2026-10-04T00:00:00+00:00", "payload": job_payload}
+
+    monkeypatch.setattr(main, "create_queued_job", create_job)
+    response = client.post(f"/documents/{source['documentId']}/{path}", json=payload)
+    assert response.status_code == 200
+    expected_payload = payload_model(**payload).model_dump()
+    assert response.json()["payload"] == expected_payload
+    request = Request({"type": "http", "scheme": "http", "server": ("testserver", 80), "path": "/", "headers": []})
+    result = getattr(main, facade)(request, source["documentId"], payload_model(**payload))
+    assert result["jobId"] == "patched-job"
+    assert calls == [(source["documentId"], kind, expected_payload)] * 2
+
+
+def test_job_router_preserves_route_identity_and_openapi(client):
+    routes = {
+        ("/health", "get"): "health_health_get",
+        ("/documents/{document_id}/text-edits", "post"): "submit_text_edits_documents__document_id__text_edits_post",
+        ("/documents/{document_id}/export", "post"): "export_document_documents__document_id__export_post",
+        ("/documents/{document_id}/ocr", "post"): "ocr_document_documents__document_id__ocr_post",
+        ("/jobs/{job_id}", "get"): "get_job_jobs__job_id__get",
+    }
+    schema = client.get("/openapi.json").json()
+    for (path, method), operation_id in routes.items():
+        assert schema["paths"][path][method]["operationId"] == operation_id
+        matches = [route for route in main.app.routes if route.path == path and method.upper() in route.methods]
+        assert len(matches) == 1
+        assert matches[0].endpoint.__module__ == "app.job_routes"
+
+
+def test_refactor_preserves_complete_openapi_contract(client):
+    schema = client.get("/openapi.json").json()
+    serialized = json.dumps(schema, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    assert hashlib.sha256(serialized).hexdigest() == "9c6676634a87ebf42d90bb36da659bd7dc5fae03fe4eb33d99f54b00a5ec1308"
+    assert schema["components"]["schemas"]["DraftListResponse"]["properties"]["drafts"]["items"]["$ref"] == "#/components/schemas/app__main__DraftSummary"
 
 
 def test_health(client):

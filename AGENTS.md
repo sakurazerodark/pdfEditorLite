@@ -72,7 +72,6 @@
 - S3 兼容存储、presigned URL 和服务端回退实现已完成，但尚未对真实云端兼容存储验证凭证、生命周期、临时文件、签名过期和故障恢复策略。
 - requestId 幂等查找与失败重试已在单进程内串行化；多实例生产部署仍需用 Redis/数据库唯一约束或分布式锁保证 `(documentId, kind, requestId)` 不重复创建。
 - stale lease 轮询已通过内部 `leaseToken` CAS 阻止迟到 worker 覆盖 stale 或重试后的状态；每次重试还会生成新的内部 `deliveryToken`，拒绝旧队列投递。多实例生产仍需在共享存储中验证原子 CAS 与唯一约束。
-- pdfManager.js 仍然职责过重；页面结构操作已后端化，但渲染、导出、OCR、表单和 UI 编排仍需渐进拆分。
 - 文档和草稿还没有用户身份隔离；当前跨文档草稿列表/搜索/批量删除是全局范围，生产环境需先接入身份与授权约束。
 
 ## 协同架构原则
@@ -222,7 +221,7 @@ GET /documents/{id}/download：获取下载 URL JSON；S3 且 `PDF_SERVICE_S3_PR
 2. 在装有 OCRmyPDF/Tesseract 的目标环境验证全文/局部 OCR、中文语言包、超时和失败恢复。
 3. 补齐导出及页面操作边界测试：旋转/CropBox、异尺寸页面、表单控件、CJK 文本及合并/拆分后的内容映射。
 4. 接入用户身份与权限，按用户隔离文档及跨文档草稿的列表、搜索和删除。
-5. 渐进拆分 pdfManager.js，把渲染、导出、OCR、表单与交互编排迁移至独立模块。
+5. 主文件职责拆分已完成；后续修改应进入对应 feature/API/service 模块，不再向兼容入口堆积业务实现。
 6. 在目标 S3 兼容服务验证存储、生命周期、清理和故障处理策略。
 
 ## PDF 坐标注意事项
@@ -269,7 +268,7 @@ PDF 相关改动完成前，至少确认：
 
 ## 已知风险点
 
-- `uniapp-h5/src/utils/pdfManager.js` 当前职责过多，包含大量 DOM 级操作。修改时要谨慎，优先渐进拆分。
+- `uniapp-h5/src/utils/pdfManager.js` 已改为 controller 装配及兼容导出入口；DOM 交互已迁移至 `src/features/`。页面释放、监听器清理及文档切换仍需沿用既有生命周期约束，不能因拆分而放松。
 - `pdf-service` 导出已应用编辑区、批注和表单值并支持扁平化；OCR 已接入 OCRmyPDF/Tesseract 命令行但依赖部署环境；页面操作主服务已迁移到共享异步 job，并具备可选 stale heartbeat 恢复，仍需补齐边界验证。
 - 前端 OCR 和前端 `pdf-lib` 导出仍保留为 fallback；按新的协同设计，二者只能用于显式离线实验模式，不应作为后端失败时的静默生产回退。
 - 当前 `README.md` 在本地显示存在乱码。除非用户明确要求修复文档编码，否则不要顺手改 README。
@@ -333,3 +332,14 @@ PDF 相关改动完成前，至少确认：
 启用 `nativeContentStream` 的门槛：至少覆盖代表性真实 PDF 样本；替换文本在 PDF 文本提取中正确；所有未编辑区域通过渲染差异阈值；原字体不可复用、文本重排/溢出、签名、增量更新及资源共享风险均有明确行为；引擎授权和部署要求经项目确认。不能达到门槛时，保留视觉替换或明确拒绝，不静默改变模式。
 
 当前用户可见能力分为 `native-content-stream`（严格白名单）和 `fixed-line-visual-replacement`（受限视觉替换）。路线图完成前不得宣称已经实现通用 Adobe 式原生编辑，也不得自动回退到 H5 本地 PDF 引擎。
+## 2026-10-04 主文件职责拆分完成
+
+- 本轮只迁移职责与补充迁移回归，不推进性能优化、即时编辑、PDFium 或其他功能。`pdfManager.js` 从 4095 行缩减至约 285 行，`backendApi.js` 从 331 行缩减至 9 行；`main.py` 从 2601 行缩减至约 555 行，保留现有兼容函数和依赖装配。
+- H5 HTTP 交互位于 `src/api/`：基础 client、健康检查、能力检查、文档请求/元数据、草稿、job、文字编辑和 requestId。`src/utils/backendApi.js` 仅重导出原公共接口，其他调用方无需更换导入。
+- H5 功能模块位于 `src/features/`：`rendering` 负责加载/虚拟渲染，`documents` 负责会话及后端文档绑定，`pageOperations` 负责页面操作 UI，`annotations` 负责绘制/批注节点，`forms` 负责拖拽、属性、剪贴板及覆盖层刷新，`selection` 负责表单/overlay/OCR 框选，`ocr` 负责 OCR payload、任务编排及原有离线流程，`export` 负责导出 payload、任务/下载编排及原有离线 pdf-lib 引擎，`tools` 负责工具状态。
+- 原文编辑内部继续拆为 `textEditController.js`（选择状态/生命周期）、`textSelectionGeometry.js`（匹配坐标/范围）、`inlineTextEditor.js`（编辑 DOM/IME 快捷键）、`textEditSubmission.js`（后端任务/结果加载）和 `textEditTrace.js`（诊断/观察器）。运行时 PDF 大对象及布局缓存仍不进入 Vue 深层响应式状态。
+- 后端已分离 schemas、版本/能力/key/repository、文档 HTTP、单文档草稿 HTTP、job HTTP/runtime、基础文字提取、text-layout、安全文字替换、导出几何/绘制及结果文档生成。`app.main` 保持 FastAPI/RQ 入口及测试 monkeypatch 兼容；HTTP/OpenAPI 请求响应、版本校验、幂等、lease、字体/安全判定不变。
+- 验证命令：在 `pdf-service` 执行 `uv run python -m compileall -q app` 和 `uv run pytest`；在 `uniapp-h5` 执行 `node --test test-refactor-boundaries.cjs test-native-text-edit-diagnostics.cjs test-native-text-selection.cjs` 和 `npm run build`。新增回归覆盖兼容导出、表单坐标/剪贴板、批注重绘、页面操作 job/拆分映射、导出下载回调、OCR 结果版本绑定、显式离线门槛和源 PDF bytes 保持。
+- 最终验证：后端 compileall、全量 pytest（161 项）、H5 回归（36 项）、H5 build 和 `git diff --check` 均通过。完整 OpenAPI 已与拆分前 HEAD 对照一致，并加入规范化 JSON SHA-256 回归；保留原草稿 schema 的限定名称及文本接口/模型描述。20 页 PDF 回归确认仅视口附近页面渲染，teardown 清理 canvas、observer 和渲染状态。既有依赖弃用、ResizeObserver、包大小及 pdf.js eval 警告未做无关修改；临时迁移脚本已删除，未修改 README 或纳入生成物。
+- 拆分前 HEAD 已存在的导出问题单独记录，未借迁移改变行为：`exportPdfWithBackend` 向 `createExportJob` 传入异步 `buildExportPayload(tab)` 的 Promise 而未等待；实际 HTTP adapter 不会展开该 Promise，可能丢失 edits。后续须作为独立功能修复并补充真实 HTTP payload 回归，本轮职责拆分测试不代表该既有问题已修复。
+- 完成门槛是业务实现实际迁入对应模块、旧重复实现移除、兼容导出/OpenAPI 保持和回归通过，不是机械控制每个文件的行数。后续继续在对应职责模块工作；本轮结束不自动启动延时优化或其他新功能。

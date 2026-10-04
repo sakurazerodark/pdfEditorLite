@@ -148,6 +148,198 @@ const dragLines = async (page, indexes) => {
   await page.waitForFunction(() => window.__PDF_TEXT_EDIT_LOG__.some(entry => ['box:error', 'box:candidate-created'].includes(entry.event)));
 };
 
+test('legacy editor and backend facades retain their public exports', async () => {
+  await withPdf([], async page => {
+    const exports = await page.evaluate(async () => {
+      const manager = await import('/src/utils/pdfManager.js');
+      const backend = await import('/src/utils/backendApi.js');
+      const documentApi = await import('/src/api/documentApi.js');
+      const jobApi = await import('/src/api/jobApi.js');
+      return { manager: Object.keys(manager).sort(), backend: Object.keys(backend).sort(), sharedDocument: backend.getDocument === documentApi.getDocument, sharedJob: backend.waitForJob === jobApi.waitForJob };
+    });
+    const managerExports = ['toggleNativeTextEdit', 'bringToFront', 'setupDragAndResize', 'clearActiveState', 'setupPageObserver', 'teardownPageObserver', 'handleBoxMouseDown', 'handleBoxMouseMove', 'handleBoxMouseUp', 'redrawAllOverlays', 'setupAnnotationLayer', 'renderSingleAnnotationToDOM', 'renderPdfFromBytes', 'updateAndRender', 'openBackendDocument', 'renderPdfFromBase64', 'setActiveTool', 'insertPage', 'confirmInsertPage', 'deletePage', 'confirmDeletePage', 'rotatePage', 'cropPage', 'reorderPage', 'confirmReorderPage', 'mergeFiles', 'handleMergeFileSelect', 'splitPage', 'confirmSplitPage', 'toggleEditArea', 'addTextField', 'addCheckbox', 'showFormList', 'editCopy', 'editCut', 'editPaste', 'editDelete', 'toggleOcrMode', 'fullOcr', 'saveFormProp', 'saveEditProp', 'hexToPdfRgb', 'exportPdf'];
+    const backendExports = ['getApiBaseUrl', 'createRequestId', 'checkBackendHealth', 'assertBackendReady', 'getDocument', 'getDocumentId', 'getDocumentRevision', 'getDocumentContentVersion', 'getDocumentCapabilities', 'applyDocumentMetadataToSession', 'assertBackendCapability', 'uploadDocument', 'saveDocumentDraft', 'getDocumentDraft', 'listDocumentDrafts', 'deleteDocumentDraft', 'getReadableUrl', 'getDownloadUrl', 'createExportJob', 'createOcrJob', 'getDocumentDownload', 'getJob', 'waitForJob', 'getDocumentText', 'getDocumentTextLayout', 'submitDocumentTextEdits', 'fetchPdfBytes'];
+    assert.deepEqual(exports.manager, managerExports.sort());
+    assert.deepEqual(exports.backend, backendExports.sort());
+    assert.equal(exports.sharedDocument, true);
+    assert.equal(exports.sharedJob, true);
+  });
+});
+
+test('form box creation, clipboard and deletion still share authoritative page coordinates', async () => {
+  await withPdf([], async page => {
+    const result = await page.evaluate(async () => {
+      const manager = await import('/src/utils/pdfManager.js');
+      const { pdfState } = await import('/src/utils/pdfState.js');
+      const { getBoxPdfRect } = await import('/src/utils/pdfCoordinates.js');
+      const wrapper = document.querySelector('.page-wrapper');
+      const rect = wrapper.getBoundingClientRect();
+      const scaleX = rect.width / wrapper.offsetWidth;
+      const scaleY = rect.height / wrapper.offsetHeight;
+      manager.toggleNativeTextEdit();
+      manager.addTextField();
+      const event = (pointX, pointY) => ({ target: wrapper, type: 'mousedown', clientX: rect.left + pointX * scaleX, clientY: rect.top + pointY * scaleY });
+      manager.handleBoxMouseDown(event(40, 140));
+      manager.handleBoxMouseMove(event(140, 170));
+      await manager.handleBoxMouseUp(event(140, 170));
+      const field = pdfState.formFieldsData[0];
+      const expected = getBoxPdfRect(wrapper, field);
+      window.activeFieldId = field.id;
+      window.selectedPageIndex = 0;
+      manager.editCopy();
+      manager.editPaste();
+      const pasted = pdfState.formFieldsData[1];
+      const pastedExpected = getBoxPdfRect(wrapper, pasted);
+      const snapshot = { original: { ...field }, expected, pasted: { ...pasted }, pastedExpected, countBeforeDelete: pdfState.formFieldsData.length };
+      manager.editDelete();
+      manager.redrawAllOverlays();
+      return { ...snapshot, countAfterDelete: pdfState.formFieldsData.length, rendered: document.querySelectorAll('.form-field-container').length, activeFieldId: window.activeFieldId, pendingType: window.pendingFormType };
+    });
+    assert.equal(result.original.type, 'text');
+    for (const key of ['pdfX', 'pdfY', 'pdfW', 'pdfH']) {
+      assert.equal(result.original[key], result.expected[key]);
+      assert.equal(result.pasted[key], result.pastedExpected[key]);
+      assert.ok(Number.isFinite(result.original[key]));
+    }
+    assert.equal(result.pasted.x, result.original.x + 20);
+    assert.notEqual(result.pasted.id, result.original.id);
+    assert.equal(result.countBeforeDelete, 2);
+    assert.equal(result.countAfterDelete, 1);
+    assert.equal(result.rendered, 1);
+    assert.equal(result.activeFieldId, null);
+    assert.equal(result.pendingType, null);
+  });
+});
+
+test('annotation controller preserves brush and rectangle tools through overlay redraw', async () => {
+  await withPdf([], async page => {
+    const result = await page.evaluate(async () => {
+      const manager = await import('/src/utils/pdfManager.js');
+      const { pdfState } = await import('/src/utils/pdfState.js');
+      const canvas = document.querySelector('.annot-layer');
+      const rect = canvas.getBoundingClientRect();
+      const coords = (pointX, pointY) => ({ clientX: rect.left + pointX * rect.width / canvas.width, clientY: rect.top + pointY * rect.height / canvas.height, bubbles: true, cancelable: true });
+      for (const tool of ['brush', 'highlight', 'underline']) {
+        manager.setActiveTool(tool);
+        canvas.dispatchEvent(new MouseEvent('mousedown', coords(40, 50)));
+        window.dispatchEvent(new MouseEvent('mousemove', coords(90, 80)));
+        window.dispatchEvent(new MouseEvent('mouseup', coords(90, 80)));
+      }
+      manager.redrawAllOverlays();
+      manager.redrawAllOverlays();
+      return { annotations: JSON.parse(JSON.stringify(pdfState.annotations)), nodeCount: document.querySelectorAll('.annot-node').length };
+    });
+    assert.deepEqual(result.annotations.map(annotation => annotation.type), ['brush', 'highlight', 'underline']);
+    assert.equal(result.nodeCount, 3);
+    assert.equal(result.annotations[0].points.length, 2);
+    assert.ok(Math.abs(result.annotations[0].points[0].x - 40) < 0.001);
+    assert.ok(Math.abs(result.annotations[0].points[1].y - 80) < 0.001);
+    for (const annotation of result.annotations.slice(1)) {
+      annotation.rect.forEach((value, index) => assert.ok(Math.abs(value - [40, 50, 90, 80][index]) < 0.001));
+    }
+    assert.equal(new Set(result.annotations.map(annotation => annotation.zIndex)).size, 3);
+  });
+});
+
+test('page operation controllers preserve job orchestration, edit mapping and split tabs', async () => {
+  const inserted = await PDFDocument.create();
+  inserted.addPage([300, 220]);
+  inserted.addPage([300, 220]);
+  const insertedBytes = Array.from(await inserted.save());
+  const singlePageBytes = await makePdfBytes('Result document');
+  await withPdf([], async page => {
+    const result = await page.evaluate(async ({ insertedBytes, singlePageBytes }) => {
+      const manager = await import('/src/utils/pdfManager.js');
+      const { pdfState } = await import('/src/utils/pdfState.js');
+      const { getApiBaseUrl } = await import('/src/utils/backendApi.js');
+      const requests = [];
+      const originalFetch = window.fetch;
+      let operation;
+      const metadata = documentId => ({ documentId, name: `${documentId}.pdf`, bytesId: documentId, contentVersion: documentId, sourceRevision: 2, capabilities: { pageOperations: true }, readUrl: `${getApiBaseUrl()}/${documentId}.pdf` });
+      window.fetch = async (url, options = {}) => {
+        const pathname = new URL(url, window.location.href).pathname;
+        const json = payload => new Response(JSON.stringify(payload), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        if (pathname === '/health') return json({ status: 'ok', capabilities: { pageOperations: true } });
+        if (pathname.endsWith('/page-operations')) {
+          operation = JSON.parse(options.body).operation;
+          requests.push(JSON.parse(options.body));
+          return json({ jobId: 'page-fixture', status: 'queued' });
+        }
+        if (pathname === '/jobs/page-fixture') {
+          return json(operation === 'insert'
+            ? { status: 'succeeded', document: metadata('insert-result'), pageMap: [2] }
+            : { status: 'succeeded', document: metadata('remaining'), pageMap: [1, null], splitDocument: metadata('split-result'), splitPageMap: [null, 1] });
+        }
+        if (pathname.startsWith('/documents/')) return json(metadata(pathname.split('/')[2]));
+        if (pathname.endsWith('.pdf')) return new Response(new Uint8Array(pathname === '/insert-result.pdf' ? insertedBytes : singlePageBytes), { status: 200 });
+        return originalFetch(url, options);
+      };
+      try {
+        const source = pdfState.tabs.find(tab => tab.id === pdfState.activeTabId);
+        pdfState.annotations = [{ id: 'mapped-brush', pageNum: 1, type: 'brush', points: [{ x: 10, y: 10 }, { x: 20, y: 20 }], size: 2, color: '#000000' }];
+        window.selectedPageIndex = 0;
+        await manager.insertPage();
+        document.getElementById('insert-count-input').value = '1';
+        await manager.confirmInsertPage();
+        const afterInsert = { documentId: source.documentId, pageCount: pdfState.numPages, editPage: pdfState.annotations[0].pageNum, selectedPage: window.selectedPageIndex, version: source.contentVersion };
+        window.selectedPageIndex = 1;
+        await manager.splitPage();
+        document.getElementById('split-count-input').value = '1';
+        await manager.confirmSplitPage();
+        const active = pdfState.tabs.find(tab => tab.id === pdfState.activeTabId);
+        return { requests, afterInsert, tabCount: pdfState.tabs.length, activeId: active.documentId, splitEditPage: pdfState.annotations[0]?.pageNum, sourceEditCount: source.annotations.length, selectedPage: window.selectedPageIndex };
+      } finally {
+        window.fetch = originalFetch;
+      }
+    }, { insertedBytes, singlePageBytes });
+    assert.deepEqual(result.requests.map(request => request.operation), ['insert', 'split']);
+    assert.equal(result.requests[0].edits.annotations[0].pageNum, 1);
+    assert.equal(result.requests[1].edits.annotations[0].pageNum, 2);
+    assert.ok(result.requests.every(request => request.requestId));
+    assert.deepEqual(result.afterInsert, { documentId: 'insert-result', pageCount: 2, editPage: 2, selectedPage: 1, version: 'insert-result' });
+    assert.equal(result.tabCount, 2);
+    assert.equal(result.activeId, 'split-result');
+    assert.equal(result.splitEditPage, 1);
+    assert.equal(result.sourceEditCount, 0);
+    assert.equal(result.selectedPage, -1);
+  });
+});
+
+test('virtual rendering keeps distant pages lightweight and teardown clears render resources', async () => {
+  const multipage = await PDFDocument.create();
+  for (let pageIndex = 0; pageIndex < 20; pageIndex += 1) multipage.addPage([600, 800]);
+  const bytes = Array.from(await multipage.save());
+  await withPdf([], async page => {
+    await page.evaluate(async bytes => {
+      const { pdfState } = await import('/src/utils/pdfState.js');
+      const { createPdfTab } = await import('/src/utils/pdfRuntimeStore.js');
+      const { renderPdfFromBytes } = await import('/src/utils/pdfManager.js');
+      const tab = createPdfTab({ id: 'multipage', bytes: new Uint8Array(bytes), bytesId: 'multipage-v1', name: 'multipage.pdf' });
+      pdfState.tabs.push(tab);
+      pdfState.activeTabId = tab.id;
+      await renderPdfFromBytes(tab.bytes, tab.bytesId);
+    }, bytes);
+    await page.waitForFunction(() => document.querySelectorAll('.page-wrapper[data-rendered="true"]').length > 0);
+    const result = await page.evaluate(async () => {
+      const { teardownPageObserver } = await import('/src/utils/pdfManager.js');
+      const { pdfRenderState } = await import('/src/utils/pdfRenderState.js');
+      const wrappers = document.querySelectorAll('.page-wrapper');
+      const canvases = [...document.querySelectorAll('.page-wrapper canvas')];
+      const renderedBefore = document.querySelectorAll('.page-wrapper[data-rendered="true"]').length;
+      const distantPageHasCanvas = Boolean(wrappers[19].querySelector('canvas'));
+      teardownPageObserver();
+      return { pageCount: wrappers.length, renderedBefore, distantPageHasCanvas, retainedCanvasSizes: canvases.map(canvas => [canvas.width, canvas.height]), canvasCount: document.querySelectorAll('.page-wrapper canvas').length, stateCount: pdfRenderState.pageRenderStates.size, observersCleared: pdfRenderState.pageObserver === null && pdfRenderState.pageVirtualObserver === null };
+    });
+    assert.equal(result.pageCount, 20);
+    assert.ok(result.renderedBefore > 0 && result.renderedBefore < 20);
+    assert.equal(result.distantPageHasCanvas, false);
+    assert.ok(result.retainedCanvasSizes.every(([width, height]) => width === 0 && height === 0));
+    assert.equal(result.canvasCount, 0);
+    assert.equal(result.stateCount, 0);
+    assert.equal(result.observersCleared, true);
+  });
+});
+
 test('a safe highlighted line remains visible and accepts input', async () => {
   await withPdf([], async (page, infoLogs) => {
     await dragLines(page, [0]);
