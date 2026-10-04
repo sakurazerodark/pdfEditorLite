@@ -1,0 +1,32 @@
+# 当前状态与路线
+
+## 已完成基线
+
+- 小程序和 H5 正式入口先上传到 `/documents`，通过 `documentId` 协同，不再传 PDF Base64/hash 分片。
+- H5 bytes、PDF proxy、tab bytes 和布局缓存已移出 Vue 深层响应式状态；多页渲染已虚拟化并释放离屏资源。
+- 草稿、导出、OCR、页面操作和文字编辑均已接入后端文档/job 主链路；前端实现只保留显式离线实验 fallback。
+- 导出支持 editAreas、批注、表单字段、flatten 和 CJK 字体；页面操作支持插入、删除、旋转、重排、合并、拆分及页码映射。
+- 后端支持本地/S3 存储、流式文件读取、presigned URL 回退、线程池或可选 RQ/Redis、stale heartbeat、requestId 幂等和结果文档恢复。
+- 原文编辑已支持 text-layout、单 run native 白名单、fixed-line 视觉替换、CJK 字体判定、扩宽安全检查、连续再次编辑和内部旧遮罩证明。
+- 2026-10-04 主文件职责拆分已完成：H5 HTTP 交互在 `src/api/`，功能在 `src/features/`；后端 schemas、repository、HTTP、job、文字和导出服务已拆分，兼容入口保留。
+
+## 尚未完成
+
+- 目标环境尚未完成真实 Tesseract/OCRmyPDF、语言包、超时和失败恢复验证。
+- RQ/Redis 的生产断电恢复、重投递、租约、共享 CAS 和多实例唯一约束仍需验证；默认线程池仅适合本地开发。
+- 旋转/CropBox、异尺寸页面、AcroForm、跨文档合并、S3 凭证/生命周期/故障恢复仍需真实环境验证。
+- 文档和草稿尚无用户身份隔离；跨文档搜索、列表和删除当前是全局范围。
+- requestId 幂等目前只在单进程内串行化，多实例需要共享唯一约束或分布式锁。
+- 原文编辑仍不是通用原生编辑；回归语料、商业/低层引擎评估和 native 支持范围扩展按 `text-editing.md` 路线执行。
+
+## 已知独立问题
+
+主文件拆分前已存在一个导出问题：`exportPdfWithBackend` 传给 `createExportJob` 的 `buildExportPayload(tab)` Promise 未等待，真实 HTTP adapter 可能因此丢失 edits。该问题应作为独立功能修复，并补充真实 HTTP payload 回归，不要把职责拆分验证误认为已修复。
+
+## 当前验证基线
+
+2026-10-04 的职责拆分闭环已记录为：后端 compileall、全量 pytest（161 项）、H5 回归（36 项）、H5 build 和 `git diff --check` 通过；OpenAPI 与拆分前 HEAD 对照一致，20 页 PDF 回归确认仅视口附近页面渲染。后续改动应重新运行与改动相关的专项验证，不能直接沿用该基线。
+
+## 设计基线
+
+完整协同决策、版本模型、任务竞态边界和后续设计见 `docs/backend-collaboration-design.md`。该文档保留设计细节；本目录文档只维护代理执行所需的规则、边界和当前状态。
