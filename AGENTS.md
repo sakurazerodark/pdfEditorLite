@@ -295,6 +295,7 @@ PDF 相关改动完成前，至少确认：
 - 前端编辑态诊断补充捕获阶段与事件派发后的鼠标/焦点/输入事件、延迟聚焦前后快照、元素及祖先可见性、命中元素、DOM 属性变化与整页移除；结束编辑、退出模式或释放页面时清理观察器和监听。已定位多行拒绝后的高亮没有绑定点击入口，后续点击被当作新框选而清除高亮；本轮修复该路径，并保留后端 artwork 等安全拒绝，不开放跨行编辑。
 - 排查时刷新 H5、打开控制台（Info/信息级别即可），执行 `window.__PDF_TEXT_EDIT_LOG__ = []` 后复现一次，再执行 `copy(window.dumpPdfTextEditLogs())` 导出日志；重点检查 `page:event:pointerdown` 的实际命中层、`range:edit-rejected`、`edit:detached`、`edit:event:blur`、`edit:dom-change`、`render:release-edit-page` 与 `finish:called`。日志可能包含选中文字，分享前须脱敏。诊断与真实 PDF 框选回归脚本：在 `uniapp-h5` 执行 `node --test test-native-text-edit-diagnostics.cjs test-native-text-selection.cjs`。
 - 多行框选仍明确拒绝整体编辑，但绿色高亮 run 可逐个点击编辑；红色范围点击后保留高亮并解释后端拒绝原因。编辑态选中文字不再继承预览文本层的透明选区颜色；预览文本层其余选区行为不变。
+- 已复现输入法确认 Enter 被误作提交、候选文字上屏前结束编辑的问题；编辑快捷键需忽略 `isComposing` 或 `keyCode=229` 的事件，普通 Enter 才提交，普通 Esc 才取消。仅凭 `range-indicators:clear` 不能证明修改已提交；日志需记录清理原因，以及无修改/空文本、任务提交和结果文档加载等分支。用户本次实际无改动的原因仍需完整事件链确认。
 
 ## 原文编辑增强计划（待实施）
 

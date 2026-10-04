@@ -2364,16 +2364,18 @@ const finishNativeTextInlineEdit = async (element, commit, reason = 'unspecified
     nativeTextEditDebug('finish:cancel', { reason: 'explicit-cancel' });
     element.textContent = originalText;
     removeLineOverlay();
-    clearTextRangeIndicators();
+    clearTextRangeIndicators(`finish:cancel:${reason}`);
     return;
   }
 
   const replacementText = element.textContent || '';
   if (!replacementText.trim() || replacementText === run.text) {
-    nativeTextEditDebug('finish:no-change', { replacementText, sourceText: run.text });
+    const noChangeReason = !replacementText.trim() ? 'empty-replacement' : 'unchanged-text';
+    nativeTextEditDebug('finish:no-change', { reason: noChangeReason, replacementText, sourceText: run.text });
     element.textContent = originalText;
     removeLineOverlay();
-    clearTextRangeIndicators();
+    clearTextRangeIndicators(`finish:${noChangeReason}`);
+    if (window.showToast) window.showToast(noChangeReason === 'empty-replacement' ? '替换文字为空，未提交修改。' : '文本没有变化，未提交修改。', 4000);
     return;
   }
   const tab = pdfState.tabs.find(item => item.id === pdfState.activeTabId);
@@ -2433,11 +2435,18 @@ const finishNativeTextInlineEdit = async (element, commit, reason = 'unspecified
     const resultDocumentId = completed.resultDocumentId;
     const documentMetadata = completed.document || await getDocument(resultDocumentId);
     const resultBytes = await fetchPdfBytes(completed.readUrl || documentMetadata.readUrl || completed.downloadUrl);
+    nativeTextEditDebug('finish:result-loaded', {
+      sourceDocumentId: tab.documentId,
+      resultDocumentId,
+      bytesLength: resultBytes.byteLength,
+      contentVersion: documentMetadata.contentVersion
+    });
     tab.bytes = markRaw(resultBytes);
     applyDocumentMetadataToSession(tab, { ...documentMetadata, documentId: resultDocumentId });
     textLayoutCache.clear();
     element.textContent = replacementText;
     await renderPdfFromBytes(resultBytes, tab.bytesId);
+    nativeTextEditDebug('finish:rendered', { documentId: tab.documentId, contentVersion: tab.contentVersion, pageCount: pdfState.numPages });
     if (window.saveHistoryState) window.saveHistoryState('Replace PDF text');
     const warning = (completed.warnings || []).join(' ');
     const modeLabel = mode === 'native-content-stream' ? '原生内容流编辑' : '固定行宽视觉重绘';
@@ -2508,15 +2517,7 @@ function legacyNativeTextDoubleClick(event) {
       range.selectNodeContents(target);
       selection.removeAllRanges();
       selection.addRange(range);
-      target.onkeydown = (keyEvent) => {
-        if (keyEvent.key === 'Enter') {
-          keyEvent.preventDefault();
-          void finishNativeTextInlineEdit(target, true, 'enter-key');
-        } else if (keyEvent.key === 'Escape') {
-          keyEvent.preventDefault();
-          void finishNativeTextInlineEdit(target, false, 'escape-key');
-        }
-      };
+      target.onkeydown = (keyEvent) => handleNativeTextEditKeyDown(target, keyEvent);
     } catch (error) {
       nativeTextEditState.resolving = false;
       console.error('[Text edit] Could not start source text editing:', error);
@@ -2525,9 +2526,11 @@ function legacyNativeTextDoubleClick(event) {
   })();
 }
 
-const clearTextRangeIndicators = () => {
+const clearTextRangeIndicators = (reason) => {
   const nodes = [...document.querySelectorAll('.text-run-editable-range, .text-run-unsupported-range')];
   if (nodes.length) nativeTextEditDebug('range-indicators:clear', {
+    reason,
+    stack: new Error(`Text range indicators cleared: ${reason}`).stack,
     count: nodes.length,
     nodes: nodes.map(node => ({
       tag: node.tagName,
@@ -2586,15 +2589,7 @@ const beginNativeTextInlineEdit = (target, run, mode) => {
   target.spellcheck = false;
   target.classList.remove('text-run-editable-range');
   target.classList.add('text-run-editing');
-  target.onkeydown = (keyEvent) => {
-    if (keyEvent.key === 'Enter') {
-      keyEvent.preventDefault();
-      void finishNativeTextInlineEdit(target, true, 'enter-key');
-    } else if (keyEvent.key === 'Escape') {
-      keyEvent.preventDefault();
-      void finishNativeTextInlineEdit(target, false, 'escape-key');
-    }
-  };
+  target.onkeydown = (keyEvent) => handleNativeTextEditKeyDown(target, keyEvent);
   // The pointerdown that enters edit mode can move focus before the browser
   // finishes dispatching the event. Defer focus and selection until the next
   // frame so that the editable span remains visible and stable.
@@ -2620,6 +2615,22 @@ const beginNativeTextInlineEdit = (target, run, mode) => {
   });
 };
 
+const handleNativeTextEditKeyDown = (target, event) => {
+  if (event.isComposing || event.keyCode === 229) {
+    if (['Enter', 'Escape'].includes(event.key)) {
+      nativeTextEditDebug('edit:composition-key-ignored', { key: event.key, isComposing: event.isComposing, keyCode: event.keyCode });
+    }
+    return;
+  }
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    void finishNativeTextInlineEdit(target, true, 'enter-key');
+  } else if (event.key === 'Escape') {
+    event.preventDefault();
+    void finishNativeTextInlineEdit(target, false, 'escape-key');
+  }
+};
+
 function handleNativeTextSelection(event) {
   if (!window.nativeTextEditEnabled || nativeTextEditState.pending || nativeTextEditState.resolving || nativeTextEditState.selectedRun) return;
   const textLayer = event.currentTarget;
@@ -2634,7 +2645,7 @@ function handleNativeTextSelection(event) {
   const tab = pdfState.tabs.find(item => item.id === pdfState.activeTabId);
   if (!tab || !pageNum) return;
   const selectedSpans = rangeTextSpans(range, textLayer);
-  clearTextRangeIndicators();
+  clearTextRangeIndicators('browser-selection');
   nativeTextEditState.resolving = true;
 
   void (async () => {
@@ -2768,7 +2779,7 @@ const getRunSpan = (run, textLayer, viewport) => {
 };
 
 const markNativeSelectionRuns = (runs, textLayer, viewport, modeByRun = new Map()) => {
-  clearTextRangeIndicators();
+  clearTextRangeIndicators('mark-selection-runs');
   runs.forEach(run => {
     const span = getRunSpan(run, textLayer, viewport);
     if (!span) return;
@@ -2997,7 +3008,7 @@ function handleNativeTextPointerDown(event) {
   const tab = pdfState.tabs.find(item => item.id === pdfState.activeTabId);
   if (!tab || !pageNum) return;
   event.preventDefault();
-  clearTextRangeIndicators();
+  clearTextRangeIndicators('start-selection-box');
   const start = getPointerPointInLayer(event, textLayer);
   const element = document.createElement('div');
   element.className = 'text-selection-box';
@@ -3043,7 +3054,7 @@ export const toggleNativeTextEdit = (e) => {
     const candidate = nativeTextEditState.selectionCandidate;
     if (candidate?.target?.dataset.nativeTextLineOverlay === 'true') candidate.target.remove();
     nativeTextEditState.selectionCandidate = null;
-    clearTextRangeIndicators();
+    clearTextRangeIndicators('mode-disabled');
   }
   const button = e ? e.currentTarget : document.getElementById('btn-native-text-edit');
   button?.classList.toggle('active', window.nativeTextEditEnabled);

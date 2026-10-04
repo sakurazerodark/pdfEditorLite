@@ -45,7 +45,7 @@
         <!-- Edit Panel -->
         <div id="panel-edit" class="tool-panel glass" :class="{ active: activePanel === 'edit', 'slide-left': getDirection('edit') === 'left', 'slide-right': getDirection('edit') === 'right' }">
           <button id="btn-native-text-edit" :class="{ active: nativeTextEditEnabled }" :aria-pressed="nativeTextEditEnabled" title="框选原文，后端会按选中的文本范围判断可用编辑模式" @click="onToggleNativeTextEdit"><span class="icon">T</span>{{ nativeTextEditEnabled ? '退出原文替换' : '原文替换（受限）' }}</button>
-          <p class="text-edit-capability" role="note">框选原文后自动匹配并显示可编辑范围。固定行宽模式是视觉替换，不改写原内容流；原生模式仅在后端白名单和能力均启用时可用。CJK 是否可编辑取决于服务端字体配置。</p>
+          <p class="text-edit-capability" role="note">框选原文后点击绿色范围输入，按 Enter 提交到后端，Esc 取消；输入法确认候选不提交。固定行宽模式是视觉替换，不改写原内容流；原生模式仅在后端白名单和能力均启用时可用。CJK 是否可编辑取决于服务端字体配置。</p>
           <button id="btn-edit-area" @click="toggleEditArea"><span class="icon">🖍️</span>添加/遮盖文本</button>
           <button id="btn-edit-copy" @click="editCopy"><span class="icon">📄</span>复制</button>
           <button id="btn-edit-cut" @click="editCut"><span class="icon">✂️</span>剪切</button>

@@ -12,18 +12,22 @@ const workerSource = readFileSync(require.resolve('pdfjs-dist/build/pdf.worker.m
 const viewerStyles = readFileSync(require.resolve('pdfjs-dist/web/pdf_viewer.css'));
 const artworkReason = 'Visual replacement is disabled where artwork overlaps the source text.';
 
+const makePdfBytes = async (firstLine) => {
+  const document = await PDFDocument.create();
+  const page = document.addPage([300, 220]);
+  const font = await document.embedFont(StandardFonts.Helvetica);
+  page.drawText(firstLine, { x: 40, y: 170, size: 12, font });
+  page.drawText('Second editable line', { x: 40, y: 130, size: 12, font });
+  return Array.from(await document.save());
+};
+
 before(async () => {
   const { createServer } = await import('vite');
   server = await createServer({ root: __dirname, server: { host: '127.0.0.1', port: 0 }, logLevel: 'error' });
   await server.listen();
   origin = `http://127.0.0.1:${server.httpServer.address().port}`;
   browser = await puppeteer.launch({ headless: true });
-  const document = await PDFDocument.create();
-  const page = document.addPage([300, 220]);
-  const font = await document.embedFont(StandardFonts.Helvetica);
-  page.drawText('First editable line', { x: 40, y: 170, size: 12, font });
-  page.drawText('Second editable line', { x: 40, y: 130, size: 12, font });
-  pdfBytes = Array.from(await document.save());
+  pdfBytes = await makePdfBytes('First editable line');
 });
 
 after(async () => {
@@ -31,10 +35,17 @@ after(async () => {
   await server?.close();
 });
 
-const withPdf = async (blockedIndexes, verify) => {
+const withPdf = async (blockedIndexes, verify, { submitError = null } = {}) => {
   const page = await browser.newPage();
   await page.setViewport({ width: 1400, height: 1000 });
   let layout;
+  const submissions = [];
+  const jobQueries = [];
+  const resultBytes = await makePdfBytes('Changed');
+  const resultDocument = {
+    id: 'fixture-result', documentId: 'fixture-result', contentVersion: 'fixture-v2', revision: 2,
+    readUrl: `${origin}/test-result.pdf`, capabilities: { fixedLineVisualReplacement: true }
+  };
   const infoLogs = [];
   page.on('console', entry => {
     if (entry.type() === 'info' && entry.text().includes('[PDF text edit]')) infoLogs.push(entry.text());
@@ -48,6 +59,16 @@ const withPdf = async (blockedIndexes, verify) => {
       void request.respond({ status: 200, contentType: 'text/css', body: viewerStyles });
     } else if (url.pathname === '/health' || url.pathname.endsWith('/text-layout')) {
       void request.respond({ status: 200, contentType: 'application/json', headers: { 'Access-Control-Allow-Origin': '*' }, body: JSON.stringify(url.pathname === '/health' ? { status: 'ok' } : layout) });
+    } else if (url.pathname.endsWith('/text-edits') && request.method() === 'OPTIONS') {
+      void request.respond({ status: 204, headers: { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'POST', 'Access-Control-Allow-Headers': 'Content-Type' } });
+    } else if (url.pathname.endsWith('/text-edits')) {
+      submissions.push(JSON.parse(request.postData()));
+      void request.respond({ status: submitError ? 422 : 200, contentType: 'application/json', headers: { 'Access-Control-Allow-Origin': '*' }, body: JSON.stringify(submitError ? { detail: submitError } : { jobId: 'fixture-job', status: 'queued' }) });
+    } else if (url.pathname === '/jobs/fixture-job') {
+      jobQueries.push(url.pathname);
+      void request.respond({ status: 200, contentType: 'application/json', headers: { 'Access-Control-Allow-Origin': '*' }, body: JSON.stringify({ jobId: 'fixture-job', status: 'succeeded', resultDocumentId: resultDocument.documentId, document: resultDocument, readUrl: resultDocument.readUrl }) });
+    } else if (url.pathname === '/test-result.pdf') {
+      void request.respond({ status: 200, contentType: 'application/pdf', body: Buffer.from(resultBytes) });
     } else if (url.protocol === 'https:' && url.origin !== origin) {
       void request.abort();
     } else {
@@ -61,7 +82,7 @@ const withPdf = async (blockedIndexes, verify) => {
       const { pdfState } = await import('/src/utils/pdfState.js');
       const { createPdfTab } = await import('/src/utils/pdfRuntimeStore.js');
       const { renderPdfFromBytes } = await import('/src/utils/pdfManager.js');
-      const tab = createPdfTab({ id: 'fixture-tab', name: 'fixture.pdf', documentId: 'fixture-document', contentVersion: 'fixture-v1', bytesId: 'fixture-v1', bytes: new Uint8Array(bytes) });
+      const tab = createPdfTab({ id: 'fixture-tab', name: 'fixture.pdf', documentId: 'fixture-document', contentVersion: 'fixture-v1', bytesId: 'fixture-v1', capabilities: { fixedLineVisualReplacement: true }, bytes: new Uint8Array(bytes) });
       pdfState.tabs = [tab];
       pdfState.activeTabId = tab.id;
       await renderPdfFromBytes(tab.bytes, tab.bytesId);
@@ -93,7 +114,7 @@ const withPdf = async (blockedIndexes, verify) => {
       window.__PDF_TEXT_EDIT_LOG__ = [];
       toggleNativeTextEdit();
     });
-    await verify(page, infoLogs);
+    await verify(page, infoLogs, { submissions, jobQueries, resultBytes });
   } finally {
     await page.close();
   }
@@ -149,6 +170,104 @@ test('after multiline rejection each safe highlighted run is still clickable', a
     assert.equal(await page.$$eval('.text-run-unsupported-range', elements => elements.length), 1);
     assert.equal(await page.$$eval('.text-selection-box', elements => elements.length), 0);
   });
+});
+
+test('IME confirmation and cancellation keys do not finish the PDF edit', async () => {
+  for (const key of [
+    { key: 'Enter', isComposing: true },
+    { key: 'Escape', isComposing: true },
+    { key: 'Enter', keyCode: 229 }
+  ]) {
+    await withPdf([], async page => {
+      await dragLines(page, [0]);
+      await page.click('.text-run-editable-range');
+      await page.waitForFunction(() => document.activeElement?.classList.contains('text-run-editing'));
+      const result = await page.evaluate(keyOptions => {
+        const editor = document.querySelector('.text-run-editing');
+        const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...keyOptions });
+        editor.dispatchEvent(event);
+        return {
+          defaultPrevented: event.defaultPrevented,
+          editable: editor.contentEditable,
+          editing: editor.classList.contains('text-run-editing'),
+          finished: window.__PDF_TEXT_EDIT_LOG__.some(entry => entry.event === 'finish:called')
+        };
+      }, key);
+      assert.equal(result.defaultPrevented, false);
+      assert.equal(result.editable, 'true');
+      assert.equal(result.editing, true);
+      assert.equal(result.finished, false);
+    });
+  }
+});
+
+test('ordinary Enter submits the replacement, polls the job and renders result PDF bytes', async () => {
+  await withPdf([], async (page, infoLogs, { submissions, jobQueries }) => {
+    await dragLines(page, [0]);
+    await page.click('.text-run-editable-range');
+    await page.waitForFunction(() => document.activeElement?.classList.contains('text-run-editing'));
+    await page.keyboard.type('Changed');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => window.__PDF_TEXT_EDIT_LOG__.some(entry => entry.event === 'finish:rendered'));
+    await page.waitForFunction(() => [...document.querySelectorAll('.text-layer span')].some(span => span.textContent === 'Changed'));
+    assert.equal(submissions.length, 1);
+    assert.equal(submissions[0].operations[0].replacementText, 'Changed');
+    assert.equal(submissions[0].operations[0].expectedText, 'First editable line');
+    assert.equal(submissions[0].contentVersion, 'fixture-v1');
+    assert.equal(submissions[0].layoutVersion, 'fixture-layout');
+    assert.equal(jobQueries.length, 1);
+    const result = await page.evaluate(async () => {
+      const { pdfState } = await import('/src/utils/pdfState.js');
+      const tab = pdfState.tabs.find(item => item.id === pdfState.activeTabId);
+      const pdfPage = await pdfState.currentPdfDocument.getPage(1);
+      const text = (await pdfPage.getTextContent()).items.map(item => item.str).join(' ');
+      return { documentId: tab.documentId, contentVersion: tab.contentVersion, text };
+    });
+    assert.equal(result.documentId, 'fixture-result');
+    assert.equal(result.contentVersion, 'fixture-v2');
+    assert.ok(result.text.includes('Changed'));
+    assert.ok(!result.text.includes('First editable line'));
+    assert.ok(result.text.includes('Second editable line'));
+  });
+});
+
+test('unchanged text reports no submission and explains why ranges are cleared', async () => {
+  await withPdf([], async (page, infoLogs, { submissions }) => {
+    await dragLines(page, [0, 1]);
+    await page.click('.text-run-editable-range');
+    await page.waitForFunction(() => document.activeElement?.classList.contains('text-run-editing'));
+    await page.keyboard.press('Enter');
+    const logs = await page.evaluate(() => window.__PDF_TEXT_EDIT_LOG__);
+    assert.ok(logs.some(entry => entry.event === 'finish:no-change' && entry.reason === 'unchanged-text'));
+    assert.ok(logs.some(entry => entry.event === 'range-indicators:clear' && entry.reason === 'finish:unchanged-text'));
+    assert.equal(submissions.length, 0);
+    assert.equal(await page.$$eval('.text-run-editing', elements => elements.length), 0);
+  });
+});
+
+test('a rejected submission reports failure and leaves source PDF unchanged', async () => {
+  await withPdf([], async (page, infoLogs, { submissions, jobQueries }) => {
+    await dragLines(page, [0]);
+    await page.click('.text-run-editable-range');
+    await page.waitForFunction(() => document.activeElement?.classList.contains('text-run-editing'));
+    await page.keyboard.type('Changed');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => window.__PDF_TEXT_EDIT_LOG__.some(entry => entry.event === 'finish:error'));
+    assert.equal(submissions.length, 1);
+    assert.equal(jobQueries.length, 0);
+    assert.ok(await page.evaluate(() => window.toasts.some(message => message.includes('Replacement rejected'))));
+    const result = await page.evaluate(async () => {
+      const { pdfState } = await import('/src/utils/pdfState.js');
+      return {
+        documentId: pdfState.tabs.find(item => item.id === pdfState.activeTabId).documentId,
+        renderedResult: window.__PDF_TEXT_EDIT_LOG__.some(entry => entry.event === 'finish:rendered'),
+        text: document.querySelector('.text-layer').textContent
+      };
+    });
+    assert.equal(result.documentId, 'fixture-document');
+    assert.equal(result.renderedResult, false);
+    assert.ok(result.text.includes('First editable line'));
+  }, { submitError: 'Replacement rejected' });
 });
 
 test('artwork rejection stays blocked and clicking retains the range and reason', async () => {
