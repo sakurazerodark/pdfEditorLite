@@ -99,6 +99,22 @@ def make_multi_span_line_pdf_bytes() -> bytes:
     return output
 
 
+def make_white_background_text_pdf_bytes(*, fill=(1, 1, 1), opacity=1.0, stroke=None, polygon=False) -> bytes:
+    document = fitz.open()
+    page = document.new_page(width=300, height=200)
+    background = fitz.Rect(0, 42, 300, 64)
+    if polygon:
+        page.draw_polyline([background.tl, background.tr, background.bl], closePath=True, color=stroke, fill=fill, fill_opacity=opacity)
+    else:
+        page.draw_rect(background, color=stroke, fill=fill, fill_opacity=opacity)
+    page.insert_text((36, 60), "Hello", fontname="helv", fontsize=12)
+    page.insert_text((36, 120), "Unchanged", fontname="helv", fontsize=12)
+    page.draw_rect(fitz.Rect(180, 100, 230, 150), color=None, fill=(1, 0, 0))
+    output = document.tobytes()
+    document.close()
+    return output
+
+
 def make_cjk_text_pdf_bytes() -> bytes:
     font_path = r"C:\Windows\Fonts\msyh.ttc"
     if not Path(font_path).exists():
@@ -437,6 +453,86 @@ def test_visual_text_edit_is_blocked_when_artwork_overlaps(client):
     job = wait_for_job(client, response)
     assert job["status"] == "failed"
     assert job["errorCode"] == "text_edit_mode_unsupported"
+
+
+def test_visual_text_edit_accepts_plain_white_background_without_changing_other_content(client):
+    source_bytes = make_white_background_text_pdf_bytes()
+    uploaded = upload_valid_pdf(client, pdf_bytes=source_bytes)
+    layout = client.get(f"/documents/{uploaded['documentId']}/text-layout").json()
+    run = layout["pages"][0]["blocks"][0]["lines"][0]["runs"][0]
+    assert "fixed-line" in run["editModes"], run["editReason"]
+    response = client.post(
+        f"/documents/{uploaded['documentId']}/text-edits",
+        json={
+            "sourceRevision": uploaded["revision"],
+            "contentVersion": layout["contentVersion"],
+            "layoutVersion": layout["layoutVersion"],
+            "requestId": "replace-on-white-background",
+            "operations": [{
+                "spanId": run["id"], "expectedText": run["text"],
+                "expectedTextHash": run["textHash"], "replacementText": "Hi", "mode": "fixed-line",
+            }],
+        },
+    )
+    assert response.status_code == 200
+    job = wait_for_job(client, response)
+    assert job["status"] == "succeeded", job.get("error")
+    assert job["mode"] == "fixed-line-visual-replacement"
+    result_bytes = client.get(f"/documents/{job['resultDocumentId']}/file").content
+    with fitz.open(stream=source_bytes, filetype="pdf") as source, fitz.open(stream=result_bytes, filetype="pdf") as result:
+        assert "Hi" in result[0].get_text()
+        assert "Hello" not in result[0].get_text()
+        assert "Unchanged" in result[0].get_text()
+        before = source[0].get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
+        after = result[0].get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
+        target = main.get_edit_rect(run, source[0])
+        target += (-2, -2, 2, 2)
+        target *= fitz.Matrix(2, 2)
+        assert (before.width, before.height, before.stride) == (after.width, after.height, after.stride)
+        before_samples = before.samples
+        after_samples = after.samples
+        for row in range(before.height):
+            row_start = row * before.stride
+            row_end = row_start + before.stride
+            if target.y0 <= row <= target.y1:
+                left_end = row_start + max(0, int(target.x0)) * before.n
+                right_start = row_start + min(before.width, int(target.x1) + 1) * before.n
+                assert before_samples[row_start:left_end] == after_samples[row_start:left_end]
+                assert before_samples[right_start:row_end] == after_samples[right_start:row_end]
+            else:
+                assert before_samples[row_start:row_end] == after_samples[row_start:row_end]
+
+
+@pytest.mark.parametrize("options", [
+    {"fill": (0.99, 0.99, 0.99)},
+    {"opacity": 0.5},
+    {"stroke": (0, 0, 0)},
+    {"polygon": True},
+])
+def test_visual_text_edit_keeps_ambiguous_white_backgrounds_blocked(client, options):
+    uploaded = upload_valid_pdf(client, pdf_bytes=make_white_background_text_pdf_bytes(**options))
+    layout = client.get(f"/documents/{uploaded['documentId']}/text-layout").json()
+    run = layout["pages"][0]["blocks"][0]["lines"][0]["runs"][0]
+    assert run["editModes"] == []
+    assert "artwork overlaps" in run["editReason"]
+
+
+@pytest.mark.parametrize("overrides", [
+    {"level": 1},
+    {"layer": "optional-background"},
+    {"seqno": 999},
+    {"rect": fitz.Rect(0, 0, 10, 10)},
+])
+def test_white_background_whitelist_requires_unscoped_exact_drawing_match(monkeypatch, overrides):
+    with fitz.open() as document:
+        page = document.new_page(width=300, height=200)
+        page.draw_rect(fitz.Rect(0, 42, 300, 64), color=None, fill=(1, 1, 1))
+        drawing = {**page.get_drawings(extended=True)[0], **overrides}
+        monkeypatch.setattr(fitz.Page, "get_drawings", lambda source_page, **options: [drawing])
+        blockers, error = main._visual_replacement_blockers(page)
+        assert error is None
+        assert len(blockers) == 1
+        assert "artwork overlaps" in blockers[0][1]
 
 
 def test_cjk_text_uses_configured_font_for_visual_replacement(client, monkeypatch):

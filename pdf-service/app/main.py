@@ -732,10 +732,40 @@ def _text_layout_id(content_version_value: str, page_num: int, block_index: int,
     return hashlib.sha256(source.encode("utf-8")).hexdigest()[:32]
 
 
+def _plain_white_backgrounds(page: fitz.Page) -> dict[int, fitz.Rect]:
+    backgrounds: dict[int, fitz.Rect] = {}
+    try:
+        drawings = page.get_drawings(extended=True)
+    except Exception:
+        return backgrounds
+    for drawing in drawings:
+        if (
+            drawing.get("type") != "f"
+            or tuple(drawing.get("fill") or ()) != (1.0, 1.0, 1.0)
+            or drawing.get("fill_opacity") != 1.0
+            or drawing.get("level") != 0
+            or drawing.get("layer") != ""
+        ):
+            continue
+        items = drawing.get("items") or []
+        if len(items) != 1 or items[0][0] != "re":
+            continue
+        rect = fitz.Rect(items[0][1])
+        sequence = drawing.get("seqno")
+        if rect.is_empty or rect.is_infinite or rect != drawing.get("rect") or not isinstance(sequence, int):
+            continue
+        backgrounds[sequence] = rect
+    return backgrounds
+
+
 def _visual_replacement_blockers(page: fitz.Page) -> tuple[list[tuple[fitz.Rect, str]], str | None]:
     blockers: list[tuple[fitz.Rect, str]] = []
     try:
-        for kind, rect in page.get_bboxlog():
+        white_backgrounds = _plain_white_backgrounds(page)
+        for sequence, (kind, rect) in enumerate(page.get_bboxlog()):
+            if kind == "fill-path" and fitz.Rect(rect) == white_backgrounds.get(sequence):
+                _text_edit_debug("visual-white-background", sequence=sequence, rect=rect)
+                continue
             if not kind.endswith("-text"):
                 blockers.append((fitz.Rect(rect), "Visual replacement is disabled where artwork overlaps the source text."))
     except Exception:
