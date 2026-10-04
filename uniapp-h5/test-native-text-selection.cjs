@@ -12,12 +12,12 @@ const workerSource = readFileSync(require.resolve('pdfjs-dist/build/pdf.worker.m
 const viewerStyles = readFileSync(require.resolve('pdfjs-dist/web/pdf_viewer.css'));
 const artworkReason = 'Visual replacement is disabled where artwork overlaps the source text.';
 
-const makePdfBytes = async (firstLine) => {
+const makePdfBytes = async (firstLine, secondLine = 'Second editable line') => {
   const document = await PDFDocument.create();
   const page = document.addPage([300, 220]);
   const font = await document.embedFont(StandardFonts.Helvetica);
   page.drawText(firstLine, { x: 40, y: 170, size: 12, font });
-  page.drawText('Second editable line', { x: 40, y: 130, size: 12, font });
+  page.drawText(secondLine, { x: 40, y: 130, size: 12, font });
   return Array.from(await document.save());
 };
 
@@ -35,12 +35,13 @@ after(async () => {
   await server?.close();
 });
 
-const withPdf = async (blockedIndexes, verify, { submitError = null, jobError = null, beforeSubmissionResponse = null, resultTextStyle = null } = {}) => {
+const withPdf = async (blockedIndexes, verify, { submitError = null, jobError = null, beforeSubmissionResponse = null, resultTextStyle = null, repeatText = false } = {}) => {
   const page = await browser.newPage();
   await page.setViewport({ width: 1400, height: 1000 });
   let layout;
   const submissions = [];
   const jobQueries = [];
+  const sourceBytes = repeatText ? await makePdfBytes('First editable line', 'First editable line') : pdfBytes;
   const resultBytes = await makePdfBytes('Changed');
   const resultDocument = {
     id: 'fixture-result', documentId: 'fixture-result', contentVersion: 'fixture-v2', revision: 2,
@@ -90,17 +91,21 @@ const withPdf = async (blockedIndexes, verify, { submitError = null, jobError = 
       pdfState.tabs = [tab];
       pdfState.activeTabId = tab.id;
       await renderPdfFromBytes(tab.bytes, tab.bytesId);
-    }, pdfBytes);
+    }, sourceBytes);
     await page.waitForFunction(() => document.querySelectorAll('.text-layer span').length === 2);
+    await new Promise(resolve => setTimeout(resolve, 350));
     layout = await page.evaluate(blocked => {
       const wrapper = document.querySelector('.page-wrapper');
       const textLayer = wrapper.querySelector('.text-layer');
       const viewport = wrapper.__pdfViewport;
       const layerRect = textLayer.getBoundingClientRect();
+      const layerStyle = getComputedStyle(textLayer);
+      const displayScaleX = layerRect.width / parseFloat(layerStyle.width);
+      const displayScaleY = layerRect.height / parseFloat(layerStyle.height);
       const lines = [...textLayer.querySelectorAll('span')].map((span, index) => {
         const rect = span.getBoundingClientRect();
-        const start = viewport.convertToPdfPoint(rect.left - layerRect.left, rect.top - layerRect.top);
-        const end = viewport.convertToPdfPoint(rect.right - layerRect.left, rect.bottom - layerRect.top);
+        const start = viewport.convertToPdfPoint((rect.left - layerRect.left) / displayScaleX, (rect.top - layerRect.top) / displayScaleY);
+        const end = viewport.convertToPdfPoint((rect.right - layerRect.left) / displayScaleX, (rect.bottom - layerRect.top) / displayScaleY);
         return { id: `line-${index}`, runs: [{
           id: `run-${index}`, pageNum: 1, text: span.textContent,
           font: 'Helvetica', fontSize: 12,
@@ -162,6 +167,67 @@ test('a safe highlighted line remains visible and accepts input', async () => {
     await page.keyboard.press('Escape');
     await page.waitForFunction(() => !document.querySelector('.text-run-editing'));
   });
+});
+
+for (const zoomPercent of [60, 140, 200]) {
+  test(`pointer selection, PDF matching and candidate clicks stay aligned at ${zoomPercent}% UI zoom`, async () => {
+    await withPdf([], async page => {
+      const button = zoomPercent < 100 ? '#zoom-out-btn' : '#zoom-in-btn';
+      for (let step = 0; step < Math.abs(zoomPercent - 100) / 20; step++) await page.click(button);
+      await page.waitForFunction(expected => document.querySelector('#zoom-val').textContent === `${expected}%`, {}, zoomPercent);
+      await new Promise(resolve => setTimeout(resolve, 350));
+      const box = await page.$eval('.text-layer span', span => {
+        const rect = span.getBoundingClientRect();
+        return { left: rect.left - 2, top: rect.top - 2, right: rect.right + 2, bottom: rect.bottom + 2 };
+      });
+      await page.mouse.move(box.left, box.top);
+      await page.mouse.down();
+      await page.mouse.move(box.right, box.bottom, { steps: 6 });
+      const drawn = await page.$eval('.text-selection-box', element => {
+        const rect = element.getBoundingClientRect();
+        return { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
+      });
+      for (const edge of ['left', 'top', 'right', 'bottom']) {
+        assert.ok(Math.abs(drawn[edge] - box[edge]) < 1, `${edge}: pointer ${box[edge]}, selection ${drawn[edge]}`);
+      }
+      await page.mouse.up();
+      await page.waitForFunction(() => window.__PDF_TEXT_EDIT_LOG__.some(entry => ['box:error', 'box:candidate-created'].includes(entry.event)));
+      const candidate = await page.evaluate(() => window.__PDF_TEXT_EDIT_LOG__.find(entry => entry.event === 'box:candidate-created'));
+      assert.equal(candidate?.runId, 'run-0');
+      await page.mouse.click(box.left + 0.5, box.top + 0.5);
+      await page.waitForFunction(() => document.activeElement?.classList.contains('text-run-editing'));
+      const hit = await page.evaluate(() => window.__PDF_TEXT_EDIT_LOG__.find(entry => entry.event === 'pointer:candidate-hit-test'));
+      assert.equal(hit.pointerInSelectionBox, true);
+      assert.equal(await page.$eval('.text-run-editing', element => element.textContent), 'First editable line');
+      await page.keyboard.type('Aligned');
+      assert.equal(await page.$eval('.text-run-editing', element => element.textContent), 'Aligned');
+      await page.keyboard.press('Escape');
+    });
+  });
+}
+
+test('identical text runs still match the clicked row after zoom and scrolling', async () => {
+  await withPdf([], async page => {
+    await page.click('#zoom-in-btn');
+    await page.click('#zoom-in-btn');
+    await new Promise(resolve => setTimeout(resolve, 350));
+    const scrollTop = await page.$eval('#pdf-scroll-container', element => {
+      element.style.maxHeight = '200px';
+      element.scrollTop = 80;
+      return element.scrollTop;
+    });
+    assert.ok(scrollTop > 0);
+    await dragLines(page, [1]);
+    const matching = await page.evaluate(() => [...document.querySelectorAll('.text-layer span')].map(span => span.classList.contains('text-run-editable-range')));
+    assert.deepEqual(matching, [false, true]);
+    await page.click('.text-run-editable-range');
+    await page.waitForFunction(() => document.activeElement?.classList.contains('text-run-editing'));
+    const editing = await page.evaluate(() => window.__PDF_TEXT_EDIT_LOG__.find(entry => entry.event === 'edit:begin'));
+    assert.equal(editing.runId, 'run-1');
+    await page.keyboard.type('Second row changed');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => window.__PDF_TEXT_EDIT_LOG__.some(entry => entry.event === 'finish:done'));
+  }, { repeatText: true });
 });
 
 test('editor masks the canvas once and grows horizontally without shrinking below the source', async () => {

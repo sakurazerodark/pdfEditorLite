@@ -2302,17 +2302,23 @@ const flattenTextLayoutRuns = (layout) => (layout?.pages || []).flatMap(page =>
 
 const normalizedText = (value) => String(value || '').replace(/\s+/g, ' ').trim();
 
+const getPointerPointInLayer = (event, textLayer) => {
+  const rect = textLayer.getBoundingClientRect();
+  const style = getComputedStyle(textLayer);
+  const width = parseFloat(style.width) || textLayer.offsetWidth || rect.width;
+  const height = parseFloat(style.height) || textLayer.offsetHeight || rect.height;
+  const scaleX = rect.width / width || 1;
+  const scaleY = rect.height / height || 1;
+  return { x: (event.clientX - rect.left) / scaleX, y: (event.clientY - rect.top) / scaleY };
+};
+
 const getRunMatchDistance = (run, target, textLayer, viewport) => {
   if (!viewport || !Number.isFinite(run.pdfX) || !Number.isFinite(run.pdfY)) return Infinity;
-  const layerRect = textLayer.getBoundingClientRect();
   const targetRect = target.getBoundingClientRect();
   const [x0, y0] = viewport.convertToViewportPoint(run.pdfX, run.pdfY + run.pdfH);
   const [x1, y1] = viewport.convertToViewportPoint(run.pdfX + run.pdfW, run.pdfY);
-  const runCenterX = layerRect.left + (x0 + x1) / 2;
-  const runCenterY = layerRect.top + (y0 + y1) / 2;
-  const targetCenterX = targetRect.left + targetRect.width / 2;
-  const targetCenterY = targetRect.top + targetRect.height / 2;
-  return Math.hypot(runCenterX - targetCenterX, runCenterY - targetCenterY);
+  const targetCenter = getPointerPointInLayer({ clientX: targetRect.left + targetRect.width / 2, clientY: targetRect.top + targetRect.height / 2 }, textLayer);
+  return Math.hypot((x0 + x1) / 2 - targetCenter.x, (y0 + y1) / 2 - targetCenter.y);
 };
 
 const getTextLayoutForTab = async (tab, pageNum) => {
@@ -2584,13 +2590,11 @@ const rangeTextSpans = (range, textLayer) => [...textLayer.querySelectorAll('spa
 
 const getRunRangeDistance = (run, range, textLayer, viewport) => {
   if (!viewport || !range || !Number.isFinite(run.pdfX) || !Number.isFinite(run.pdfY)) return Infinity;
-  const layerRect = textLayer.getBoundingClientRect();
   const rangeRect = range.getBoundingClientRect();
   const [x0, y0] = viewport.convertToViewportPoint(run.pdfX, run.pdfY + run.pdfH);
   const [x1, y1] = viewport.convertToViewportPoint(run.pdfX + run.pdfW, run.pdfY);
-  const runCenterX = layerRect.left + (x0 + x1) / 2;
-  const runCenterY = layerRect.top + (y0 + y1) / 2;
-  return Math.hypot(runCenterX - (rangeRect.left + rangeRect.width / 2), runCenterY - (rangeRect.top + rangeRect.height / 2));
+  const rangeCenter = getPointerPointInLayer({ clientX: rangeRect.left + rangeRect.width / 2, clientY: rangeRect.top + rangeRect.height / 2 }, textLayer);
+  return Math.hypot((x0 + x1) / 2 - rangeCenter.x, (y0 + y1) / 2 - rangeCenter.y);
 };
 
 const beginNativeTextInlineEdit = (target, run, mode) => {
@@ -2741,11 +2745,6 @@ function handleNativeTextSelection(event) {
     }
   })();
 }
-
-const getPointerPointInLayer = (event, textLayer) => {
-  const rect = textLayer.getBoundingClientRect();
-  return { x: event.clientX - rect.left, y: event.clientY - rect.top };
-};
 
 const normalizeSelectionBox = (start, end) => ({
   left: Math.min(start.x, end.x),
@@ -3028,11 +3027,9 @@ function handleNativeTextPointerDown(event) {
     const candidateRect = candidate.target?.getBoundingClientRect?.();
     const pointerInCandidate = candidateRect && event.clientX >= candidateRect.left && event.clientX <= candidateRect.right
       && event.clientY >= candidateRect.top && event.clientY <= candidateRect.bottom;
-    const layerRect = textLayer.getBoundingClientRect();
-    const localX = event.clientX - layerRect.left;
-    const localY = event.clientY - layerRect.top;
+    const localPoint = getPointerPointInLayer(event, textLayer);
     const box = candidate.selectionBox;
-    const pointerInSelectionBox = box && localX >= box.left && localX <= box.right && localY >= box.top && localY <= box.bottom;
+    const pointerInSelectionBox = box && localPoint.x >= box.left && localPoint.x <= box.right && localPoint.y >= box.top && localPoint.y <= box.bottom;
     nativeTextEditDebug('pointer:candidate-hit-test', {
       eventTargetIsCandidate: event.target === candidate.target,
       eventTargetInsideCandidate: candidate.target.contains(event.target),
