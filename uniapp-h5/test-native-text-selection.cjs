@@ -1,0 +1,184 @@
+const assert = require('node:assert/strict');
+const { readFileSync } = require('node:fs');
+const { before, after, test } = require('node:test');
+const { PDFDocument, StandardFonts } = require('pdf-lib');
+const puppeteer = require('puppeteer');
+
+let server;
+let browser;
+let origin;
+let pdfBytes;
+const workerSource = readFileSync(require.resolve('pdfjs-dist/build/pdf.worker.min.js'));
+const viewerStyles = readFileSync(require.resolve('pdfjs-dist/web/pdf_viewer.css'));
+const artworkReason = 'Visual replacement is disabled where artwork overlaps the source text.';
+
+before(async () => {
+  const { createServer } = await import('vite');
+  server = await createServer({ root: __dirname, server: { host: '127.0.0.1', port: 0 }, logLevel: 'error' });
+  await server.listen();
+  origin = `http://127.0.0.1:${server.httpServer.address().port}`;
+  browser = await puppeteer.launch({ headless: true });
+  const document = await PDFDocument.create();
+  const page = document.addPage([300, 220]);
+  const font = await document.embedFont(StandardFonts.Helvetica);
+  page.drawText('First editable line', { x: 40, y: 170, size: 12, font });
+  page.drawText('Second editable line', { x: 40, y: 130, size: 12, font });
+  pdfBytes = Array.from(await document.save());
+});
+
+after(async () => {
+  await browser?.close();
+  await server?.close();
+});
+
+const withPdf = async (blockedIndexes, verify) => {
+  const page = await browser.newPage();
+  await page.setViewport({ width: 1400, height: 1000 });
+  let layout;
+  const infoLogs = [];
+  page.on('console', entry => {
+    if (entry.type() === 'info' && entry.text().includes('[PDF text edit]')) infoLogs.push(entry.text());
+  });
+  await page.setRequestInterception(true);
+  page.on('request', request => {
+    const url = new URL(request.url());
+    if (url.pathname.endsWith('/pdf.worker.min.js')) {
+      void request.respond({ status: 200, contentType: 'application/javascript', headers: { 'Access-Control-Allow-Origin': '*' }, body: workerSource });
+    } else if (url.pathname.endsWith('/pdf_viewer.css')) {
+      void request.respond({ status: 200, contentType: 'text/css', body: viewerStyles });
+    } else if (url.pathname === '/health' || url.pathname.endsWith('/text-layout')) {
+      void request.respond({ status: 200, contentType: 'application/json', headers: { 'Access-Control-Allow-Origin': '*' }, body: JSON.stringify(url.pathname === '/health' ? { status: 'ok' } : layout) });
+    } else if (url.protocol === 'https:' && url.origin !== origin) {
+      void request.abort();
+    } else {
+      void request.continue();
+    }
+  });
+  try {
+    await page.goto(origin);
+    await page.waitForSelector('#browser-file-input');
+    await page.evaluate(async bytes => {
+      const { pdfState } = await import('/src/utils/pdfState.js');
+      const { createPdfTab } = await import('/src/utils/pdfRuntimeStore.js');
+      const { renderPdfFromBytes } = await import('/src/utils/pdfManager.js');
+      const tab = createPdfTab({ id: 'fixture-tab', name: 'fixture.pdf', documentId: 'fixture-document', contentVersion: 'fixture-v1', bytesId: 'fixture-v1', bytes: new Uint8Array(bytes) });
+      pdfState.tabs = [tab];
+      pdfState.activeTabId = tab.id;
+      await renderPdfFromBytes(tab.bytes, tab.bytesId);
+    }, pdfBytes);
+    await page.waitForFunction(() => document.querySelectorAll('.text-layer span').length === 2);
+    layout = await page.evaluate(blocked => {
+      const wrapper = document.querySelector('.page-wrapper');
+      const textLayer = wrapper.querySelector('.text-layer');
+      const viewport = wrapper.__pdfViewport;
+      const layerRect = textLayer.getBoundingClientRect();
+      const lines = [...textLayer.querySelectorAll('span')].map((span, index) => {
+        const rect = span.getBoundingClientRect();
+        const start = viewport.convertToPdfPoint(rect.left - layerRect.left, rect.top - layerRect.top);
+        const end = viewport.convertToPdfPoint(rect.right - layerRect.left, rect.bottom - layerRect.top);
+        return { id: `line-${index}`, runs: [{
+          id: `run-${index}`, pageNum: 1, text: span.textContent,
+          pdfX: Math.min(start[0], end[0]), pdfY: Math.min(start[1], end[1]),
+          pdfW: Math.abs(end[0] - start[0]), pdfH: Math.abs(end[1] - start[1]),
+          editModes: blocked.includes(index) ? [] : ['fixed-line'],
+          editReason: blocked.includes(index) ? 'Visual replacement is disabled where artwork overlaps the source text.' : null
+        }] };
+      });
+      return { sourceRevision: 'fixture-v1', contentVersion: 'fixture-v1', layoutVersion: 'fixture-layout', pages: [{ pageNum: 1, blocks: [{ id: 'block', lines }] }] };
+    }, blockedIndexes);
+    await page.evaluate(async () => {
+      const { toggleNativeTextEdit } = await import('/src/utils/pdfManager.js');
+      window.toasts = [];
+      window.showToast = message => window.toasts.push(message);
+      window.__PDF_TEXT_EDIT_LOG__ = [];
+      toggleNativeTextEdit();
+    });
+    await verify(page, infoLogs);
+  } finally {
+    await page.close();
+  }
+};
+
+const dragLines = async (page, indexes) => {
+  const box = await page.evaluate(selectedIndexes => {
+    const spans = [...document.querySelectorAll('.text-layer span')];
+    const rects = selectedIndexes.map(index => spans[index].getBoundingClientRect());
+    return {
+      left: Math.min(...rects.map(rect => rect.left)) - 2,
+      top: Math.min(...rects.map(rect => rect.top)) - 2,
+      right: Math.max(...rects.map(rect => rect.right)) + 2,
+      bottom: Math.max(...rects.map(rect => rect.bottom)) + 2
+    };
+  }, indexes);
+  await page.mouse.move(box.left, box.top);
+  await page.mouse.down();
+  await page.mouse.move(box.right, box.bottom, { steps: 6 });
+  await page.mouse.up();
+  await page.waitForFunction(() => window.__PDF_TEXT_EDIT_LOG__.some(entry => ['box:error', 'box:candidate-created'].includes(entry.event)));
+};
+
+test('a safe highlighted line remains visible and accepts input', async () => {
+  await withPdf([], async (page, infoLogs) => {
+    await dragLines(page, [0]);
+    await page.click('.text-run-editable-range');
+    await page.waitForFunction(() => document.activeElement?.classList.contains('text-run-editing'));
+    const editor = await page.$eval('.text-run-editing', element => ({
+      editable: element.contentEditable,
+      selectionColor: getComputedStyle(element, '::selection').color,
+      selectedText: window.getSelection().toString()
+    }));
+    assert.equal(editor.editable, 'true');
+    assert.equal(editor.selectionColor, 'rgb(17, 17, 17)');
+    assert.equal(editor.selectedText, 'First editable line');
+    await page.keyboard.type('Changed');
+    assert.equal(await page.$eval('.text-run-editing', element => element.textContent), 'Changed');
+    assert.ok(infoLogs.length > 0);
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => !document.querySelector('.text-run-editing'));
+  });
+});
+
+test('after multiline rejection each safe highlighted run is still clickable', async () => {
+  await withPdf([1], async page => {
+    await dragLines(page, [0, 1]);
+    assert.ok(await page.evaluate(() => window.toasts.some(message => message.includes('\u591a\u884c'))));
+    await page.click('.text-run-editable-range');
+    await page.waitForFunction(() => document.activeElement?.classList.contains('text-run-editing'));
+    assert.ok(await page.evaluate(() => window.__PDF_TEXT_EDIT_LOG__.some(entry => entry.event === 'range:enter-edit')));
+    assert.equal(await page.$eval('.text-run-editing', element => element.textContent), 'First editable line');
+    assert.equal(await page.$$eval('.text-run-unsupported-range', elements => elements.length), 1);
+    assert.equal(await page.$$eval('.text-selection-box', elements => elements.length), 0);
+  });
+});
+
+test('artwork rejection stays blocked and clicking retains the range and reason', async () => {
+  await withPdf([0], async page => {
+    await dragLines(page, [0]);
+    await page.click('.text-run-unsupported-range');
+    assert.equal(await page.$$eval('.text-run-unsupported-range', elements => elements.length), 1);
+    assert.equal(await page.$$eval('.text-run-editing', elements => elements.length), 0);
+    assert.equal(await page.$$eval('.text-selection-box', elements => elements.length), 0);
+    assert.ok(await page.evaluate(reason => window.toasts.includes(reason) && window.__PDF_TEXT_EDIT_LOG__.some(entry => entry.event === 'range:edit-rejected' && entry.reason === reason), artworkReason));
+  });
+});
+
+test('capture logs show the actual hit even when another layer consumes the click', async () => {
+  await withPdf([], async page => {
+    await page.evaluate(() => {
+      const overlay = document.createElement('div');
+      overlay.id = 'intercepting-overlay';
+      overlay.style.cssText = 'position:absolute;inset:0;z-index:100;pointer-events:auto';
+      overlay.onpointerdown = event => event.stopPropagation();
+      document.querySelector('.page-wrapper').appendChild(overlay);
+    });
+    await page.click('#intercepting-overlay');
+    assert.ok(await page.evaluate(() => window.__PDF_TEXT_EDIT_LOG__.some(entry => entry.event === 'page:event:pointerdown' && entry.eventTarget.id === 'intercepting-overlay' && entry.hitStack[0].id === 'intercepting-overlay')));
+    await page.evaluate(async () => {
+      const { toggleNativeTextEdit } = await import('/src/utils/pdfManager.js');
+      toggleNativeTextEdit();
+      window.__PDF_TEXT_EDIT_LOG__ = [];
+    });
+    await page.click('#intercepting-overlay');
+    assert.equal(await page.evaluate(() => window.__PDF_TEXT_EDIT_LOG__.length), 0);
+  });
+});

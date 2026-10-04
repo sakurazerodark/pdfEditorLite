@@ -292,8 +292,9 @@ PDF 相关改动完成前，至少确认：
 - 视觉替换不再以 ASCII 作为唯一门槛；当 `PDF_SERVICE_CJK_FONT` 或常见系统 CJK 字体可用且背景安全时，中文/CJK run 可进入 `fixed-line`。缺少字体或页面绘制重叠时仍返回明确拒绝原因。
 - H5 原文编辑使用鼠标左键拖拽矩形框选页面区域，按 PDF 坐标匹配后端 text-layout；同一视觉行会显示联合可编辑范围，跨行选择才提示缩小选框，范围高亮后单击进入编辑，不依赖浏览器文字选择或双击文本。
 - 原文编辑诊断默认记录浏览器 `[PDF text edit]` 结构化日志，可通过 `window.__PDF_TEXT_EDIT_DEBUG__ = false` 关闭；最近 200 条事件保存在 `window.__PDF_TEXT_EDIT_LOG__`。后端通过 `PDF_SERVICE_TEXT_EDIT_DEBUG=1` 记录文本布局、阻挡区域和编辑任务校验日志。
-- 前端编辑态诊断补充捕获阶段与事件派发后的鼠标/焦点/输入事件、延迟聚焦前后快照、元素及祖先可见性、命中元素、DOM 属性变化与整页移除；结束编辑、退出模式或释放页面时清理观察器和监听。此轮仅增强日志，尚未确认或修复“框选后点击编辑区立即消失”的根因。
-- 排查时刷新 H5、打开控制台并启用 Verbose/详细日志，执行 `window.__PDF_TEXT_EDIT_LOG__ = []` 后复现一次，再执行 `copy(window.dumpPdfTextEditLogs())` 导出日志；重点检查 `edit:detached`、`edit:event:blur`、`edit:dom-change`、`render:release-edit-page` 与 `finish:called`。日志可能包含选中文字，分享前须脱敏。诊断回归脚本：在 `uniapp-h5` 执行 `node --test test-native-text-edit-diagnostics.cjs`。
+- 前端编辑态诊断补充捕获阶段与事件派发后的鼠标/焦点/输入事件、延迟聚焦前后快照、元素及祖先可见性、命中元素、DOM 属性变化与整页移除；结束编辑、退出模式或释放页面时清理观察器和监听。已定位多行拒绝后的高亮没有绑定点击入口，后续点击被当作新框选而清除高亮；本轮修复该路径，并保留后端 artwork 等安全拒绝，不开放跨行编辑。
+- 排查时刷新 H5、打开控制台（Info/信息级别即可），执行 `window.__PDF_TEXT_EDIT_LOG__ = []` 后复现一次，再执行 `copy(window.dumpPdfTextEditLogs())` 导出日志；重点检查 `page:event:pointerdown` 的实际命中层、`range:edit-rejected`、`edit:detached`、`edit:event:blur`、`edit:dom-change`、`render:release-edit-page` 与 `finish:called`。日志可能包含选中文字，分享前须脱敏。诊断与真实 PDF 框选回归脚本：在 `uniapp-h5` 执行 `node --test test-native-text-edit-diagnostics.cjs test-native-text-selection.cjs`。
+- 多行框选仍明确拒绝整体编辑，但绿色高亮 run 可逐个点击编辑；红色范围点击后保留高亮并解释后端拒绝原因。编辑态选中文字不再继承预览文本层的透明选区颜色；预览文本层其余选区行为不变。
 
 ## 原文编辑增强计划（待实施）
 

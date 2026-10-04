@@ -336,6 +336,11 @@ body {
   background: rgba(0, 122, 255, 0.3);
   color: transparent;
 }
+.text-layer .text-run-editing::selection,
+.text-layer .text-run-editing ::selection {
+  color: #111;
+  background: rgba(0, 122, 255, 0.3);
+}
 .page-number {
   position: absolute;
   bottom: 12px;
