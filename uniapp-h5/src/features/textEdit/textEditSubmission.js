@@ -146,7 +146,7 @@ export const createTextEditSubmission = ({
       reportStage('submit-job');
       nativeTextEditDebug('finish:job-accepted', { jobId: accepted?.jobId || null, response: accepted });
       if (loading) loading.innerText = '正在等待后端替换文本...';
-      const completed = accepted?.jobId ? await waitForJob(accepted.jobId, { intervalMs: 150, maxIntervalMs: 1000, backoffFactor: 1.5 }) : accepted;
+      const completed = accepted?.jobId ? await waitForJob(accepted.jobId, { intervalMs: 50, maxIntervalMs: 500, backoffFactor: 1.5 }) : accepted;
       reportStage('wait-for-job');
       nativeTextEditDebug('finish:job-completed', { jobId: accepted?.jobId || null, response: completed });
       if (!completed?.resultDocumentId) {

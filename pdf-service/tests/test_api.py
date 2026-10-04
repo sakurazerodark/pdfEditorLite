@@ -511,6 +511,32 @@ def test_text_layout_is_versioned_and_text_edit_job_returns_result_document(clie
     result_text = " ".join(span["text"] for page in result.json()["pages"] for span in page["spans"])
     assert "Hi" in result_text
     assert "Hello" not in result_text
+    assert job["document"]["name"] == "sample-edited.pdf"
+
+    second_layout = client.get(f"/documents/{job['resultDocumentId']}/text-layout?mode=chars").json()
+    second_run = second_layout["pages"][0]["blocks"][0]["lines"][0]["runs"][0]
+    second_response = client.post(
+        f"/documents/{job['resultDocumentId']}/text-edits",
+        json={
+            "sourceRevision": job["document"]["revision"],
+            "contentVersion": second_layout["contentVersion"],
+            "layoutVersion": second_layout["layoutVersion"],
+            "requestId": "replace-hi-twice",
+            "operations": [{
+                "operationId": "op-2",
+                "op": "replace",
+                "spanId": second_run["id"],
+                "expectedText": second_run["text"],
+                "expectedTextHash": second_run["textHash"],
+                "replacementText": "Hey",
+                "mode": "fixed-line",
+                "allowHorizontalExpansion": True,
+            }],
+        },
+    )
+    second_job = wait_for_job(client, second_response)
+    assert second_job["status"] == "succeeded", second_job.get("error") or second_job
+    assert second_job["document"]["name"] == "sample-edited.pdf"
 
 
 def test_native_text_edit_job_rewrites_simple_text_operator(client):

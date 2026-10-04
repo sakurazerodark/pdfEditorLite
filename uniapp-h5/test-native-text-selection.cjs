@@ -361,6 +361,55 @@ test('a safe highlighted line remains visible and accepts input', async () => {
   });
 });
 
+test('Escape cancels editing even when the browser reports IME composition', async () => {
+  for (const compositionState of [
+    { isComposing: true, keyCode: 229 },
+    { isComposing: false, keyCode: 229 }
+  ]) {
+    await withPdf([], async page => {
+      await dragLines(page, [0]);
+      await page.click('.text-run-editable-range');
+      await page.waitForFunction(() => document.activeElement?.classList.contains('text-run-editing'));
+      const result = await page.$eval('.text-run-editing', (editor, state) => {
+        const event = new KeyboardEvent('keydown', {
+          key: 'Escape',
+          code: 'Escape',
+          bubbles: true,
+          cancelable: true,
+          isComposing: state.isComposing
+        });
+        Object.defineProperty(event, 'keyCode', { configurable: true, value: state.keyCode });
+        editor.dispatchEvent(event);
+        return { defaultPrevented: event.defaultPrevented, keyCode: event.keyCode, isComposing: event.isComposing };
+      }, compositionState);
+      assert.equal(result.defaultPrevented, true);
+      assert.equal(result.keyCode, compositionState.keyCode);
+      assert.equal(result.isComposing, compositionState.isComposing);
+      await page.waitForFunction(() => !document.querySelector('.text-run-editing'));
+      const state = await page.evaluate(() => ({
+        text: document.querySelector('.text-layer')?.textContent,
+        cancel: window.__PDF_TEXT_EDIT_LOG__.find(entry => entry.event === 'finish:cancel')
+      }));
+      assert.ok(state.text.includes('First editable line'));
+      assert.equal(state.cancel.reason, 'explicit-cancel');
+    });
+  }
+});
+
+test('Escape exits native text edit mode when no inline editor is active', async () => {
+  await withPdf([], async page => {
+    assert.equal(await page.evaluate(() => window.nativeTextEditEnabled), true);
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => window.nativeTextEditEnabled === false);
+    const state = await page.evaluate(() => ({
+      enabled: window.nativeTextEditEnabled,
+      layers: [...document.querySelectorAll('.text-layer')].every(layer => !layer.classList.contains('native-text-edit')),
+      logged: window.__PDF_TEXT_EDIT_LOG__.some(entry => entry.event === 'mode:escape')
+    }));
+    assert.deepEqual(state, { enabled: false, layers: true, logged: true });
+  });
+});
+
 for (const zoomPercent of [60, 140, 200]) {
   test(`pointer selection, PDF matching and candidate clicks stay aligned at ${zoomPercent}% UI zoom`, async () => {
     await withPdf([], async page => {
@@ -518,7 +567,7 @@ test('editing preserves the loaded preview font and PDF point size at different 
   }
 });
 
-test('job polling starts quickly, backs off to one second, and keeps other jobs at the default interval', async () => {
+test('text-edit polling starts quickly, backs off to 500ms, and keeps other jobs at the default interval', async () => {
   await withPdf([], async page => {
     const result = await page.evaluate(async () => {
       const { waitForJob } = await import('/src/utils/backendApi.js');
@@ -530,7 +579,7 @@ test('job polling starts quickly, backs off to one second, and keeps other jobs 
       window.fetch = async () => new Response(JSON.stringify({ jobId: 'poll-fixture', status: ++calls > queuedCount ? 'succeeded' : 'running' }), { status: 200 });
       window.setTimeout = (callback, delay) => { delays.push(delay); return originalTimeout(callback, 0); };
       try {
-        await waitForJob('poll-fixture', { intervalMs: 150, maxIntervalMs: 1000, backoffFactor: 1.5 });
+        await waitForJob('poll-fixture', { intervalMs: 50, maxIntervalMs: 500, backoffFactor: 1.5 });
         const fast = [...delays];
         calls = 0;
         queuedCount = 2;
@@ -542,7 +591,7 @@ test('job polling starts quickly, backs off to one second, and keeps other jobs 
         window.setTimeout = originalTimeout;
       }
     });
-    assert.deepEqual(result.fast, [150, 225, 337.5, 506.25, 759.375, 1000, 1000]);
+    assert.deepEqual(result.fast, [50, 75, 112.5, 168.75, 253.125, 379.6875, 500]);
     assert.deepEqual(result.normal, [1000, 1000]);
   });
 });
@@ -560,10 +609,9 @@ test('after multiline rejection each safe highlighted run is still clickable', a
   });
 });
 
-test('IME confirmation and cancellation keys do not finish the PDF edit', async () => {
+test('IME confirmation keys do not finish the PDF edit', async () => {
   for (const key of [
     { key: 'Enter', isComposing: true },
-    { key: 'Escape', isComposing: true },
     { key: 'Enter', keyCode: 229 }
   ]) {
     await withPdf([], async page => {

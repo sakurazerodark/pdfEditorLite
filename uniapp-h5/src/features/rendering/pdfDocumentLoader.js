@@ -36,7 +36,13 @@ export const createPdfDocumentLoader = ({
     pdfState.currentPdfBytes = markRaw(new Uint8Array(inputBytes));
     pdfState.currentPdfBytesId = bytesId || Date.now();
 
-    pdfDocRef.value = await PDFDocument.load(pdfState.currentPdfBytes, { ignoreEncryption: true });
+    const pdfLibLoad = PDFDocument.load(pdfState.currentPdfBytes, { ignoreEncryption: true });
+    loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(pdfState.currentPdfBytes) });
+    const [pdfLibDocument, pdfJsDocument] = await Promise.all([
+      pdfLibLoad,
+      loadingTask.promise
+    ]);
+    pdfDocRef.value = pdfLibDocument;
 
     let isSigned = false;
     try {
@@ -74,8 +80,7 @@ export const createPdfDocumentLoader = ({
       currentFile.bytesId = pdfState.currentPdfBytesId;
     }
 
-    loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(pdfState.currentPdfBytes) });
-    pdfState.currentPdfDocument = markRaw(await loadingTask.promise);
+    pdfState.currentPdfDocument = markRaw(pdfJsDocument);
     pdfState.numPages = pdfState.currentPdfDocument.numPages;
 
     if (loadingEl) loadingEl.style.display = 'none';

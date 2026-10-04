@@ -80,17 +80,20 @@ export const createInlineTextEditor = ({
   };
   
   const handleNativeTextEditKeyDown = (target, event) => {
-    if (event.isComposing || event.keyCode === 229) {
-      if (['Enter', 'Escape'].includes(event.key)) {
+    const isEscape = event.key === 'Escape' || event.key === 'Esc' || event.code === 'Escape' || event.keyCode === 27;
+    if (!isEscape && (event.isComposing || event.keyCode === 229)) {
+      if (event.key === 'Enter') {
         nativeTextEditDebug('edit:composition-key-ignored', { key: event.key, isComposing: event.isComposing, keyCode: event.keyCode });
       }
       return;
     }
     if (event.key === 'Enter') {
       event.preventDefault();
+      event.stopPropagation();
       void finishNativeTextInlineEdit(target, true, 'enter-key');
     } else if (event.key === 'Escape') {
       event.preventDefault();
+      event.stopPropagation();
       void finishNativeTextInlineEdit(target, false, 'escape-key');
     }
   };

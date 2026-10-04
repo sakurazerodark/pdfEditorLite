@@ -15,6 +15,13 @@ from .storage import StorageBackend
 from .text_edit_engine import NativeTextEditRejected
 
 
+def edited_result_name(source_name: str) -> str:
+    stem = Path(str(source_name or "document.pdf")).stem or "document"
+    while stem.casefold().endswith("-edited"):
+        stem = stem[:-len("-edited")].rstrip(" -_")
+    return f"{stem or 'document'}-edited.pdf"
+
+
 @dataclass(frozen=True)
 class TextEditContext:
     debug: Callable[..., None]
@@ -295,12 +302,11 @@ def apply_text_edit_job(context: TextEditContext, document_id: str, payload: dic
 
     result_id = uuid.uuid4().hex
     stored = context.get_storage().put(document_key(result_id), result_bytes, content_type="application/pdf")
-    stem = Path(str(metadata.get("name") or "document.pdf")).stem or "document"
     result_metadata = {
         "id": result_id,
         "documentId": result_id,
         "sourceDocumentId": document_id,
-        "name": f"{stem}-edited.pdf",
+        "name": edited_result_name(metadata.get("name") or "document.pdf"),
         "bytesId": result_id,
         "size": stored.size,
         "revision": 1,

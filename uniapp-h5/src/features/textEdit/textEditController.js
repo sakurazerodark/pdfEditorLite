@@ -158,6 +158,40 @@ export const createTextEditController = ({
     finishNativeTextInlineEdit
   });
 
+  const disableNativeTextEditMode = (reason = 'mode-disabled') => {
+    const editingElement = nativeTextEditState.editingElement;
+    if (editingElement) void finishNativeTextInlineEdit(editingElement, false, reason);
+    const selectionBox = nativeTextEditState.selectionBox;
+    selectionBox?.textLayer?.releasePointerCapture?.(selectionBox.pointerId);
+    selectionBox?.element?.remove?.();
+    nativeTextEditState.selectionBox = null;
+    const candidate = nativeTextEditState.selectionCandidate;
+    if (candidate?.target?.dataset.nativeTextLineOverlay === 'true') candidate.target.remove();
+    disconnectNativeTextCandidateObserver(candidate);
+    nativeTextEditState.selectionCandidate = null;
+    nativeTextEditState.resolving = false;
+    cleanupNativeTextPointerTrace();
+    stopNativeTextEditTrace(reason);
+    clearTextRangeIndicators(reason);
+    window.nativeTextEditEnabled = false;
+    document.querySelectorAll('.text-layer').forEach(layer => {
+      layer.classList.remove('native-text-edit');
+    });
+  };
+
+  const handleNativeTextEditModeKeyDown = (event) => {
+    const isEscape = event.key === 'Escape' || event.key === 'Esc' || event.code === 'Escape' || event.keyCode === 27;
+    if (!isEscape || !window.nativeTextEditEnabled || nativeTextEditState.pending || nativeTextEditState.editingElement) return;
+    event.preventDefault();
+    event.stopPropagation();
+    nativeTextEditDebug('mode:escape', { isComposing: event.isComposing, keyCode: event.keyCode });
+    disableNativeTextEditMode('escape-mode');
+    const button = document.getElementById('btn-native-text-edit');
+    button?.classList.remove('active');
+  };
+
+  if (typeof document !== 'undefined') document.addEventListener('keydown', handleNativeTextEditModeKeyDown);
+
   function handleNativeTextSelection(event) {
     if (!window.nativeTextEditEnabled || nativeTextEditState.pending || nativeTextEditState.resolving || nativeTextEditState.selectedRun) return;
     const textLayer = event.currentTarget;
@@ -489,12 +523,7 @@ export const createTextEditController = ({
     window.nativeTextEditEnabled = !window.nativeTextEditEnabled;
     nativeTextEditDebug('mode:toggle', { enabled: window.nativeTextEditEnabled });
     if (!window.nativeTextEditEnabled) {
-      cleanupNativeTextPointerTrace();
-      stopNativeTextEditTrace('mode-disabled');
-      const candidate = nativeTextEditState.selectionCandidate;
-      if (candidate?.target?.dataset.nativeTextLineOverlay === 'true') candidate.target.remove();
-      nativeTextEditState.selectionCandidate = null;
-      clearTextRangeIndicators('mode-disabled');
+      disableNativeTextEditMode('mode-disabled');
     }
     const button = e ? e.currentTarget : document.getElementById('btn-native-text-edit');
     button?.classList.toggle('active', window.nativeTextEditEnabled);
