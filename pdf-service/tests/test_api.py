@@ -223,6 +223,9 @@ def test_openapi_exposes_frontend_contract(client):
     assert schema["paths"]["/documents/{document_id}/text"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith("/TextExtractionResponse")
     assert schema["paths"]["/documents/{document_id}/text-layout"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith("/TextLayoutResponse")
     assert schema["paths"]["/documents/{document_id}/text-edits"]["post"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith("/JobResponse")
+    expansion = schema["components"]["schemas"]["TextEditOperation"]["properties"]["allowHorizontalExpansion"]
+    assert expansion["type"] == "boolean"
+    assert expansion["default"] is False
     file_response = schema["paths"]["/documents/{document_id}/file"]["get"]["responses"]["200"]
     assert file_response["content"]["application/pdf"]["schema"]["type"] == "string"
     assert file_response["content"]["application/pdf"]["schema"]["format"] == "binary"
@@ -453,6 +456,156 @@ def test_visual_text_edit_is_blocked_when_artwork_overlaps(client):
     job = wait_for_job(client, response)
     assert job["status"] == "failed"
     assert job["errorCode"] == "text_edit_mode_unsupported"
+
+
+def submit_expanding_text(client, uploaded, replacement, *, expand=True, mode="fixed-line"):
+    layout = client.get(f"/documents/{uploaded['documentId']}/text-layout").json()
+    run = next(
+        run for page in layout["pages"] for block in page["blocks"]
+        for line in block["lines"] for run in line["runs"] if run["text"] == "Hello"
+    )
+    response = client.post(
+        f"/documents/{uploaded['documentId']}/text-edits",
+        json={
+            "sourceRevision": uploaded["revision"], "contentVersion": layout["contentVersion"],
+            "layoutVersion": layout["layoutVersion"], "requestId": f"expand-{expand}-{mode}-{replacement}",
+            "operations": [{
+                "spanId": run["id"], "expectedText": run["text"], "expectedTextHash": run["textHash"],
+                "replacementText": replacement, "mode": mode, "allowHorizontalExpansion": expand,
+            }],
+        },
+    )
+    assert response.status_code == 200
+    return wait_for_job(client, response), run
+
+
+def test_visual_text_can_expand_into_white_space_without_changing_other_content(client):
+    source_bytes = make_white_background_text_pdf_bytes()
+    uploaded = upload_valid_pdf(client, pdf_bytes=source_bytes)
+    replacement = "Hello expanded ASCII text"
+    refused, _ = submit_expanding_text(client, uploaded, replacement, expand=False)
+    assert refused["status"] == "failed"
+    assert refused["errorCode"] == "replacement_overflow"
+    job, run = submit_expanding_text(client, uploaded, replacement)
+    assert job["status"] == "succeeded", job.get("error")
+    assert any("extended into verified empty space" in warning for warning in job["warnings"])
+    assert client.get(f"/documents/{uploaded['documentId']}/file").content == source_bytes
+    result_bytes = client.get(f"/documents/{job['resultDocumentId']}/file").content
+    with fitz.open(stream=source_bytes, filetype="pdf") as source, fitz.open(stream=result_bytes, filetype="pdf") as result:
+        assert replacement in result[0].get_text()
+        assert "Unchanged" in result[0].get_text()
+        original = main.get_edit_rect(run, source[0])
+        allowed = fitz.Rect(original.x0 - 2, original.y0 - 2, original.x0 + fitz.get_text_length(replacement, fontsize=12) + 2, original.y1 + 2)
+        allowed *= fitz.Matrix(2, 2)
+        before = source[0].get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
+        after = result[0].get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
+        before_samples, after_samples = before.samples, after.samples
+        for row in range(before.height):
+            start = row * before.stride
+            end = start + before.stride
+            if allowed.y0 <= row <= allowed.y1:
+                left = start + max(0, int(allowed.x0)) * before.n
+                right = start + min(before.width, int(allowed.x1) + 1) * before.n
+                assert before_samples[start:left] == after_samples[start:left]
+                assert before_samples[right:end] == after_samples[right:end]
+            else:
+                assert before_samples[start:end] == after_samples[start:end]
+
+
+@pytest.mark.parametrize("barrier", ["text", "artwork", "image", "widget", "annotation", "page-edge", "rotation", "direction", "crop-edge"])
+def test_visual_text_expansion_cannot_cover_neighbors_or_leave_page(client, barrier):
+    with fitz.open() as document:
+        page = document.new_page(width=300, height=200)
+        page.insert_text((36, 60), "Hello", fontsize=12, rotate=90 if barrier == "direction" else 0)
+        occupied = fitz.Rect(85, 45, 100, 65)
+        if barrier == "text":
+            page.insert_text((85, 60), "Neighbor", fontsize=12)
+        elif barrier == "artwork":
+            page.draw_rect(occupied, fill=(1, 0, 0), color=None)
+        elif barrier == "image":
+            pixmap = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 2, 2), False)
+            pixmap.clear_with(64)
+            page.insert_image(occupied, stream=pixmap.tobytes("png"))
+        elif barrier == "widget":
+            widget = fitz.Widget()
+            widget.field_name = "neighbor"
+            widget.field_type = fitz.PDF_WIDGET_TYPE_TEXT
+            widget.rect = occupied
+            page.add_widget(widget)
+        elif barrier == "annotation":
+            page.add_rect_annot(occupied).update()
+        elif barrier == "rotation":
+            page.set_rotation(90)
+        elif barrier == "crop-edge":
+            page.set_cropbox(fitz.Rect(20, 20, 90, 180))
+        source_bytes = document.tobytes()
+    uploaded = upload_valid_pdf(client, pdf_bytes=source_bytes)
+    job, _ = submit_expanding_text(client, uploaded, "W" * 100 if barrier == "page-edge" else "Hello expanded ASCII text")
+    assert job["status"] == "failed", job
+    assert job["errorCode"] == "replacement_overflow", job
+    assert not job["resultDocumentId"]
+    assert client.get(f"/documents/{uploaded['documentId']}/file").content == source_bytes
+
+
+def test_text_width_uses_the_font_selected_for_insertion(client, monkeypatch):
+    monkeypatch.setattr(main, "get_font_options", lambda text: {"fontname": "cour"})
+    uploaded = upload_valid_pdf(client, pdf_bytes=make_pdf_bytes())
+    replacement = "........"
+    assert fitz.get_text_length(replacement, fontname="helv", fontsize=12) < fitz.get_text_length("Hello", fontsize=12)
+    refused, _ = submit_expanding_text(client, uploaded, replacement, expand=False)
+    assert refused["status"] == "failed"
+    assert refused["errorCode"] == "replacement_overflow"
+    job, _ = submit_expanding_text(client, uploaded, replacement)
+    assert job["status"] == "succeeded", job.get("error")
+
+
+def test_native_text_expansion_is_explicitly_rejected(client):
+    uploaded = upload_valid_pdf(client, pdf_bytes=make_native_text_pdf_bytes())
+    job, _ = submit_expanding_text(client, uploaded, "Hi", mode="native-content-stream")
+    assert job["status"] == "failed"
+    assert job["errorCode"] == "native_expansion_unsupported"
+
+
+def test_expansion_uses_glyph_bounds_instead_of_font_line_spacing(client):
+    with fitz.open() as document:
+        page = document.new_page(width=300, height=200)
+        page.insert_text((36, 45), "Header", fontname="cour", fontsize=12)
+        page.insert_text((36, 60), "Hello", fontname="cour", fontsize=12)
+        source_bytes = document.tobytes()
+    uploaded = upload_valid_pdf(client, pdf_bytes=source_bytes)
+    job, _ = submit_expanding_text(client, uploaded, "Hello expanded ASCII text")
+    assert job["status"] == "succeeded", job.get("error")
+    with fitz.open(stream=client.get(f"/documents/{job['resultDocumentId']}/file").content, filetype="pdf") as result:
+        assert "Header" in result[0].get_text()
+        assert "Hello expanded ASCII text" in result[0].get_text()
+
+
+def test_cjk_expansion_measures_and_embeds_the_same_font(client):
+    if not main.resolve_cjk_font_path():
+        pytest.skip("A CJK font is required for this integration test")
+    uploaded = upload_valid_pdf(client, pdf_bytes=make_pdf_bytes())
+    replacement = "中文文字扩宽测试"
+    refused, _ = submit_expanding_text(client, uploaded, replacement, expand=False)
+    assert refused["status"] == "failed"
+    assert refused["errorCode"] == "replacement_overflow"
+    job, _ = submit_expanding_text(client, uploaded, replacement)
+    assert job["status"] == "succeeded", job.get("error")
+    with fitz.open(stream=client.get(f"/documents/{job['resultDocumentId']}/file").content, filetype="pdf") as result:
+        assert replacement in result[0].get_text()
+
+
+def test_expansion_preserves_nonzero_cropbox_coordinates(client):
+    with fitz.open() as document:
+        page = document.new_page(width=300, height=200)
+        page.insert_text((36, 60), "Hello", fontsize=12)
+        page.set_cropbox(fitz.Rect(20, 20, 280, 180))
+        source_bytes = document.tobytes()
+    uploaded = upload_valid_pdf(client, pdf_bytes=source_bytes)
+    job, _ = submit_expanding_text(client, uploaded, "Hello expanded ASCII text")
+    assert job["status"] == "succeeded", job.get("error")
+    with fitz.open(stream=client.get(f"/documents/{job['resultDocumentId']}/file").content, filetype="pdf") as result:
+        assert result[0].cropbox == fitz.Rect(20, 20, 280, 180)
+        assert "Hello expanded ASCII text" in result[0].get_text()
 
 
 def test_visual_text_edit_accepts_plain_white_background_without_changing_other_content(client):

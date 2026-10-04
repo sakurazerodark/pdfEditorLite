@@ -317,6 +317,7 @@ class TextEditOperation(BaseModel):
     expectedTextHash: str | None = None
     replacementText: str
     mode: str = "fixed-line"
+    allowHorizontalExpansion: bool = False
 
 
 class TextEditPayload(BaseModel):
@@ -1128,6 +1129,54 @@ def extract_text_layout(
         document.close()
 
 
+def validate_text_expansion(
+    page: fitz.Page,
+    run: dict[str, Any],
+    layout: dict[str, Any],
+    original: fitz.Rect,
+    replacement_rect: fitz.Rect,
+) -> None:
+    def reject(message: str) -> None:
+        raise HTTPException(status_code=422, detail={"code": "replacement_overflow", "message": message})
+
+    if page.rotation or not page.rect.contains(replacement_rect):
+        reject("Replacement exceeds the page boundary or requires unsupported rotated-page expansion.")
+    try:
+        source_lines = [
+            line for block in page.get_text("dict")["blocks"] if block.get("type") == 0
+            for line in block.get("lines", [])
+            if any(fitz.Rect(span["bbox"]).intersects(original) for span in line.get("spans", []))
+        ]
+        if not source_lines or any(
+            abs(float(line.get("dir", (0, 0))[0]) - 1) > 0.001
+            or abs(float(line.get("dir", (0, 0))[1])) > 0.001
+            or line.get("wmode", 0) != 0
+            for line in source_lines
+        ):
+            reject("Horizontal expansion requires unrotated left-to-right text.")
+        selected_ids = set(run.get("spanIds") or [run["id"]])
+        other_boxes = []
+        for layout_page in layout["pages"]:
+            if layout_page["pageNum"] != run["pageNum"]:
+                continue
+            for block in layout_page["blocks"]:
+                for line in block["lines"]:
+                    for other in line["runs"]:
+                        if other["id"] not in selected_ids:
+                            rect = get_edit_rect(other, page)
+                            if rect is None:
+                                reject("Other text geometry could not be inspected safely.")
+                            other_boxes.append(rect)
+        blockers, inspect_error = _visual_replacement_blockers(page)
+        reason = _visual_replacement_block_reason(tuple(replacement_rect), blockers, inspect_error, other_boxes)
+        if reason:
+            reject(f"Replacement cannot expand into this area: {reason}")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        reject(f"The expansion area could not be inspected safely: {exc}")
+
+
 def apply_text_edit_job(document_id: str, payload: dict[str, Any], base_url: str) -> dict[str, Any]:
     _text_edit_debug(
         "edit-job-start",
@@ -1242,6 +1291,8 @@ def apply_text_edit_job(document_id: str, payload: dict[str, Any], base_url: str
 
     page_num = int(run["pageNum"])
     if mode == "native-content-stream":
+        if operation.get("allowHorizontalExpansion"):
+            raise HTTPException(status_code=422, detail={"code": "native_expansion_unsupported", "message": "Horizontal expansion is only supported for visual replacement."})
         try:
             result_bytes = replace_native_text_run(source_bytes, page_num, run["text"], replacement)
         except NativeTextEditRejected as exc:
@@ -1250,6 +1301,7 @@ def apply_text_edit_job(document_id: str, payload: dict[str, Any], base_url: str
         result_mode = mode
         warnings: list[str] = []
     else:
+        expanded = False
         try:
             with fitz.open(stream=source_bytes, filetype="pdf") as document:
                 signature_type = getattr(fitz, "PDF_WIDGET_TYPE_SIGNATURE", None)
@@ -1267,18 +1319,36 @@ def apply_text_edit_job(document_id: str, payload: dict[str, Any], base_url: str
                 page_rect = get_edit_rect(run, page)
                 if page_rect is None or page_rect.is_empty:
                     raise HTTPException(status_code=422, detail="Invalid text geometry")
-                width = fitz.get_text_length(replacement, fontname="helv", fontsize=max(float(run.get("fontSize") or 12), 1))
-                if width > page_rect.width * 1.04:
-                    raise HTTPException(status_code=422, detail={"code": "replacement_overflow", "message": "Replacement does not fit the original text run. Shorten the text."})
+                font_options = get_font_options(replacement)
+                font = fitz.Font(fontfile=font_options["fontfile"]) if "fontfile" in font_options else fitz.Font(fontname=font_options["fontname"])
+                font_size = max(float(run.get("fontSize") or 12), 1)
+                baseline = page_rect.y1 - max(font_size * 0.28, 1)
+                width = font.text_length(replacement, fontsize=font_size)
+                _text_edit_debug("edit-width-check", measuredWidth=width, originalWidth=page_rect.width, fontName=font_options["fontname"], expansionRequested=operation.get("allowHorizontalExpansion", False))
+                if width > page_rect.width + 0.01:
+                    if not operation.get("allowHorizontalExpansion"):
+                        raise HTTPException(status_code=422, detail={"code": "replacement_overflow", "message": "Replacement does not fit the original text run. Shorten the text or enable safe horizontal expansion."})
+                    replacement_rect = fitz.Rect(page_rect.x0, page_rect.y0, page_rect.x0 + width + 1, page_rect.y1)
+                    cursor = page_rect.x0
+                    for character in replacement:
+                        glyph = font.glyph_bbox(ord(character))
+                        if not glyph.is_empty:
+                            replacement_rect |= fitz.Rect(
+                                cursor + glyph.x0 * font_size - 1, baseline - glyph.y1 * font_size - 1,
+                                cursor + glyph.x1 * font_size + 1, baseline - glyph.y0 * font_size + 1,
+                            )
+                        cursor += font.glyph_advance(ord(character)) * font_size
+                    validate_text_expansion(page, run, layout, page_rect, replacement_rect)
+                    expanded = True
                 page.add_redact_annot(page_rect, fill=(1, 1, 1), cross_out=False)
                 page.apply_redactions(images=0, graphics=0, text=0)
                 page.insert_text(
-                    (page_rect.x0, page_rect.y1 - max(float(run.get("fontSize") or 12) * 0.28, 1)),
+                    (page_rect.x0, baseline),
                     replacement,
-                    fontsize=max(float(run.get("fontSize") or 12), 1),
+                    fontsize=font_size,
                     color=parse_hex_color(run.get("color")),
                     overlay=True,
-                    **get_font_options(replacement),
+                    **font_options,
                 )
                 result_bytes = document.tobytes(garbage=4, deflate=True)
         except HTTPException:
@@ -1288,6 +1358,8 @@ def apply_text_edit_job(document_id: str, payload: dict[str, Any], base_url: str
         engine_name = "pymupdf-redaction-and-redraw"
         result_mode = "fixed-line-visual-replacement"
         warnings = ["The original text operator was not rewritten; this is a visual replacement."]
+        if expanded:
+            warnings.append("The single line was extended into verified empty space; no text reflow was performed.")
 
     result_id = uuid.uuid4().hex
     stored = get_storage().put(document_key(result_id), result_bytes, content_type="application/pdf")

@@ -79,7 +79,11 @@ export const getDocumentTextLayout = async (documentId, page = null, { mode = 'r
 export const submitDocumentTextEdits = async (documentId, payload = {}) => {
   const requestPayload = {
     ...payload,
-    requestId: payload?.requestId || createRequestId('text-edit')
+    requestId: payload?.requestId || createRequestId('text-edit'),
+    operations: (payload.operations || []).map(operation => ({
+      ...operation,
+      allowHorizontalExpansion: operation.mode === 'fixed-line' && operation.allowHorizontalExpansion === true
+    }))
   };
   const response = await fetch(toUrl(`/documents/${encodeURIComponent(documentId)}/text-edits`), {
     method: 'POST',
@@ -295,7 +299,9 @@ export const waitForJob = async (jobId, { intervalMs = 1000, timeoutMs = 120000 
       return job;
     }
     if (['failed', 'error', 'cancelled', 'canceled'].includes(status)) {
-      throw new Error(job?.message || job?.error || 'Export job failed');
+      const error = new Error(job?.message || job?.error || 'Export job failed');
+      error.code = job?.errorCode || null;
+      throw error;
     }
 
     await new Promise(resolve => setTimeout(resolve, intervalMs));

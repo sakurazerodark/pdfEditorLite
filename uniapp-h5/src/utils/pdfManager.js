@@ -2423,7 +2423,8 @@ const finishNativeTextInlineEdit = async (element, commit, reason = 'unspecified
         expectedText: run.text,
         expectedTextHash: run.textHash,
         replacementText,
-        mode
+        mode,
+        allowHorizontalExpansion: mode === 'fixed-line'
       }]
     });
     nativeTextEditDebug('finish:job-accepted', { jobId: accepted?.jobId || null, response: accepted });
@@ -2449,13 +2450,18 @@ const finishNativeTextInlineEdit = async (element, commit, reason = 'unspecified
     nativeTextEditDebug('finish:rendered', { documentId: tab.documentId, contentVersion: tab.contentVersion, pageCount: pdfState.numPages });
     if (window.saveHistoryState) window.saveHistoryState('Replace PDF text');
     const warning = (completed.warnings || []).join(' ');
-    const modeLabel = mode === 'native-content-stream' ? '原生内容流编辑' : '固定行宽视觉重绘';
+    const modeLabel = mode === 'native-content-stream' ? '原生内容流编辑' : '单行视觉重绘';
     if (window.showToast) window.showToast(`文字已替换。实际模式：${modeLabel}。${mode === 'fixed-line' ? '该模式不会原位改写 PDF 内容流。' : ''}${warning}`, 7000);
   } catch (error) {
-    nativeTextEditDebug('finish:error', { message: error?.message || String(error), name: error?.name || null });
+    nativeTextEditDebug('finish:error', { message: error?.message || String(error), name: error?.name || null, errorCode: error?.code || null });
     element.textContent = originalText;
+    removeLineOverlay();
+    clearTextRangeIndicators('finish:error');
     console.error('[Text edit] Replacement failed:', error);
-    if (window.showToast) window.showToast(`文字替换失败：${error.message || '请重新加载文本后重试'}`, 5000);
+    const message = error.code === 'replacement_overflow'
+      ? `文字超出可安全编辑的范围；ASCII 字符也有宽度限制。请缩短文字，不能覆盖邻近内容或越过页边界。${error.message || ''}`
+      : error.message || '请重新加载文本后重试';
+    if (window.showToast) window.showToast(`文字替换失败：${message}`, 7000);
   } finally {
     nativeTextEditState.pending = false;
     nativeTextEditDebug('finish:done', { runId: run.id, elementConnected: Boolean(element?.isConnected) });
@@ -2502,22 +2508,7 @@ function legacyNativeTextDoubleClick(event) {
         ? 'native-content-stream'
         : editModes.includes('fixed-line') ? 'fixed-line' : null;
       if (!mode) throw new Error(run.editReason || `后端返回了暂不支持的编辑模式：${editModes.join(', ')}`);
-      nativeTextEditState.selectedRun = run;
-      nativeTextEditState.selectedMode = mode;
-      nativeTextEditState.editingElement = target;
-      nativeTextEditState.originalText = target.textContent;
-      nativeTextEditState.resolving = false;
-      startNativeTextEditTrace(target);
-      target.contentEditable = 'true';
-      target.spellcheck = false;
-      target.classList.add('text-run-editing');
-      target.focus();
-      const selection = window.getSelection();
-      const range = document.createRange();
-      range.selectNodeContents(target);
-      selection.removeAllRanges();
-      selection.addRange(range);
-      target.onkeydown = (keyEvent) => handleNativeTextEditKeyDown(target, keyEvent);
+      beginNativeTextInlineEdit(target, run, mode);
     } catch (error) {
       nativeTextEditState.resolving = false;
       console.error('[Text edit] Could not start source text editing:', error);
@@ -2567,6 +2558,20 @@ const getRunRangeDistance = (run, range, textLayer, viewport) => {
 };
 
 const beginNativeTextInlineEdit = (target, run, mode) => {
+  const sourceTarget = target;
+  const textLayer = target.closest('.text-layer');
+  const viewport = target.closest('.page-wrapper')?.__pdfViewport;
+  if (target.dataset.nativeTextLineOverlay !== 'true') {
+    target = createNativeLineEditTarget([run], textLayer, viewport);
+    if (!target) return;
+  }
+  target.textContent = run.text;
+  target.style.minWidth = target.style.width;
+  target.style.width = 'max-content';
+  target.style.fontFamily = mode === 'native-content-stream'
+    ? getComputedStyle(sourceTarget).fontFamily
+    : 'Arial, Helvetica, sans-serif';
+  if (!Number(run.fontSize)) target.style.fontSize = getComputedStyle(sourceTarget).fontSize;
   nativeTextEditDebug('edit:begin', {
     targetTag: target?.tagName || null,
     targetText: target?.textContent || null,

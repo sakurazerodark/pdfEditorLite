@@ -319,11 +319,28 @@ and expected text, then creates a separate result document. It reports the
 engine and mode explicitly. This path removes the old glyphs and redraws new
 text; it is not native content-stream replacement. CJK runs can use the
 fixed-line visual path when a configured/system CJK font is available; missing
-fonts, unsupported runs, and overlong text fail rather than reflowing silently,
-and digitally signed PDFs are rejected. White redaction can cover artwork or a
-non-white background, so the job reports that limitation explicitly.
+fonts and unsupported runs fail, and digitally signed PDFs are rejected.
+ASCII encodability does not imply that replacement text fits the source width.
+Width is measured with the actual insertion font, including the configured CJK
+font. `allowHorizontalExpansion` defaults to `false`; H5 explicitly enables it
+only for visual replacement. Longer text may extend rightward into verified
+empty space on an unrotated horizontal line. The backend checks actual glyph
+bounds with a 1pt safety margin, other text, artwork, images, widgets,
+annotations, and the page/CropBox boundary. Unsafe expansion fails; no font
+shrinking, multiline reflow, or movement of neighboring content occurs. The
+redaction remains restricted to the original selection. Native content-stream
+replacement does not accept expansion. Only exactly verified opaque white
+rectangle backgrounds are excluded from artwork blockers; ambiguous or
+non-white backgrounds remain unsupported.
 
-Adobe-style native replacement remains unsupported. It requires rewriting
+The H5 preview uses one opaque white editable overlay aligned through the
+current page viewport, not a transformed PDF text-layer span. Highlighted
+source spans remain transparent to avoid duplicating canvas glyphs. The
+overlay grows with input and retains the original minimum width to mask old
+text when shortened. Preview growth does not bypass backend safety checks;
+cancelled and failed edits remove the overlay and leave source bytes unchanged.
+
+General Adobe-style native replacement remains unsupported. It requires rewriting
 content-stream text operators, retaining or subsetting font and encoding
 resources, preserving ligatures and line metrics, and handling rotated pages
 and shared resources. A dedicated SDK or a much larger low-level engine plus a

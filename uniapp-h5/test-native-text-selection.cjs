@@ -35,7 +35,7 @@ after(async () => {
   await server?.close();
 });
 
-const withPdf = async (blockedIndexes, verify, { submitError = null } = {}) => {
+const withPdf = async (blockedIndexes, verify, { submitError = null, jobError = null } = {}) => {
   const page = await browser.newPage();
   await page.setViewport({ width: 1400, height: 1000 });
   let layout;
@@ -66,7 +66,10 @@ const withPdf = async (blockedIndexes, verify, { submitError = null } = {}) => {
       void request.respond({ status: submitError ? 422 : 200, contentType: 'application/json', headers: { 'Access-Control-Allow-Origin': '*' }, body: JSON.stringify(submitError ? { detail: submitError } : { jobId: 'fixture-job', status: 'queued' }) });
     } else if (url.pathname === '/jobs/fixture-job') {
       jobQueries.push(url.pathname);
-      void request.respond({ status: 200, contentType: 'application/json', headers: { 'Access-Control-Allow-Origin': '*' }, body: JSON.stringify({ jobId: 'fixture-job', status: 'succeeded', resultDocumentId: resultDocument.documentId, document: resultDocument, readUrl: resultDocument.readUrl }) });
+      const job = jobError
+        ? { jobId: 'fixture-job', status: 'failed', ...jobError }
+        : { jobId: 'fixture-job', status: 'succeeded', resultDocumentId: resultDocument.documentId, document: resultDocument, readUrl: resultDocument.readUrl };
+      void request.respond({ status: 200, contentType: 'application/json', headers: { 'Access-Control-Allow-Origin': '*' }, body: JSON.stringify(job) });
     } else if (url.pathname === '/test-result.pdf') {
       void request.respond({ status: 200, contentType: 'application/pdf', body: Buffer.from(resultBytes) });
     } else if (url.protocol === 'https:' && url.origin !== origin) {
@@ -159,6 +162,38 @@ test('a safe highlighted line remains visible and accepts input', async () => {
   });
 });
 
+test('editor masks the canvas once and grows horizontally without shrinking below the source', async () => {
+  await withPdf([], async page => {
+    await dragLines(page, [0]);
+    const highlightColor = await page.$eval('.text-run-editable-range', element => getComputedStyle(element).color);
+    assert.equal(highlightColor, 'rgba(0, 0, 0, 0)');
+    await page.click('.text-run-editable-range');
+    await page.waitForFunction(() => document.activeElement?.classList.contains('text-run-editing'));
+    const before = await page.$eval('.text-run-editing', element => ({
+      width: element.getBoundingClientRect().width,
+      background: getComputedStyle(element).backgroundColor,
+      overflow: getComputedStyle(element).overflow,
+      transform: getComputedStyle(element).transform,
+      tag: element.tagName
+    }));
+    assert.equal(before.background, 'rgb(255, 255, 255)');
+    assert.equal(before.overflow, 'visible');
+    assert.equal(before.transform, 'none');
+    assert.equal(before.tag, 'DIV');
+    await page.keyboard.type('This is a much longer ASCII replacement than the original line');
+    const longer = await page.$eval('.text-run-editing', element => element.getBoundingClientRect().width);
+    assert.ok(longer > before.width + 50, `${longer} should grow beyond ${before.width}`);
+    await page.keyboard.down('Control');
+    await page.keyboard.press('KeyA');
+    await page.keyboard.up('Control');
+    await page.keyboard.type('Hi');
+    const shorter = await page.$eval('.text-run-editing', element => element.getBoundingClientRect().width);
+    assert.ok(shorter >= before.width - 1);
+    await page.keyboard.press('Escape');
+    assert.equal(await page.$$eval('[data-native-text-line-overlay]', elements => elements.length), 0);
+  });
+});
+
 test('after multiline rejection each safe highlighted run is still clickable', async () => {
   await withPdf([1], async page => {
     await dragLines(page, [0, 1]);
@@ -212,6 +247,7 @@ test('ordinary Enter submits the replacement, polls the job and renders result P
     await page.waitForFunction(() => [...document.querySelectorAll('.text-layer span')].some(span => span.textContent === 'Changed'));
     assert.equal(submissions.length, 1);
     assert.equal(submissions[0].operations[0].replacementText, 'Changed');
+    assert.equal(submissions[0].operations[0].allowHorizontalExpansion, true);
     assert.equal(submissions[0].operations[0].expectedText, 'First editable line');
     assert.equal(submissions[0].contentVersion, 'fixture-v1');
     assert.equal(submissions[0].layoutVersion, 'fixture-layout');
@@ -267,7 +303,28 @@ test('a rejected submission reports failure and leaves source PDF unchanged', as
     assert.equal(result.documentId, 'fixture-document');
     assert.equal(result.renderedResult, false);
     assert.ok(result.text.includes('First editable line'));
+    assert.equal(await page.$$eval('[data-native-text-line-overlay]', elements => elements.length), 0);
   }, { submitError: 'Replacement rejected' });
+});
+
+test('a failed overflow job preserves the error code, explains limits and removes the overlay', async () => {
+  await withPdf([], async (page, infoLogs, { jobQueries }) => {
+    await dragLines(page, [0]);
+    await page.click('.text-run-editable-range');
+    await page.waitForFunction(() => document.activeElement?.classList.contains('text-run-editing'));
+    await page.keyboard.type('Replacement that reaches neighboring content');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => window.__PDF_TEXT_EDIT_LOG__.some(entry => entry.event === 'finish:error'));
+    const result = await page.evaluate(() => ({
+      errorCode: window.__PDF_TEXT_EDIT_LOG__.find(entry => entry.event === 'finish:error').errorCode,
+      toast: window.toasts.find(message => message.includes('ASCII')),
+      overlays: document.querySelectorAll('[data-native-text-line-overlay]').length
+    }));
+    assert.equal(jobQueries.length, 1);
+    assert.equal(result.errorCode, 'replacement_overflow');
+    assert.ok(result.toast.includes('不能覆盖邻近内容或越过页边界'));
+    assert.equal(result.overlays, 0);
+  }, { jobError: { errorCode: 'replacement_overflow', error: 'Replacement overlaps neighboring content.' } });
 });
 
 test('artwork rejection stays blocked and clicking retains the range and reason', async () => {

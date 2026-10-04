@@ -294,14 +294,14 @@ body {
 }
 .text-layer .text-run-editing {
   color: #111 !important;
-  background: rgba(255, 255, 255, 0.96);
+  background: #fff;
   outline: 2px solid #16835d;
   min-width: 1ch;
   white-space: pre;
   cursor: text;
 }
 .text-layer .text-run-editable-range {
-  color: #111 !important;
+  color: transparent !important;
   background: rgba(22, 131, 93, 0.16);
   outline: 1px solid rgba(22, 131, 93, 0.75);
   border-radius: 2px;
@@ -312,8 +312,11 @@ body {
   cursor: text;
   box-sizing: border-box;
 }
+.text-layer .text-run-line-editable.text-run-editing {
+  overflow: visible;
+}
 .text-layer .text-run-unsupported-range {
-  color: #111 !important;
+  color: transparent !important;
   background: rgba(180, 72, 54, 0.12);
   outline: 1px dashed rgba(180, 72, 54, 0.75);
   border-radius: 2px;
