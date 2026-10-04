@@ -45,6 +45,76 @@ test('compatibility entry points contain wiring rather than PDF engine implement
   inspect(path.join(__dirname, 'src/features'));
 });
 
+test('overlay refresh redraws one page without breaking full redraw compatibility', async () => {
+  const { createOverlayRefreshController } = await import('./src/features/forms/overlayRefreshController.js');
+  const wrappers = [1, 2].map(pageNum => {
+    const formOverlay = { innerHTML: '', pageNum };
+    const annotLayer = { width: 200, height: 300 };
+    return {
+      dataset: { pageNum: String(pageNum) },
+      formOverlay,
+      annotLayer,
+      querySelector(selector) {
+        if (selector === '.form-overlay') return formOverlay;
+        if (selector === '.annot-layer') return annotLayer;
+        return null;
+      }
+    };
+  });
+
+  await withEnvironment(async () => {
+    const renderCalls = [];
+    document.querySelector = selector => {
+      const match = selector.match(/data-page-num="(\d+)"/);
+      return match ? wrappers.find(wrapper => wrapper.dataset.pageNum === match[1]) : null;
+    };
+    document.querySelectorAll = selector => selector === '.page-wrapper' ? wrappers : [];
+    window.renderFormField = (overlay, field) => renderCalls.push(`form:${overlay.pageNum}:${field.id}`);
+    window.renderEditArea = (overlay, area) => renderCalls.push(`edit:${overlay.pageNum}:${area.id}`);
+
+    const { redrawAllOverlays, redrawPageOverlays } = createOverlayRefreshController({
+      pdfState: {
+        formFieldsData: [
+          { id: 'field-1', pageNum: 1 },
+          { id: 'field-2', pageNum: 2 }
+        ],
+        editAreasData: [
+          { id: 'edit-1', pageNum: 1 },
+          { id: 'edit-2', pageNum: 2 }
+        ],
+        annotations: [
+          { id: 'annotation-1', pageNum: 1 },
+          { id: 'annotation-2', pageNum: 2 }
+        ]
+      },
+      renderSingleAnnotationToDOM: (annotation, overlay) => {
+        renderCalls.push(`annotation:${overlay.pageNum}:${annotation.id}`);
+      }
+    });
+
+    redrawPageOverlays(1);
+    assert.deepEqual(renderCalls, [
+      'form:1:field-1',
+      'edit:1:edit-1',
+      'annotation:1:annotation-1'
+    ]);
+    assert.equal(wrappers[1].formOverlay.innerHTML, '');
+
+    renderCalls.length = 0;
+    window.activeFieldId = 'field-1';
+    redrawAllOverlays();
+    assert.deepEqual(renderCalls, [
+      'form:1:field-1',
+      'edit:1:edit-1',
+      'annotation:1:annotation-1',
+      'form:2:field-2',
+      'edit:2:edit-2',
+      'annotation:2:annotation-2'
+    ]);
+    assert.equal(window.activeFieldId, null);
+  });
+});
+
 test('export payload builder retains viewport coordinates and structured edit metadata', async () => {
   const { createExportPayloadBuilder } = await import('./src/features/export/exportPayload.js');
   const pdfState = {

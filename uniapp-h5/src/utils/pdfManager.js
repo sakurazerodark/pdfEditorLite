@@ -206,12 +206,15 @@ export const {
   getDocumentCapabilities,
   renderPdfFromBytes: (...args) => renderPdfFromBytes(...args)
 });
-export const {
-  redrawAllOverlays
-} = createOverlayRefreshController({
+const overlayRefreshController = createOverlayRefreshController({
   pdfState,
   renderSingleAnnotationToDOM: (...args) => renderSingleAnnotationToDOM(...args)
 });
+const {
+  redrawAllOverlays,
+  redrawPageOverlays
+} = overlayRefreshController;
+export { redrawAllOverlays };
 
 createOverlayRenderer({
   nextZIndex: () => ++globalZIndexCounter,
@@ -228,6 +231,7 @@ const pageRenderController = createPdfRenderController({
   pdfRenderState,
   setupAnnotationLayer: (...args) => setupAnnotationLayer(...args),
   redrawAllOverlays: (...args) => redrawAllOverlays(...args),
+  redrawPageOverlays: (...args) => redrawPageOverlays(...args),
   beforePageRelease,
   afterPageRelease,
   handleNativeTextPointerDown,

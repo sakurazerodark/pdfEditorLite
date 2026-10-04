@@ -9,6 +9,7 @@
 - 后端支持本地/S3 存储、流式文件读取、presigned URL 回退、线程池或可选 RQ/Redis、stale heartbeat、requestId 幂等和结果文档恢复。
 - 原文编辑已支持 text-layout、单 run native 白名单、fixed-line 视觉替换、CJK 字体判定、扩宽安全检查、连续再次编辑和内部旧遮罩证明。
 - 2026-10-04 主文件职责拆分已完成：H5 HTTP 交互在 `src/api/`，功能在 `src/features/`；后端 schemas、repository、HTTP、job、文字和导出服务已拆分，兼容入口保留。
+- 2026-10-04 H5 页面渲染完成后的 overlay 重绘已改为按页执行；全量重绘仍保留给草稿恢复等全局场景，避免多页文档在每个页面完成渲染时重复重绘全部页面。
 
 ## 尚未完成
 

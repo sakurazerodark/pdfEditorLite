@@ -8,6 +8,7 @@ export const createPdfRenderController = ({
   pdfRenderState,
   setupAnnotationLayer,
   redrawAllOverlays,
+  redrawPageOverlays = redrawAllOverlays,
   beforePageRelease,
   afterPageRelease,
   handleNativeTextPointerDown,
@@ -182,7 +183,7 @@ export const createPdfRenderController = ({
 
       wrapper.dataset.rendered = 'true';
       pageRenderStates.set(pageNum, { status: 'rendered', renderTask: null });
-      redrawAllOverlays();
+      redrawPageOverlays(pageNum);
     } catch (err) {
       if (err?.name !== 'RenderingCancelledException') {
         console.error('[Render] Page render failed:', err);
