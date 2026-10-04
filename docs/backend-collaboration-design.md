@@ -333,6 +333,26 @@ replacement does not accept expansion. Only exactly verified opaque white
 rectangle backgrounds are excluded from artwork blockers; ambiguous or
 non-white backgrounds remain unsupported.
 
+Visual replacement removes source glyphs with redaction background filling
+disabled, then draws a separate opaque white rectangle with no stroke. The
+automatic redaction background formerly emitted a white fill-and-stroke path;
+the stroke's conservative bbox blocked both the edited line and nearby lines
+on subsequent layout requests. New masks remain confined to the original
+selection and permit repeated edits without relaxing general artwork checks.
+
+Legacy server-generated masks have a narrow provenance exception. A unique
+successful visual-replacement job, source/result content versions, authoritative
+source text/run IDs and original mask geometry must agree. Matching drawing
+sequence IDs, opaque white fill/stroke, 1pt width, line settings and unscoped
+rectangle geometry are checked before excluding either bbox event. Initial
+verification walks at most 32 text-result ancestors; a server-only proof bound
+to the result content version is then stored internally and carried into new
+text results to avoid repeated history scans. It is not a client-controlled or
+public API field, and does not propagate through export/OCR/page operations.
+Every drawing is still checked against the proof. An uploaded identical PDF or
+an unproved result with missing/ambiguous history keeps its stroke blockers.
+No source or previously confirmed PDF bytes are changed.
+
 The H5 preview uses one opaque white editable overlay aligned through the
 current page viewport, not a transformed PDF text-layer span. Highlighted
 source spans remain transparent to avoid duplicating canvas glyphs. The

@@ -468,11 +468,11 @@ def test_visual_text_edit_is_blocked_when_artwork_overlaps(client):
     assert job["errorCode"] == "text_edit_mode_unsupported"
 
 
-def submit_expanding_text(client, uploaded, replacement, *, expand=True, mode="fixed-line", page_num=None):
+def submit_expanding_text(client, uploaded, replacement, *, expand=True, mode="fixed-line", page_num=None, expected_text="Hello"):
     layout = client.get(f"/documents/{uploaded['documentId']}/text-layout").json()
     run = next(
         run for page in layout["pages"] for block in page["blocks"]
-        for line in block["lines"] for run in line["runs"] if run["text"] == "Hello"
+        for line in block["lines"] for run in line["runs"] if run["text"] == expected_text
     )
     response = client.post(
         f"/documents/{uploaded['documentId']}/text-edits",
@@ -810,6 +810,153 @@ def test_expansion_preserves_nonzero_cropbox_coordinates(client):
         assert "Hello expanded ASCII text" in result[0].get_text()
 
 
+@pytest.mark.parametrize("white_background", [False, True])
+def test_visual_replacement_remains_editable_and_does_not_block_neighboring_lines(client, white_background):
+    with fitz.open() as document:
+        page = document.new_page(width=300, height=200)
+        if white_background:
+            page.draw_rect(fitz.Rect(0, 45, 300, 66), color=None, fill=(1, 1, 1))
+        for text, baseline in (("Above", 42), ("Hello", 60), ("Below", 78)):
+            page.insert_text((36, baseline), text, fontsize=12)
+        source_bytes = document.tobytes()
+    uploaded = upload_valid_pdf(client, pdf_bytes=source_bytes)
+    current = uploaded
+    for expected, replacement in (("Hello", "Changed"), ("Changed", "Second"), ("Above", "Upper"), ("Below", "Lower"), ("Second", "Third")):
+        job, _ = submit_expanding_text(client, current, replacement, expected_text=expected, page_num=1)
+        assert job["status"] == "succeeded", job.get("error")
+        current = job["document"]
+        layout = client.get(f"/documents/{current['documentId']}/text-layout").json()
+        runs = [run for block in layout["pages"][0]["blocks"] for line in block["lines"] for run in line["runs"]]
+        assert all("fixed-line" in run["editModes"] for run in runs), [(run["text"], run["editReason"]) for run in runs]
+        result_bytes = client.get(f"/documents/{current['documentId']}/file").content
+        with fitz.open(stream=result_bytes, filetype="pdf") as result:
+            assert replacement in result[0].get_text()
+            assert expected not in result[0].get_text()
+            assert all(drawing["type"] == "f" and drawing["color"] is None for drawing in result[0].get_drawings())
+    assert client.get(f"/documents/{uploaded['documentId']}/file").content == source_bytes
+
+
+def make_legacy_backend_text_result(client, monkeypatch, *, second_page=False):
+    with fitz.open() as document:
+        page = document.new_page(width=300, height=200)
+        for text, baseline in (("Above", 42), ("Hello", 60), ("Below", 78)):
+            page.insert_text((36, baseline), text, fontsize=12)
+        if second_page:
+            document.new_page(width=400, height=300).insert_text((36, 60), "Other page", fontsize=12)
+        uploaded = upload_valid_pdf(client, pdf_bytes=document.tobytes())
+    original_draw = fitz.Page.draw_rect
+
+    def legacy_draw(page, rect, **options):
+        if options.get("fill") == (1, 1, 1) and options.get("color") is None:
+            options["color"] = (1, 1, 1)
+        return original_draw(page, rect, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fitz.Page, "draw_rect", legacy_draw)
+        job, _ = submit_expanding_text(client, uploaded, "Changed", page_num=1)
+        assert job["status"] == "succeeded", job.get("error")
+        metadata = main.load_document_metadata(job["resultDocumentId"])
+        metadata.pop("_legacyTextEditMaskProof", None)
+        main.write_json(main.metadata_key(job["resultDocumentId"]), metadata)
+        second, _ = submit_expanding_text(client, job["document"], "Upper", expected_text="Above", page_num=1)
+        assert second["status"] == "succeeded", second.get("error")
+        metadata = main.load_document_metadata(second["resultDocumentId"])
+        metadata.pop("_legacyTextEditMaskProof", None)
+        main.write_json(main.metadata_key(second["resultDocumentId"]), metadata)
+    return second
+
+
+def test_legacy_backend_masks_allow_reediting_but_uploaded_white_strokes_stay_blocked(client, monkeypatch):
+    legacy = make_legacy_backend_text_result(client, monkeypatch)
+    current = legacy["document"]
+    legacy_bytes = client.get(f"/documents/{current['documentId']}/file").content
+    layout = client.get(f"/documents/{current['documentId']}/text-layout").json()
+    assert "_legacyTextEditMasks" not in layout
+    runs = [run for block in layout["pages"][0]["blocks"] for line in block["lines"] for run in line["runs"]]
+    assert all("fixed-line" in run["editModes"] for run in runs)
+    assert "_legacyTextEditMaskProof" not in client.get(f"/documents/{current['documentId']}").json()
+    with monkeypatch.context() as patch:
+        def reject_history_scan(storage, prefix):
+            raise AssertionError("A verified mask must not rescan job history")
+
+        patch.setattr(type(main.get_storage()), "list_keys", reject_history_scan)
+        cached = client.get(f"/documents/{current['documentId']}/text-layout").json()
+        assert all("fixed-line" in run["editModes"] for block in cached["pages"][0]["blocks"] for line in block["lines"] for run in line["runs"])
+    for expected, replacement in (("Changed", "Second"), ("Below", "Lower"), ("Second", "Third")):
+        job, _ = submit_expanding_text(client, current, replacement, expected_text=expected, page_num=1)
+        assert job["status"] == "succeeded", job.get("error")
+        assert "_legacyTextEditMaskProof" not in job["document"]
+        current = job["document"]
+    imported = upload_valid_pdf(client, pdf_bytes=legacy_bytes)
+    uploaded_layout = client.get(f"/documents/{imported['documentId']}/text-layout").json()
+    assert any("artwork overlaps" in (run["editReason"] or "") for block in uploaded_layout["pages"][0]["blocks"] for line in block["lines"] for run in line["runs"])
+    assert client.get(f"/documents/{legacy['resultDocumentId']}/file").content == legacy_bytes
+
+
+def test_verified_legacy_masks_are_carried_when_editing_another_page(client, monkeypatch):
+    legacy = make_legacy_backend_text_result(client, monkeypatch, second_page=True)
+    client.get(f"/documents/{legacy['resultDocumentId']}/text-layout?page=1")
+    job, _ = submit_expanding_text(client, legacy["document"], "Different page", expected_text="Other page", page_num=2)
+    assert job["status"] == "succeeded", job.get("error")
+    with monkeypatch.context() as patch:
+        def reject_history_scan(storage, prefix):
+            raise AssertionError("Editing another page must retain the verified mask proof")
+
+        patch.setattr(type(main.get_storage()), "list_keys", reject_history_scan)
+        layout = client.get(f"/documents/{job['resultDocumentId']}/text-layout?page=1").json()
+        assert all("fixed-line" in run["editModes"] for block in layout["pages"][0]["blocks"] for line in block["lines"] for run in line["runs"])
+
+
+@pytest.mark.parametrize("invalid_provenance", ["missing-job", "failed-job", "result-version", "source-version", "source-text", "duplicate-job", "cache-version", "cached-geometry"])
+def test_legacy_mask_exception_requires_verified_unique_completed_job(client, monkeypatch, invalid_provenance):
+    legacy = make_legacy_backend_text_result(client, monkeypatch)
+    key = main.job_key(legacy["jobId"])
+    stored_job = main.read_json(key)
+    if invalid_provenance == "missing-job":
+        main.get_storage().delete(key)
+    elif invalid_provenance == "duplicate-job":
+        main.write_json(main.job_key("duplicate-legacy-job"), stored_job)
+    elif invalid_provenance == "cached-geometry":
+        metadata = main.load_document_metadata(legacy["resultDocumentId"])
+        metadata["_legacyTextEditMaskProof"] = {"contentVersion": metadata["contentVersion"], "pages": {"1": [[0, 0, 1, 1]]}}
+        main.write_json(main.metadata_key(legacy["resultDocumentId"]), metadata)
+    else:
+        if invalid_provenance == "failed-job":
+            stored_job["status"] = "failed"
+        elif invalid_provenance == "result-version":
+            stored_job["document"]["contentVersion"] = "changed"
+        elif invalid_provenance == "source-version":
+            stored_job["payload"]["contentVersion"] = "changed"
+        elif invalid_provenance == "source-text":
+            stored_job["payload"]["operations"][0]["expectedText"] = "changed"
+        elif invalid_provenance == "cache-version":
+            client.get(f"/documents/{legacy['resultDocumentId']}/text-layout")
+            metadata = main.load_document_metadata(legacy["resultDocumentId"])
+            metadata["_legacyTextEditMaskProof"]["contentVersion"] = "changed"
+            main.write_json(main.metadata_key(legacy["resultDocumentId"]), metadata)
+            stored_job["payload"]["contentVersion"] = "changed"
+        main.write_json(key, stored_job)
+    layout = client.get(f"/documents/{legacy['resultDocumentId']}/text-layout").json()
+    assert any("artwork overlaps" in (run["editReason"] or "") for block in layout["pages"][0]["blocks"] for line in block["lines"] for run in line["runs"])
+
+
+@pytest.mark.parametrize("overrides", [
+    {"fill": (0.99, 0.99, 0.99)}, {"color": (0, 0, 0)},
+    {"fill_opacity": 0.5}, {"stroke_opacity": 0.5}, {"width": 2},
+    {"level": 1}, {"layer": "optional-mask"}, {"seqno": 999},
+])
+def test_legacy_mask_whitelist_still_requires_exact_opaque_unscoped_white_rectangle(monkeypatch, overrides):
+    with fitz.open() as document:
+        page = document.new_page(width=300, height=200)
+        rect = fitz.Rect(36, 47, 65, 64)
+        page.draw_rect(rect, color=(1, 1, 1), fill=(1, 1, 1))
+        drawing = {**page.get_drawings(extended=True)[0], **overrides}
+        monkeypatch.setattr(fitz.Page, "get_drawings", lambda source_page, **options: [drawing])
+        blockers, error = main._visual_replacement_blockers(page, [rect])
+        assert error is None
+        assert len(blockers) == 2
+
+
 def test_visual_text_edit_accepts_plain_white_background_without_changing_other_content(client):
     source_bytes = make_white_background_text_pdf_bytes()
     uploaded = upload_valid_pdf(client, pdf_bytes=source_bytes)
@@ -862,6 +1009,7 @@ def test_visual_text_edit_accepts_plain_white_background_without_changing_other_
     {"fill": (0.99, 0.99, 0.99)},
     {"opacity": 0.5},
     {"stroke": (0, 0, 0)},
+    {"stroke": (1, 1, 1)},
     {"polygon": True},
 ])
 def test_visual_text_edit_keeps_ambiguous_white_backgrounds_blocked(client, options):

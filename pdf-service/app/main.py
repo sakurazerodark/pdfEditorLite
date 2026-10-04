@@ -772,11 +772,112 @@ def _plain_white_backgrounds(page: fitz.Page) -> dict[int, fitz.Rect]:
     return backgrounds
 
 
-def _visual_replacement_blockers(page: fitz.Page) -> tuple[list[tuple[fitz.Rect, str]], str | None]:
+def _legacy_backend_masks(document_id: str, current_version: str) -> dict[int, list[fitz.Rect]]:
+    masks: dict[int, list[fitz.Rect]] = {}
+    try:
+        metadata = load_document_metadata(document_id)
+        if not metadata.get("sourceDocumentId"):
+            return masks
+        proof = metadata.get("_legacyTextEditMaskProof")
+        if isinstance(proof, dict) and proof.get("contentVersion") == current_version:
+            cached_masks = {}
+            for page_num, rectangles in proof["pages"].items():
+                rects = [fitz.Rect(rectangle) for rectangle in rectangles]
+                if int(page_num) < 1 or any(rect.is_empty or not all(-float("inf") < value < float("inf") for value in rect) for rect in rects):
+                    return {}
+                cached_masks[int(page_num)] = rects
+            return cached_masks
+        root_id, root_metadata = document_id, metadata
+        jobs_by_result: dict[str, list[dict[str, Any]]] = {}
+        for key in get_storage().list_keys("jobs/"):
+            job = read_json(key)
+            if job.get("kind") == "text_edit" and job.get("status") == "succeeded" and job.get("mode") == "fixed-line-visual-replacement":
+                jobs_by_result.setdefault(str(job.get("resultDocumentId")), []).append(job)
+        visited = set()
+        for _ in range(32):
+            if document_id in visited:
+                return {}
+            visited.add(document_id)
+            matches = jobs_by_result.get(document_id, [])
+            if len(matches) != 1:
+                break
+            job = matches[0]
+            metadata = load_document_metadata(document_id)
+            result_version = content_version(get_storage().read(document_key(document_id)))
+            source_id = metadata.get("sourceDocumentId")
+            if not source_id or source_id != job.get("documentId") or result_version != metadata.get("contentVersion") or result_version != (job.get("document") or {}).get("contentVersion"):
+                return {}
+            payload = job.get("payload") or {}
+            operations = payload.get("operations") or []
+            if len(operations) != 1 or operations[0].get("mode") != "fixed-line":
+                return {}
+            operation = operations[0]
+            layout = extract_text_layout(source_id, operation.get("pageNum"), include_chars=False, inspect_legacy_masks=False)
+            if layout["contentVersion"] != payload.get("contentVersion"):
+                return {}
+            selected = []
+            for layout_page in layout["pages"]:
+                for block in layout_page["blocks"]:
+                    for line in block["lines"]:
+                        if operation.get("lineId") and operation.get("spanIds") and line["id"] == operation["lineId"]:
+                            selected = [run for run in line["runs"] if run["id"] in operation["spanIds"]]
+                        elif not operation.get("spanIds"):
+                            selected.extend(run for run in line["runs"] if run["id"] == operation.get("spanId"))
+            if not selected or "".join(run["text"] for run in selected) != operation.get("expectedText"):
+                return {}
+            if operation.get("spanIds") and [run["id"] for run in selected] != operation["spanIds"]:
+                return {}
+            page_num = selected[0]["pageNum"]
+            if any(run["pageNum"] != page_num for run in selected):
+                return {}
+            with fitz.open(stream=get_storage().read(document_key(source_id)), filetype="pdf") as source:
+                rects = [get_edit_rect(run, source[page_num - 1]) for run in selected]
+                if any(rect is None or rect.is_empty for rect in rects):
+                    return {}
+                mask = fitz.Rect(rects[0])
+                for rect in rects[1:]:
+                    mask |= rect
+                masks.setdefault(page_num, []).append(mask)
+            document_id = source_id
+        if masks:
+            write_json(metadata_key(root_id), {
+                **root_metadata,
+                "_legacyTextEditMaskProof": {
+                    "contentVersion": current_version,
+                    "pages": {str(page_num): [list(rect) for rect in rects] for page_num, rects in masks.items()},
+                },
+            })
+        return masks
+    except Exception:
+        return {}
+
+
+def _visual_replacement_blockers(page: fitz.Page, legacy_masks: list[fitz.Rect] | None = None) -> tuple[list[tuple[fitz.Rect, str]], str | None]:
     blockers: list[tuple[fitz.Rect, str]] = []
     try:
         white_backgrounds = _plain_white_backgrounds(page)
+        legacy_paints = {}
+        if legacy_masks:
+            for drawing in page.get_drawings(extended=True):
+                items = drawing.get("items") or []
+                if drawing.get("type") != "fs" or len(items) != 1 or items[0][0] != "re" or drawing.get("level") != 0 or drawing.get("layer") != "":
+                    continue
+                rect = fitz.Rect(items[0][1])
+                if rect != drawing.get("rect") or not any(all(abs(actual - expected) < 0.001 for actual, expected in zip(rect, mask)) for mask in legacy_masks):
+                    continue
+                if tuple(drawing.get("fill") or ()) != (1, 1, 1) or tuple(drawing.get("color") or ()) != (1, 1, 1) or drawing.get("fill_opacity") != 1 or drawing.get("stroke_opacity") != 1:
+                    continue
+                if drawing.get("width") != 1 or drawing.get("dashes") != "[] 0" or drawing.get("lineJoin") != 0 or tuple(drawing.get("lineCap") or ()) != (0, 0, 0):
+                    continue
+                sequence = drawing.get("seqno")
+                if isinstance(sequence, int):
+                    legacy_paints[sequence] = ("fill-path", rect)
+                    legacy_paints[sequence + 1] = ("stroke-path", rect + (-10, -10, 10, 10))
         for sequence, (kind, rect) in enumerate(page.get_bboxlog()):
+            legacy = legacy_paints.get(sequence)
+            if legacy and kind == legacy[0] and all(abs(actual - expected) < 0.001 for actual, expected in zip(fitz.Rect(rect), legacy[1])):
+                _text_edit_debug("visual-legacy-backend-mask", sequence=sequence, rect=rect)
+                continue
             if kind == "fill-path" and fitz.Rect(rect) == white_backgrounds.get(sequence):
                 _text_edit_debug("visual-white-background", sequence=sequence, rect=rect)
                 continue
@@ -970,6 +1071,7 @@ def extract_text_layout(
     page_number: int | None = None,
     *,
     include_chars: bool = True,
+    inspect_legacy_masks: bool = True,
 ) -> dict[str, Any]:
     metadata = load_document_metadata(document_id)
     source_bytes = get_storage().read(document_key(document_id))
@@ -984,10 +1086,23 @@ def extract_text_layout(
             raise HTTPException(status_code=404, detail="PDF page not found")
         page_indexes = range(document.page_count) if page_number is None else (page_number - 1,)
         pages: list[dict[str, Any]] = []
+        legacy_masks = None
+        cached_proof = metadata.get("_legacyTextEditMaskProof")
+        if inspect_legacy_masks and isinstance(cached_proof, dict) and cached_proof.get("contentVersion") == source_version:
+            legacy_masks = _legacy_backend_masks(document_id, source_version)
         for page_index in page_indexes:
             page_num = page_index + 1
             page = document.load_page(page_index)
-            visual_blockers, visual_inspect_error = _visual_replacement_blockers(page)
+            page_masks = []
+            try:
+                has_stroked_paths = any(drawing.get("type") == "fs" for drawing in page.get_drawings(extended=True))
+            except Exception:
+                has_stroked_paths = False
+            if inspect_legacy_masks and metadata.get("sourceDocumentId") and has_stroked_paths:
+                if legacy_masks is None:
+                    legacy_masks = _legacy_backend_masks(document_id, source_version)
+                page_masks = legacy_masks.get(page_num, [])
+            visual_blockers, visual_inspect_error = _visual_replacement_blockers(page, page_masks)
             _text_edit_debug(
                 "layout-page",
                 documentId=document_id,
@@ -1140,6 +1255,7 @@ def extract_text_layout(
             "layoutVersion": TEXT_LAYOUT_VERSION,
             "pageCount": document.page_count,
             "pages": pages,
+            "_legacyTextEditMasks": legacy_masks or {},
             "capabilities": {
                 "nativeContentStream": native_text_engine_available(),
                 "fixedLineVisualReplacement": True,
@@ -1187,7 +1303,7 @@ def validate_text_expansion(
                             if rect is None:
                                 reject("Other text geometry could not be inspected safely.")
                             other_boxes.append(rect)
-        blockers, inspect_error = _visual_replacement_blockers(page)
+        blockers, inspect_error = _visual_replacement_blockers(page, (layout.get("_legacyTextEditMasks") or {}).get(run["pageNum"]))
         reason = _visual_replacement_block_reason(tuple(replacement_rect), blockers, inspect_error, other_boxes)
         if reason:
             reject(f"Replacement cannot expand into this area: {reason}")
@@ -1377,8 +1493,9 @@ def apply_text_edit_job(document_id: str, payload: dict[str, Any], base_url: str
                         cursor += font.glyph_advance(ord(character)) * font_size
                     validate_text_expansion(page, run, layout, page_rect, replacement_rect)
                     expanded = True
-                page.add_redact_annot(page_rect, fill=(1, 1, 1), cross_out=False)
+                page.add_redact_annot(page_rect, fill=False, cross_out=False)
                 page.apply_redactions(images=0, graphics=0, text=0)
+                page.draw_rect(page_rect, color=None, fill=(1, 1, 1), overlay=True)
                 selected_font.register(page, replacement)
                 page.insert_text(
                     (text_left, baseline),
@@ -1420,7 +1537,13 @@ def apply_text_edit_job(document_id: str, payload: dict[str, Any], base_url: str
         "readUrl": document_file_url(base_url, result_id),
         "downloadUrl": document_file_url(base_url, result_id),
     }
-    write_json(metadata_key(result_id), result_metadata)
+    stored_metadata = dict(result_metadata)
+    if layout.get("_legacyTextEditMasks"):
+        stored_metadata["_legacyTextEditMaskProof"] = {
+            "contentVersion": result_metadata["contentVersion"],
+            "pages": {str(page_num): [list(rect) for rect in rects] for page_num, rects in layout["_legacyTextEditMasks"].items()},
+        }
+    write_json(metadata_key(result_id), stored_metadata)
     return {
         "engine": engine_name,
         "mode": result_mode,
@@ -1836,6 +1959,7 @@ async def upload_document(
 @app.get("/documents/{document_id}", response_model=DocumentMetadata, tags=["documents"])
 def get_document(request: Request, document_id: str) -> dict[str, Any]:
     metadata = load_document_metadata(document_id)
+    metadata.pop("_legacyTextEditMaskProof", None)
     stored_content_version = metadata.get("contentVersion")
     if not stored_content_version:
         # Backfill the response for metadata written before version fields were
