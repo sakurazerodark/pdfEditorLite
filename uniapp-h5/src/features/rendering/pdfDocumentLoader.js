@@ -11,7 +11,9 @@ export const createPdfDocumentLoader = ({
   setupVirtualPageRendering,
   renderPageIntoWrapper,
   setActiveTool
-}) => async (bytes, bytesId = null, renderOptions = {}) => {
+}) => {
+  let renderedTabId = null;
+  return async (bytes, bytesId = null, renderOptions = {}) => {
   const loadingEl = document.getElementById('loading');
   const cloneJson = (value) => JSON.parse(JSON.stringify(value || []));
   const previousRuntime = {
@@ -22,7 +24,7 @@ export const createPdfDocumentLoader = ({
     numPages: pdfState.numPages,
     currentPage: pdfState.currentPage,
     isSigned: pdfState.isSigned,
-    activeTabId: pdfState.activeTabId,
+    activeTabId: renderedTabId || pdfState.activeTabId,
     annotations: cloneJson(pdfState.annotations),
     formFieldsData: cloneJson(pdfState.formFieldsData),
     editAreasData: cloneJson(pdfState.editAreasData)
@@ -112,20 +114,27 @@ export const createPdfDocumentLoader = ({
     }, 100);
 
     const fileForData = pdfState.tabs.find(f => f.id === pdfState.activeTabId);
-    if (fileForData && fileForData.formFieldsData && fileForData.formFieldsData.length > 0) {
-      pdfState.formFieldsData = JSON.parse(JSON.stringify(fileForData.formFieldsData));
+    const isActiveTabRerender = Boolean(previousRuntime.document && attemptedTabId === renderedTabId);
+    const runtimeData = isActiveTabRerender ? previousRuntime : fileForData;
+    if (runtimeData && runtimeData.formFieldsData && runtimeData.formFieldsData.length > 0) {
+      pdfState.formFieldsData = JSON.parse(JSON.stringify(runtimeData.formFieldsData));
     } else {
       pdfState.formFieldsData = [];
     }
-    if (fileForData && fileForData.annotations && fileForData.annotations.length > 0) {
-      pdfState.annotations = JSON.parse(JSON.stringify(fileForData.annotations));
+    if (runtimeData && runtimeData.annotations && runtimeData.annotations.length > 0) {
+      pdfState.annotations = JSON.parse(JSON.stringify(runtimeData.annotations));
     } else {
       pdfState.annotations = [];
     }
-    if (fileForData && fileForData.editAreasData && fileForData.editAreasData.length > 0) {
-      pdfState.editAreasData = JSON.parse(JSON.stringify(fileForData.editAreasData));
+    if (runtimeData && runtimeData.editAreasData && runtimeData.editAreasData.length > 0) {
+      pdfState.editAreasData = JSON.parse(JSON.stringify(runtimeData.editAreasData));
     } else {
       pdfState.editAreasData = [];
+    }
+    if (fileForData && isActiveTabRerender) {
+      fileForData.annotations = JSON.parse(JSON.stringify(pdfState.annotations));
+      fileForData.formFieldsData = JSON.parse(JSON.stringify(pdfState.formFieldsData));
+      fileForData.editAreasData = JSON.parse(JSON.stringify(pdfState.editAreasData));
     }
 
     releaseAllPageRenders();
@@ -143,6 +152,7 @@ export const createPdfDocumentLoader = ({
     if (window.setupPageObserver) window.setupPageObserver();
     setupVirtualPageRendering(renderOptions.priorityPageNums || []);
     await renderPageIntoWrapper?.(pdfState.currentPage);
+    renderedTabId = attemptedTabId;
 
     const finalFileCheck = pdfState.tabs.find(f => f.id === pdfState.activeTabId);
     if (finalFileCheck && (!finalFileCheck.history || finalFileCheck.history.length === 0)) {
@@ -201,4 +211,5 @@ export const createPdfDocumentLoader = ({
     renderError.cause = error;
     throw renderError;
   }
+  };
 };

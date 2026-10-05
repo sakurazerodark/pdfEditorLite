@@ -119,6 +119,7 @@ export const createTextEditController = ({
           span.textContent = operation.replacementText;
           span.classList.add('text-run-pending-preview');
           span.dataset.pendingTextEdit = 'true';
+          textLayer.classList.add('has-pending-text-preview');
           if (sourceMinWidth > 0) span.style.minWidth = `${Math.max(parseFloat(span.style.minWidth) || 0, sourceMinWidth)}px`;
           copyPendingPreviewStyle(span, span, preview?.element);
           restored += 1;
@@ -134,6 +135,7 @@ export const createTextEditController = ({
         overlay.textContent = operation.replacementText;
         overlay.classList.add('text-run-pending-preview');
         overlay.dataset.pendingTextEdit = 'true';
+        textLayer.classList.add('has-pending-text-preview');
         overlay.style.minWidth = overlay.style.width;
         overlay.style.width = 'max-content';
         copyPendingPreviewStyle(overlay, sourceSpan, preview?.element);

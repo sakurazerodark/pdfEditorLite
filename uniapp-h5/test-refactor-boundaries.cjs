@@ -194,6 +194,45 @@ test('backend export calls injected download delivery after job completion', asy
   });
 });
 
+test('backend export awaits the structured edits payload before submitting', async () => {
+  const { createExportController } = await import('./src/features/export/exportController.js');
+  await withEnvironment(async ({ elements }) => {
+    elements.set('export-btn', { innerText: '' });
+    const submitted = [];
+    const exportDocument = {
+      documentId: 'source',
+      sourceRevision: 1,
+      contentVersion: 'source-v1'
+    };
+    const controller = createExportController({
+      pdfState: {
+        annotations: [{ id: 'annotation-1', pageNum: 1, type: 'highlight', rect: [10, 20, 40, 30], color: '#ffff00', size: 2 }],
+        formFieldsData: [],
+        editAreasData: [],
+        numPages: 1,
+        currentPdfDocument: { getPage: async () => ({ getViewport: () => viewport }) }
+      },
+      cloneJson: value => structuredClone(value),
+      createRequestId: kind => `${kind}-request`,
+      assertBackendCapability: async () => {},
+      assertBackendReady: async () => {},
+      createExportJob: async (documentId, payload) => {
+        submitted.push({ documentId, payload });
+        return { downloadUrl: '/result.pdf' };
+      },
+      waitForJob: async payload => payload,
+      getDocumentDownload: async () => ({ downloadUrl: '/result.pdf' }),
+      getDownloadUrl: payload => payload.downloadUrl,
+      notifyMiniProgramDownload: () => true,
+      triggerDownload: () => {}
+    });
+    await controller.exportPdfWithBackend(exportDocument);
+    assert.equal(submitted[0].documentId, 'source');
+    assert.equal(submitted[0].payload.edits.annotations[0].id, 'annotation-1');
+    assert.equal(submitted[0].payload.sourceBytesId, 'source-v1');
+  });
+});
+
 test('export failures do not activate a second engine outside explicit offline mode', async () => {
   const { createExportWorkflowController } = await import('./src/features/export/exportWorkflowController.js');
   await withEnvironment(async ({ elements, alerts }) => {

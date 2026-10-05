@@ -132,6 +132,7 @@ const pageOperationsController = createPageOperationsController({
   markRaw,
   ensureBackendDocument,
   renderPdfFromBytes: (...args) => renderPdfFromBytes(...args),
+  flushPendingTextEdits,
   uploadDocument,
   getDocumentId
 });

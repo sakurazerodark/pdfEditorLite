@@ -37,7 +37,8 @@ export const createExportController = (deps) => {
       if (exportBtn) exportBtn.innerText = '上传中...';
     });
 
-    const jobPayload = await createExportJob(tab.documentId, buildExportPayload(tab));
+    const payload = await buildExportPayload(tab);
+    const jobPayload = await createExportJob(tab.documentId, payload);
     const jobId = jobPayload?.jobId || jobPayload?.id;
 
     let downloadPayload = jobPayload;

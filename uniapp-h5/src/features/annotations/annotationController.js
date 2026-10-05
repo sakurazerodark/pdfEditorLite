@@ -1,4 +1,9 @@
 export const createAnnotationController = ({ pdfState, nextZIndex, ensureZIndex }) => {
+  const syncCurrentTabAnnotations = () => {
+    const currentTab = pdfState.tabs?.find(tab => tab.id === pdfState.activeTabId);
+    if (currentTab) currentTab.annotations = JSON.parse(JSON.stringify(pdfState.annotations || []));
+  };
+
   const setupAnnotationLayer = (canvas, pageNum, viewport) => {
     const ctx = canvas.getContext('2d');
     let isDrawing = false;
@@ -134,6 +139,7 @@ export const createAnnotationController = ({ pdfState, nextZIndex, ensureZIndex 
           size: pdfState.currentBrushSize
         };
         pdfState.annotations.push(ann);
+        syncCurrentTabAnnotations();
         const annotLayer = wrapper.querySelector('.annot-layer');
         renderSingleAnnotationToDOM(ann, formOverlay, annotLayer ? annotLayer.width : canvas.width, annotLayer ? annotLayer.height : canvas.height);
         ctx.clearRect(0, 0, canvas.width, canvas.height); // clear live preview
@@ -158,6 +164,7 @@ export const createAnnotationController = ({ pdfState, nextZIndex, ensureZIndex 
             size: pdfState.currentBrushSize
           };
           pdfState.annotations.push(ann);
+          syncCurrentTabAnnotations();
           const annotLayer = wrapper.querySelector('.annot-layer');
           renderSingleAnnotationToDOM(ann, formOverlay, annotLayer ? annotLayer.width : canvas.width, annotLayer ? annotLayer.height : canvas.height);
           ctx.clearRect(0, 0, canvas.width, canvas.height); // clear live preview

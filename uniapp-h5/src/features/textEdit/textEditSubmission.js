@@ -21,10 +21,12 @@ export const createTextEditSubmission = ({
   applyDocumentMetadataToSession,
   renderPdfFromBytes
 }) => {
-  const flushPendingTextEdits = async (tab) => {
+  let finishingEdit = null;
+  let flushingBatch = null;
+
+  const flushPendingTextEditsInternal = async (tab) => {
     const batch = tab ? pendingTextEdits.get(tab.id) : null;
     if (!batch || !batch.operations.length) return null;
-    if (nativeTextEditState.pending) return null;
     nativeTextEditState.pending = true;
     const sourceDocumentId = tab.documentId;
     const loading = document.getElementById('loading');
@@ -99,7 +101,7 @@ export const createTextEditSubmission = ({
     }
   };
 
-  const finishNativeTextInlineEdit = async (element, commit, reason = 'unspecified') => {
+  const finishNativeTextInlineEditInternal = async (element, commit, reason = 'unspecified') => {
     const run = nativeTextEditState.selectedRun;
     const mode = nativeTextEditState.selectedMode;
     const originalText = nativeTextEditState.originalText;
@@ -236,6 +238,7 @@ export const createTextEditSubmission = ({
       };
       element.textContent = replacementText;
       element.classList.add('text-run-pending-preview');
+      element.closest('.text-layer')?.classList.add('has-pending-text-preview');
       applyPendingSourceWidth();
       const sourceVisualWidth = nativeTextEditState.editingSnapshot?.sourceVisualWidth || 0;
       const previewVisualWidth = element.getBoundingClientRect().width;
@@ -276,6 +279,26 @@ export const createTextEditSubmission = ({
       nativeTextEditDebug('finish:done', { runId: run.id, elementConnected: Boolean(element?.isConnected), totalMs: Math.round(performance.now() - startedAt) });
       if (loading) loading.style.display = 'none';
     }
+  };
+
+  const finishNativeTextInlineEdit = (...args) => {
+    if (finishingEdit) return finishingEdit;
+    finishingEdit = finishNativeTextInlineEditInternal(...args).finally(() => {
+      finishingEdit = null;
+    });
+    return finishingEdit;
+  };
+
+  const flushPendingTextEdits = async (tab) => {
+    if (finishingEdit) await finishingEdit;
+    if (flushingBatch) return flushingBatch;
+    if (nativeTextEditState.editingElement) {
+      throw new Error('请先按 Enter 确认当前文字编辑，再执行此操作。');
+    }
+    flushingBatch = flushPendingTextEditsInternal(tab).finally(() => {
+      flushingBatch = null;
+    });
+    return flushingBatch;
   };
 
   return { finishNativeTextInlineEdit, flushPendingTextEdits };

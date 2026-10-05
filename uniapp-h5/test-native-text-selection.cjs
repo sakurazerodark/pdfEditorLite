@@ -680,6 +680,58 @@ test('pending previews stay opaque and editable after confirmation', async () =>
   });
 });
 
+test('confirmed pending previews stay opaque after leaving edit mode', async () => {
+  await withPdf([], async page => {
+    await dragLines(page, [0]);
+    await page.click('.text-run-editable-range');
+    await page.waitForFunction(() => document.activeElement?.classList.contains('text-run-editing'));
+    await page.keyboard.type('Hi');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => document.querySelector('.text-run-pending-preview')?.textContent === 'Hi');
+    await page.waitForFunction(() => window.__PDF_TEXT_EDIT_LOG__.some(entry => entry.event === 'finish:done'));
+    await page.evaluate(async () => {
+      const { toggleNativeTextEdit } = await import('/src/utils/pdfManager.js');
+      toggleNativeTextEdit();
+      await Promise.all(document.querySelector('.page-wrapper').getAnimations().map(animation => animation.finished));
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    const opacity = await page.$eval('.text-run-pending-preview', element => getComputedStyle(element.parentElement).opacity);
+    assert.equal(opacity, '1');
+    const previewStyle = await page.$eval('.text-run-pending-preview', element => ({
+      parentOpacity: getComputedStyle(element.parentElement).opacity,
+      color: getComputedStyle(element).color,
+      background: getComputedStyle(element).backgroundColor,
+      text: element.textContent
+    }));
+    assert.deepEqual(previewStyle, {
+      parentOpacity: '1',
+      color: 'rgb(17, 17, 17)',
+      background: 'rgb(255, 255, 255)',
+      text: 'Hi'
+    });
+  });
+});
+
+test('rerender preserves runtime annotations created after tab load', async () => {
+  await withPdf([], async page => {
+    const result = await page.evaluate(async () => {
+      const { pdfState } = await import('/src/utils/pdfState.js');
+      const { renderPdfFromBytes } = await import('/src/utils/pdfManager.js');
+      const tab = pdfState.tabs.find(item => item.id === pdfState.activeTabId);
+      pdfState.annotations = [{ id: 'runtime-annotation', type: 'highlight', pageNum: 1, rect: [12, 18, 80, 30], color: '#ffff00', size: 2 }];
+      await renderPdfFromBytes(tab.bytes, tab.bytesId);
+      return {
+        annotations: pdfState.annotations.map(annotation => annotation.id),
+        tabAnnotations: tab.annotations.map(annotation => annotation.id),
+        rendered: document.querySelectorAll('.annot-node').length
+      };
+    });
+    assert.deepEqual(result.annotations, ['runtime-annotation']);
+    assert.deepEqual(result.tabAnnotations, ['runtime-annotation']);
+    assert.equal(result.rendered, 1);
+  });
+});
+
 test('pending preview selection follows a longer replacement width', async () => {
   await withPdf([], async page => {
     await dragLines(page, [0]);

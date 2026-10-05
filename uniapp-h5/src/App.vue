@@ -286,6 +286,9 @@ body {
 .text-layer.can-select {
   pointer-events: auto;
 }
+.text-layer.has-pending-text-preview {
+  opacity: 1 !important;
+}
 .text-layer.native-text-edit {
   opacity: 1;
   pointer-events: auto;

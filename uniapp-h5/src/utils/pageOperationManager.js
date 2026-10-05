@@ -18,11 +18,12 @@ export const getPageOperationEdits = () => ({
   editAreas: cloneJson(pdfState.editAreasData)
 });
 
-export const createPageOperationManager = ({ ensureBackendDocument, renderPdfFromBytes }) => async (
+export const createPageOperationManager = ({ ensureBackendDocument, renderPdfFromBytes, flushPendingTextEdits }) => async (
   operation, options = {}, additionalDocumentIds = []
 ) => {
   const tab = pdfState.tabs.find((item) => item.id === pdfState.activeTabId) || null;
   if (!tab) throw new Error('No active PDF tab');
+  await flushPendingTextEdits?.(tab);
   const sourceDocumentId = await ensureBackendDocument(tab, () => {
     const loadingEl = document.getElementById('loading');
     if (loadingEl) loadingEl.innerText = '正在上传 PDF...';

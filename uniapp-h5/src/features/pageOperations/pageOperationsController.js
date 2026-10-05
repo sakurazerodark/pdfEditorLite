@@ -1,7 +1,7 @@
 import { createPageOperationManager, getPageOperationEdits, mapPageEdits } from '../../utils/pageOperationManager.js';
 
-export const createPageOperationsController = ({ pdfState, pdfDocRef, createPdfTab, markRaw, ensureBackendDocument, renderPdfFromBytes, uploadDocument, getDocumentId }) => {
-  const runCurrentPageOperation = createPageOperationManager({ ensureBackendDocument, renderPdfFromBytes });
+export const createPageOperationsController = ({ pdfState, pdfDocRef, createPdfTab, markRaw, ensureBackendDocument, renderPdfFromBytes, flushPendingTextEdits, uploadDocument, getDocumentId }) => {
+  const runCurrentPageOperation = createPageOperationManager({ ensureBackendDocument, renderPdfFromBytes, flushPendingTextEdits });
   
   const insertPage = async () => {
     if (!pdfDocRef.value) {
