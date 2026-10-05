@@ -54,9 +54,10 @@ export const createTextEditSubmission = ({
       nativeTextEditDebug('finish:stage', { stage: 'download-result', durationMs: 0, totalMs: 0 });
       tab.bytes = markRaw(resultBytes);
       applyDocumentMetadataToSession(tab, { ...documentMetadata, documentId: resultDocumentId });
+      const priorityPageNums = [...new Set(batch.operations.map(operation => Number(operation.pageNum)).filter(Boolean))];
       textLayoutCache.clear();
       pendingTextEdits.delete(tab.id);
-      await renderPdfFromBytes(resultBytes, tab.bytesId);
+      await renderPdfFromBytes(resultBytes, tab.bytesId, { priorityPageNums });
       nativeTextEditDebug('finish:stage', { stage: 'render-result', durationMs: 0, totalMs: 0 });
       nativeTextEditDebug('finish:rendered', { documentId: tab.documentId, contentVersion: tab.contentVersion, pageCount: pdfState.numPages, operationCount: batch.operations.length });
       const fontStyle = completed.textStyle;

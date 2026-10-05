@@ -215,6 +215,6 @@ export const createPdfRenderController = ({
     createPageShell,
     releaseAllPageRenders,
     renderPageIntoWrapper,
-    setupVirtualPageRendering: () => pageObserverController.setupVirtual()
+    setupVirtualPageRendering: (priorityPageNums = []) => pageObserverController.setupVirtual(priorityPageNums)
   };
 };

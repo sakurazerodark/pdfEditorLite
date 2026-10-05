@@ -13,6 +13,7 @@ export const createPageObserverController = ({
   let virtualScrollContainer = null;
   let virtualScrollHandler = null;
   let virtualSyncFrame = null;
+  let priorityPageNums = new Set();
 
   const syncVirtualPages = (scrollContainer, wrappers, sessionId) => {
     const margin = 900;
@@ -24,7 +25,7 @@ export const createPageObserverController = ({
       if (!pageNum) return;
       const pageRect = wrapper.getBoundingClientRect();
       const nearViewport = pageRect.bottom >= viewportTop - margin && pageRect.top <= viewportBottom + margin;
-      if (nearViewport) renderPageIntoWrapper(pageNum, sessionId);
+      if (nearViewport || priorityPageNums.has(pageNum)) renderPageIntoWrapper(pageNum, sessionId);
       else releasePageRender(pageNum);
     });
   };
@@ -72,7 +73,7 @@ export const createPageObserverController = ({
     pages.forEach(page => pdfRenderState.pageObserver.observe(page));
     },
 
-    setupVirtual() {
+    setupVirtual(nextPriorityPageNums = []) {
     if (pdfRenderState.pageVirtualObserver) {
       pdfRenderState.pageVirtualObserver.disconnect();
       pdfRenderState.pageVirtualObserver = null;
@@ -82,6 +83,7 @@ export const createPageObserverController = ({
     }
     virtualScrollContainer = null;
     virtualScrollHandler = null;
+    priorityPageNums = new Set();
     if (virtualSyncFrame !== null) {
       const cancelFrame = typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame : clearTimeout;
       cancelFrame(virtualSyncFrame);
@@ -92,6 +94,7 @@ export const createPageObserverController = ({
     const wrappers = Array.from(document.querySelectorAll('.page-wrapper'));
     if (!scrollContainer || wrappers.length === 0) return;
 
+    priorityPageNums = new Set(nextPriorityPageNums.map(Number).filter(Boolean));
     const sessionId = pdfRenderState.renderSessionId;
     pdfRenderState.pageVirtualObserver = new IntersectionObserver(() => {
       scheduleVirtualSync(scrollContainer, wrappers, sessionId);
@@ -123,6 +126,7 @@ export const createPageObserverController = ({
     }
     virtualScrollContainer = null;
     virtualScrollHandler = null;
+    priorityPageNums = new Set();
     if (virtualSyncFrame !== null) {
       const cancelFrame = typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame : clearTimeout;
       cancelFrame(virtualSyncFrame);

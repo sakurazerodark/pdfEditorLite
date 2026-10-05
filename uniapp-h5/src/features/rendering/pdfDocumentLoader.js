@@ -11,7 +11,7 @@ export const createPdfDocumentLoader = ({
   setupVirtualPageRendering,
   renderPageIntoWrapper,
   setActiveTool
-}) => async (bytes, bytesId = null) => {
+}) => async (bytes, bytesId = null, renderOptions = {}) => {
   const loadingEl = document.getElementById('loading');
   const cloneJson = (value) => JSON.parse(JSON.stringify(value || []));
   const previousRuntime = {
@@ -141,7 +141,7 @@ export const createPdfDocumentLoader = ({
     }, 100);
 
     if (window.setupPageObserver) window.setupPageObserver();
-    setupVirtualPageRendering();
+    setupVirtualPageRendering(renderOptions.priorityPageNums || []);
     await renderPageIntoWrapper?.(pdfState.currentPage);
 
     const finalFileCheck = pdfState.tabs.find(f => f.id === pdfState.activeTabId);
