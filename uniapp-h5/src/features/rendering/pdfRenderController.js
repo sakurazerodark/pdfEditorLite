@@ -167,12 +167,14 @@ export const createPdfRenderController = ({
       try {
         const textContent = await page.getTextContent();
         const textDivs = [];
-        pdfjsLib.renderTextLayer({
+        const textLayerTask = pdfjsLib.renderTextLayer({
           textContentSource: textContent,
           container: textLayerDiv,
           viewport,
           textDivs
         });
+        if (textLayerTask?.promise) await textLayerTask.promise;
+        else if (typeof textLayerTask?.then === 'function') await textLayerTask;
         if (window.nativeTextEditEnabled) textLayerDiv.classList.add('native-text-edit');
         textLayerDiv.addEventListener('pointerdown', handleNativeTextPointerDown);
         textLayerDiv.addEventListener('pointermove', handleNativeTextPointerMove);
@@ -212,6 +214,7 @@ export const createPdfRenderController = ({
     teardownPageObserver,
     createPageShell,
     releaseAllPageRenders,
+    renderPageIntoWrapper,
     setupVirtualPageRendering: () => pageObserverController.setupVirtual()
   };
 };

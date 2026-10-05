@@ -9,6 +9,7 @@ export const createPdfDocumentLoader = ({
   nextRenderSessionId,
   createPageShell,
   setupVirtualPageRendering,
+  renderPageIntoWrapper,
   setActiveTool
 }) => async (bytes, bytesId = null) => {
   const loadingEl = document.getElementById('loading');
@@ -141,6 +142,7 @@ export const createPdfDocumentLoader = ({
 
     if (window.setupPageObserver) window.setupPageObserver();
     setupVirtualPageRendering();
+    await renderPageIntoWrapper?.(pdfState.currentPage);
 
     const finalFileCheck = pdfState.tabs.find(f => f.id === pdfState.activeTabId);
     if (finalFileCheck && (!finalFileCheck.history || finalFileCheck.history.length === 0)) {

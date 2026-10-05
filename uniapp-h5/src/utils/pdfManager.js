@@ -262,6 +262,7 @@ const renderDocument = createPdfDocumentLoader({
   nextRenderSessionId,
   createPageShell: pageRenderController.createPageShell,
   setupVirtualPageRendering: pageRenderController.setupVirtualPageRendering,
+  renderPageIntoWrapper: pageRenderController.renderPageIntoWrapper,
   setActiveTool: (...args) => setActiveTool(...args)
 });
 export const renderPdfFromBytes = (...args) => renderDocument(...args);
