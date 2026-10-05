@@ -308,6 +308,12 @@ body {
   pointer-events: auto;
   z-index: 22;
 }
+.text-layer .text-run-pending-preview.text-run-editable-range,
+.text-layer .text-run-pending-preview.text-run-unsupported-range {
+  color: #111 !important;
+  background: #fff !important;
+  outline: 1px solid rgba(22, 131, 93, 0.75);
+}
 .text-layer .text-run-editable-range {
   color: transparent !important;
   background: rgba(22, 131, 93, 0.16);

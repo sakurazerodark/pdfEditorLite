@@ -650,6 +650,36 @@ test('IME confirmation keys do not finish the PDF edit', async () => {
   }
 });
 
+test('pending previews stay opaque and editable after confirmation', async () => {
+  await withPdf([], async page => {
+    await dragLines(page, [0]);
+    await page.click('.text-run-editable-range');
+    await page.waitForFunction(() => document.activeElement?.classList.contains('text-run-editing'));
+    const originalWidth = await page.$eval('.text-run-editing', element => element.getBoundingClientRect().width);
+    await page.keyboard.type('Changed');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => document.querySelector('.text-run-pending-preview')?.textContent === 'Changed');
+    const preview = await page.$eval('.text-run-pending-preview', element => ({
+      width: element.getBoundingClientRect().width,
+      color: getComputedStyle(element).color,
+      background: getComputedStyle(element).backgroundColor
+    }));
+    assert.ok(preview.width >= originalWidth);
+    assert.equal(preview.color, 'rgb(17, 17, 17)');
+    assert.equal(preview.background, 'rgb(255, 255, 255)');
+
+    await dragLines(page, [0]);
+    await page.waitForFunction(() => document.querySelector('.text-run-pending-preview.text-run-editable-range'));
+    const selectedPreview = await page.$eval('.text-run-pending-preview.text-run-editable-range', element => ({
+      text: element.textContent,
+      color: getComputedStyle(element).color,
+      background: getComputedStyle(element).backgroundColor
+    }));
+    assert.deepEqual(selectedPreview, { text: 'Changed', color: 'rgb(17, 17, 17)', background: 'rgb(255, 255, 255)' });
+    await page.keyboard.press('Escape');
+  });
+});
+
 test('ordinary Enter survives page rerender and export flushes result PDF bytes', async () => {
   await withPdf([], async (page, infoLogs, { submissions, jobQueries }) => {
     await dragLines(page, [0]);

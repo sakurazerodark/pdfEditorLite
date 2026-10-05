@@ -20,10 +20,16 @@ export const createInlineTextEditor = ({
     const isOverlay = target.dataset.nativeTextLineOverlay === 'true';
     const sourceStyle = sourceTarget.tagName === 'SPAN' ? getComputedStyle(sourceTarget) : null;
     const previewFamily = run.fontProfile?.previewFamily || sourceStyle?.fontFamily || 'Arial, Helvetica, sans-serif';
+    const sourceTransformScaleX = sourceStyle?.transform && sourceStyle.transform !== 'none'
+      ? Math.abs(Number(sourceStyle.transform.match(/^matrix\(([-\d.]+)/)?.[1]) || 1)
+      : 1;
     nativeTextEditState.editingSnapshot = {
       element: target,
       style: target.getAttribute('style'),
-      title: target.getAttribute('title')
+      title: target.getAttribute('title'),
+      sourceMinWidth: sourceTarget.tagName === 'SPAN'
+        ? sourceTarget.getBoundingClientRect().width / sourceTransformScaleX
+        : 0
     };
     if (isOverlay) {
       target.textContent = run.text;

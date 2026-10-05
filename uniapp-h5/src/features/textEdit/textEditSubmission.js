@@ -142,6 +142,12 @@ export const createTextEditSubmission = ({
       else element.setAttribute('title', snapshot.title);
       nativeTextEditState.editingSnapshot = null;
     };
+    const pendingSourceMinWidth = nativeTextEditState.editingSnapshot?.sourceMinWidth || 0;
+    const applyPendingSourceWidth = () => {
+      if (element.isConnected && element.classList.contains('text-run-pending-preview') && pendingSourceMinWidth > 0) {
+        element.style.minWidth = `${Math.max(parseFloat(element.style.minWidth) || 0, pendingSourceMinWidth)}px`;
+      }
+    };
     nativeTextEditState.selectedRun = null;
     nativeTextEditState.selectedMode = null;
     nativeTextEditState.editingElement = null;
@@ -239,6 +245,7 @@ export const createTextEditSubmission = ({
       nativeTextEditDebug('finish:queued', { documentId: tab.documentId, operation });
       element.textContent = replacementText;
       element.classList.add('text-run-pending-preview');
+      applyPendingSourceWidth();
       preservePendingPreviewStyle = element.dataset.nativeTextLineOverlay === 'true';
       if (loading) loading.innerText = '已加入待保存文字修改';
       const elapsedSeconds = ((performance.now() - startedAt) / 1000).toFixed(1);
@@ -256,7 +263,10 @@ export const createTextEditSubmission = ({
       if (window.showToast) window.showToast(`文字替换失败：${message}`, 7000);
     } finally {
       if (preservePendingPreviewStyle) nativeTextEditState.editingSnapshot = null;
-      else restoreEditingElement();
+      else {
+        restoreEditingElement();
+        applyPendingSourceWidth();
+      }
       nativeTextEditState.pending = false;
       nativeTextEditDebug('finish:done', { runId: run.id, elementConnected: Boolean(element?.isConnected), totalMs: Math.round(performance.now() - startedAt) });
       if (loading) loading.style.display = 'none';

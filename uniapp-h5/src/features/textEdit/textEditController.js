@@ -107,9 +107,16 @@ export const createTextEditController = ({
           const sourceRun = { ...directRun, text: operation.expectedText };
           const span = getRunSpan(sourceRun, textLayer, viewport);
           if (!span) continue;
+          const sourceRect = span.getBoundingClientRect();
+          const sourceTransform = getComputedStyle(span).transform;
+          const sourceScaleX = sourceTransform && sourceTransform !== 'none'
+            ? Math.abs(Number(sourceTransform.match(/^matrix\(([-\d.]+)/)?.[1]) || 1)
+            : 1;
+          const sourceMinWidth = sourceRect.width / sourceScaleX;
           span.textContent = operation.replacementText;
           span.classList.add('text-run-pending-preview');
           span.dataset.pendingTextEdit = 'true';
+          if (sourceMinWidth > 0) span.style.minWidth = `${Math.max(parseFloat(span.style.minWidth) || 0, sourceMinWidth)}px`;
           copyPendingPreviewStyle(span, span, preview?.element);
           restored += 1;
           continue;
