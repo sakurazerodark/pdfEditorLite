@@ -329,7 +329,7 @@ def test_job_router_preserves_route_identity_and_openapi(client):
 def test_refactor_preserves_complete_openapi_contract(client):
     schema = client.get("/openapi.json").json()
     serialized = json.dumps(schema, sort_keys=True, ensure_ascii=False).encode("utf-8")
-    assert hashlib.sha256(serialized).hexdigest() == "9c6676634a87ebf42d90bb36da659bd7dc5fae03fe4eb33d99f54b00a5ec1308"
+    assert hashlib.sha256(serialized).hexdigest() == "e9b7082bb20c9491c4569fbd8311a586556f167952918fcea0ee5ef0bc5c6bbf"
     assert schema["components"]["schemas"]["DraftListResponse"]["properties"]["drafts"]["items"]["$ref"] == "#/components/schemas/app__main__DraftSummary"
 
 
@@ -385,7 +385,10 @@ def test_openapi_exposes_frontend_contract(client):
     assert {"type": "integer", "minimum": 1} in page_hint["anyOf"]
     assert "baselinePdfX" in schema["components"]["schemas"]["TextRun"]["properties"]
     assert "baselinePdfY" in schema["components"]["schemas"]["TextRun"]["properties"]
+    assert "fontProfile" in schema["components"]["schemas"]["TextRun"]["properties"]
+    assert "fontProfile" in schema["components"]["schemas"]["TextEditOperation"]["properties"]
     assert "textStyle" in schema["components"]["schemas"]["JobResponse"]["properties"]
+    assert "fontProfile" in schema["components"]["schemas"]["JobResponse"]["properties"]
     assert set(schema["components"]["schemas"]["TextEditStyle"]["properties"]) == {"sourceFont", "fontName", "fontSize", "fontSubstituted", "reason"}
     file_response = schema["paths"]["/documents/{document_id}/file"]["get"]["responses"]["200"]
     assert file_response["content"]["application/pdf"]["schema"]["type"] == "string"
@@ -545,6 +548,7 @@ def test_native_text_edit_job_rewrites_simple_text_operator(client):
     layout = client.get(f"/documents/{document_id}/text-layout?mode=chars").json()
     run = layout["pages"][0]["blocks"][0]["lines"][0]["runs"][0]
     assert run["text"] == "Hello"
+    assert run["fontProfile"]["previewFamily"]
     assert "native-content-stream" in run["editModes"]
     assert layout["capabilities"]["nativeContentStream"] is True
 
@@ -571,6 +575,7 @@ def test_native_text_edit_job_rewrites_simple_text_operator(client):
     assert job["status"] == "succeeded", job.get("error") or job
     assert job["engine"] == "pikepdf-qpdf-content-stream"
     assert job["mode"] == "native-content-stream"
+    assert job["fontProfile"]["previewFamily"]
     result_text = client.get(f"/documents/{job['resultDocumentId']}/text").json()
     assert result_text["pages"][0]["spans"][0]["text"] == "Hi"
     source_text = client.get(f"/documents/{document_id}/text").json()

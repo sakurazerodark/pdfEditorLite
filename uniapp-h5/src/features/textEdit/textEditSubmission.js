@@ -50,6 +50,18 @@ export const createTextEditSubmission = ({
       stageStartedAt = completedAt;
     };
     stopNativeTextEditTrace(`finish:${reason}`);
+    const restoreEditingElement = () => {
+      const snapshot = nativeTextEditState.editingSnapshot;
+      if (!snapshot || snapshot.element !== element || !element.isConnected) {
+        nativeTextEditState.editingSnapshot = null;
+        return;
+      }
+      if (snapshot.style === null) element.removeAttribute('style');
+      else element.setAttribute('style', snapshot.style);
+      if (snapshot.title === null) element.removeAttribute('title');
+      else element.setAttribute('title', snapshot.title);
+      nativeTextEditState.editingSnapshot = null;
+    };
     nativeTextEditState.selectedRun = null;
     nativeTextEditState.selectedMode = null;
     nativeTextEditState.editingElement = null;
@@ -69,6 +81,7 @@ export const createTextEditSubmission = ({
     if (!commit || !run) {
       nativeTextEditDebug('finish:cancel', { reason: 'explicit-cancel' });
       element.textContent = originalText;
+      restoreEditingElement();
       removeLineOverlay();
       clearTextRangeIndicators(`finish:cancel:${reason}`);
       return;
@@ -79,6 +92,7 @@ export const createTextEditSubmission = ({
       const noChangeReason = !replacementText.trim() ? 'empty-replacement' : 'unchanged-text';
       nativeTextEditDebug('finish:no-change', { reason: noChangeReason, replacementText, sourceText: run.text });
       element.textContent = originalText;
+      restoreEditingElement();
       removeLineOverlay();
       clearTextRangeIndicators(`finish:${noChangeReason}`);
       if (window.showToast) window.showToast(noChangeReason === 'empty-replacement' ? '替换文字为空，未提交修改。' : '文本没有变化，未提交修改。', 4000);
@@ -87,6 +101,7 @@ export const createTextEditSubmission = ({
     const tab = pdfState.tabs.find(item => item.id === pdfState.activeTabId);
     if (!tab) {
       nativeTextEditDebug('finish:abort', { reason: 'active-tab-missing' });
+      restoreEditingElement();
       removeLineOverlay();
       clearTextRangeIndicators('finish:active-tab-missing');
       return;
@@ -139,6 +154,7 @@ export const createTextEditSubmission = ({
           expectedText: run.text,
           expectedTextHash: run.textHash,
           replacementText,
+          fontProfile: run.fontProfile || undefined,
           mode,
           allowHorizontalExpansion: mode === 'fixed-line'
         }]
@@ -173,19 +189,21 @@ export const createTextEditSubmission = ({
       nativeTextEditDebug('finish:rendered', { documentId: tab.documentId, contentVersion: tab.contentVersion, pageCount: pdfState.numPages });
       if (window.saveHistoryState) window.saveHistoryState('Replace PDF text');
       const fontStyle = completed.textStyle;
+      const fontProfile = completed.fontProfile;
       const warnings = [...(completed.warnings || [])];
       if (fontStyle?.fontSubstituted && !warnings.some(message => message.includes('已替换为默认字体'))) {
         warnings.push(`原字体 ${fontStyle.sourceFont || '未知'} 无法复用，已替换为默认字体 ${fontStyle.fontName}；字号保持 ${fontStyle.fontSize} pt。${fontStyle.reason || ''}`);
       }
       const warning = warnings.join(' ');
       const fontLabel = fontStyle ? `字体：${fontStyle.fontName}，字号：${fontStyle.fontSize} pt。` : '';
-      nativeTextEditDebug('finish:font-selected', { textStyle: fontStyle || null });
+      nativeTextEditDebug('finish:font-selected', { textStyle: fontStyle || null, fontProfile: fontProfile || null });
       const modeLabel = mode === 'native-content-stream' ? '原生内容流编辑' : '单行视觉重绘';
       const elapsedSeconds = ((performance.now() - startedAt) / 1000).toFixed(1);
       if (window.showToast) window.showToast(`文字已替换（耗时 ${elapsedSeconds} 秒）。实际模式：${modeLabel}。${fontLabel}${mode === 'fixed-line' ? '该模式不会原位改写 PDF 内容流。' : ''}${warning}`, 7000);
     } catch (error) {
       nativeTextEditDebug('finish:error', { message: error?.message || String(error), name: error?.name || null, errorCode: error?.code || null });
       element.textContent = originalText;
+      restoreEditingElement();
       removeLineOverlay();
       clearTextRangeIndicators('finish:error');
       console.error('[Text edit] Replacement failed:', error);
@@ -194,6 +212,7 @@ export const createTextEditSubmission = ({
         : error.message || '请重新加载文本后重试';
       if (window.showToast) window.showToast(`文字替换失败：${message}`, 7000);
     } finally {
+      restoreEditingElement();
       nativeTextEditState.pending = false;
       nativeTextEditDebug('finish:done', { runId: run.id, elementConnected: Boolean(element?.isConnected), totalMs: Math.round(performance.now() - startedAt) });
       if (loading) loading.style.display = 'none';

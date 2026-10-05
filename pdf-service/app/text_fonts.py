@@ -35,6 +35,24 @@ SYSTEM_FONTS = {
     "timesnewromanpsitalicmt": "timesi.ttf", "timesnewromanpsbolditalicmt": "timesbi.ttf",
 }
 
+FONT_METRICS_VERSION = "pdf-font-metrics-v1"
+
+_PREVIEW_FAMILIES = {
+    "helv": "Helvetica, Arial, sans-serif",
+    "hebo": "Helvetica, Arial, sans-serif",
+    "heit": "Helvetica, Arial, sans-serif",
+    "hebi": "Helvetica, Arial, sans-serif",
+    "cour": "Courier New, Courier, monospace",
+    "cobo": "Courier New, Courier, monospace",
+    "coit": "Courier New, Courier, monospace",
+    "cobi": "Courier New, Courier, monospace",
+    "tiro": "Times New Roman, Times, serif",
+    "tibo": "Times New Roman, Times, serif",
+    "tiit": "Times New Roman, Times, serif",
+    "tibi": "Times New Roman, Times, serif",
+    "cjk": "sans-serif",
+}
+
 
 def normalized_font_name(name: str) -> str:
     return re.sub(r"[\s_-]", "", re.sub(r"^[A-Z]{6}\+", "", name)).lower()
@@ -47,6 +65,34 @@ def font_family_key(name: str | None) -> str:
             normalized = normalized[:-len(suffix)]
             break
     return normalized
+
+
+def font_profile_for_source(
+    source_name: str | None,
+    *,
+    backend_font: str | None = None,
+    source: str | None = None,
+) -> dict[str, str]:
+    normalized = normalized_font_name(source_name or "")
+    backend = str(backend_font or STANDARD_FONTS.get(normalized) or BUILTIN_FAMILY_FONTS.get(font_family_key(source_name)) or source_name or "unknown")
+    backend_key = normalized_font_name(backend)
+    backend_alias = STANDARD_FONTS.get(backend_key) or BUILTIN_FAMILY_FONTS.get(font_family_key(backend))
+    source_alias = STANDARD_FONTS.get(normalized) or BUILTIN_FAMILY_FONTS.get(font_family_key(source_name))
+    preview_family = _PREVIEW_FAMILIES.get(backend_key) or _PREVIEW_FAMILIES.get(backend_alias or "")
+    if preview_family is None:
+        preview_family = _PREVIEW_FAMILIES.get(normalized) or _PREVIEW_FAMILIES.get(source_alias or "")
+    if preview_family is None:
+        preview_family = f"{source_name}, sans-serif" if source_name else "sans-serif"
+    profile_source = source or ("standard" if backend_alias or source_alias else "source")
+    family_key = font_family_key(source_name) or backend_key or "unknown"
+    profile_id = f"pdf-{profile_source}-{family_key}-{FONT_METRICS_VERSION}"
+    return {
+        "profileId": profile_id,
+        "source": profile_source,
+        "backendFont": backend,
+        "previewFamily": preview_family,
+        "metricsVersion": FONT_METRICS_VERSION,
+    }
 
 
 def unused_font_name(resources: list[tuple]) -> str:
@@ -114,6 +160,21 @@ class ReplacementFont:
     buffer: bytes | None = None
     glyph_bounds: dict[str, fitz.Rect] | None = None
     reuse_xref: int | None = None
+
+    def profile(self) -> dict[str, str]:
+        if self.reuse_xref is not None:
+            source = "embedded"
+        elif self.buffer is not None:
+            source = "system"
+        elif self.substituted:
+            source = "fallback"
+        else:
+            source = "standard"
+        return font_profile_for_source(
+            self.source_name,
+            backend_font=self.options.get("fontname") or self.font.name,
+            source=source,
+        )
 
     def _attach_unicode_map(self, document: fitz.Document, font_xref: int, text: str) -> None:
         entries = [

@@ -12,6 +12,7 @@ from .document_versions import content_version
 from .export_geometry import CJK_FONT_ENV, contains_non_ascii, get_edit_rect, resolve_cjk_font_path
 from .storage import StorageBackend
 from .text_extraction import pdf_rect_from_page_bbox, span_color
+from .text_fonts import font_profile_for_source
 
 
 @dataclass(frozen=True)
@@ -327,6 +328,11 @@ def _line_edit_target(
     first = ordered[0][0]
     colors = {run.get("color") for run, _ in ordered}
     fonts = {run.get("font") for run, _ in ordered}
+    font_profiles = {
+        tuple(sorted((run.get("fontProfile") or {}).items()))
+        for run, _ in ordered
+        if run.get("fontProfile")
+    }
     target = {
         "id": f"line:{line_id}",
         "lineId": line_id,
@@ -336,6 +342,7 @@ def _line_edit_target(
         "textHash": hashlib.sha256(text.encode("utf-8")).hexdigest(),
         "chars": [char for run, _ in ordered for char in (run.get("chars") or [])],
         "font": next(iter(fonts)) if len(fonts) == 1 else None,
+        "fontProfile": dict(next(iter(font_profiles))) if len(font_profiles) == 1 else None,
         "fontSize": max_font_size or None,
         "baselinePdfX": first.get("baselinePdfX"),
         "baselinePdfY": first.get("baselinePdfY"),
@@ -473,6 +480,7 @@ def extract_text_layout(
                         line_source_indexes.append(source_index)
                         run_id = _text_layout_id(source_version, page_num, block_index, line_index, span_index, text)
                         font_name = str(span.get("font") or "")
+                        font_profile = font_profile_for_source(font_name) if font_name else None
                         edit_modes: list[str] = []
                         reason = native_check.get("message")
                         if native_check.get("supported"):
@@ -514,6 +522,7 @@ def extract_text_layout(
                             "textHash": hashlib.sha256(text.encode("utf-8")).hexdigest(),
                             "chars": chars if include_chars else [],
                             "font": font_name or None,
+                            "fontProfile": font_profile,
                             "fontSize": float(span.get("size") or 0) or None,
                             "baselinePdfX": origin.x if origin is not None else None,
                             "baselinePdfY": origin.y if origin is not None else None,

@@ -93,6 +93,14 @@ class TextEditStyle(BaseModel):
     reason: str | None = None
 
 
+class FontProfile(BaseModel):
+    profileId: str
+    source: str
+    backendFont: str
+    previewFamily: str
+    metricsVersion: str
+
+
 class JobResponse(BaseModel):
     model_config = {"extra": "allow"}
 
@@ -114,6 +122,7 @@ class JobResponse(BaseModel):
     text: str | None = None
     resultText: str | None = None
     textStyle: TextEditStyle | None = None
+    fontProfile: FontProfile | None = None
     sourceRevision: int | None = None
     draftRevision: int | None = None
     requestId: str | None = None
@@ -192,6 +201,7 @@ class TextRun(BaseModel):
     textHash: str
     chars: list[TextChar] = Field(default_factory=list)
     font: str | None = None
+    fontProfile: FontProfile | None = None
     fontSize: float | None = None
     baselinePdfX: float | None = None
     baselinePdfY: float | None = None
@@ -247,6 +257,7 @@ class TextEditOperation(BaseModel):
     expectedText: str
     expectedTextHash: str | None = None
     replacementText: str
+    fontProfile: FontProfile | None = None
     mode: str = "fixed-line"
     allowHorizontalExpansion: bool = False
 

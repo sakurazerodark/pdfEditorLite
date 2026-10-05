@@ -22,7 +22,7 @@
 - 文档和草稿尚无用户身份隔离；跨文档搜索、列表和删除当前是全局范围。
 - requestId 幂等目前只在单进程内串行化，多实例需要共享唯一约束或分布式锁。
 - 原文编辑仍不是通用原生编辑；回归语料、商业/低层引擎评估和 native 支持范围扩展按 `text-editing.md` 路线执行。
-- DOM 编辑意图复刻方案尚未实现：目标是使用原始 textLayer span 作为交互宿主，由后端依据稳定 run、PDF 坐标、版本和字体 profile 复刻操作；HTML/CSS 不作为后端输入，批量修改需要 chunked manifest 和一次最终 PDF 写出。
+- DOM 编辑意图复刻方案已部分落地：单 run 使用原始 textLayer span 作为交互宿主，text-layout 和任务结果均返回稳定字体 profile；前端编辑时应用 profile 的 `previewFamily`，提交只回传结构化提示。复合行原位宿主、多操作 chunked manifest 和一次最终 PDF 写出仍未实现。HTML/CSS 不作为后端输入，后端继续依据稳定 run、PDF 坐标和版本复刻操作。
 
 ## 已知独立问题
 

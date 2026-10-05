@@ -15,6 +15,7 @@ from .document_keys import document_key, metadata_key
 from .document_versions import content_version
 from .storage import StorageBackend
 from .text_edit_engine import NativeTextEditRejected
+from .text_fonts import font_profile_for_source
 
 
 _LARGE_PDF_BYTES = 512 * 1024
@@ -239,6 +240,7 @@ def apply_text_edit_job(context: TextEditContext, document_id: str, payload: dic
         "sourceFont": run.get("font"), "fontName": run.get("font") or "original",
         "fontSize": float(run.get("fontSize") or 12), "fontSubstituted": False, "reason": None,
     }
+    font_profile = font_profile_for_source(run.get("font"), source="native")
     if mode == "native-content-stream":
         if operation.get("allowHorizontalExpansion"):
             raise HTTPException(status_code=422, detail={"code": "native_expansion_unsupported", "message": "Horizontal expansion is only supported for visual replacement."})
@@ -280,6 +282,7 @@ def apply_text_edit_job(context: TextEditContext, document_id: str, payload: dic
                 if not font_size > 0:
                     raise HTTPException(status_code=422, detail="The source font size is invalid.")
                 text_style = selected_font.style(font_size)
+                font_profile = selected_font.profile()
                 text_left = page_rect.x0
                 baseline = page_rect.y1 - max(font_size * 0.28, 1)
                 validation_rect = page_rect
@@ -385,6 +388,7 @@ def apply_text_edit_job(context: TextEditContext, document_id: str, payload: dic
         "rejected": [],
         "warnings": warnings,
         "textStyle": text_style,
+        "fontProfile": font_profile,
         "resultDocumentId": result_id,
         "document": result_metadata,
         "readUrl": result_metadata["readUrl"],

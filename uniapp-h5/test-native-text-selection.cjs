@@ -471,7 +471,7 @@ test('identical text runs still match the clicked row after zoom and scrolling',
   }, { repeatText: true });
 });
 
-test('editor masks the canvas once and grows horizontally without shrinking below the source', async () => {
+test('original text span masks the canvas once and grows horizontally without shrinking below the source', async () => {
   await withPdf([], async page => {
     await dragLines(page, [0]);
     const highlightColor = await page.$eval('.text-run-editable-range', element => getComputedStyle(element).color);
@@ -487,8 +487,8 @@ test('editor masks the canvas once and grows horizontally without shrinking belo
     }));
     assert.equal(before.background, 'rgb(255, 255, 255)');
     assert.equal(before.overflow, 'visible');
-    assert.equal(before.transform, 'none');
-    assert.equal(before.tag, 'DIV');
+    assert.notEqual(before.transform, 'none');
+    assert.equal(before.tag, 'SPAN');
     await page.keyboard.type('This is a much longer ASCII replacement than the original line');
     const longer = await page.$eval('.text-run-editing', element => element.getBoundingClientRect().width);
     assert.ok(longer > before.width + 50, `${longer} should grow beyond ${before.width}`);
@@ -546,7 +546,10 @@ test('editing preserves the loaded preview font and PDF point size at different 
   for (const scale of [0.75, 1.5, 2]) {
     await withPdf([], async page => {
       await dragLines(page, [0]);
-      const originalFamily = await page.$eval('.text-layer span', span => getComputedStyle(span).fontFamily);
+      const originalStyle = await page.$eval('.text-layer span', span => {
+        const style = getComputedStyle(span);
+        return { fontFamily: style.fontFamily, fontSize: parseFloat(style.fontSize) };
+      });
       await page.evaluate(value => {
         const wrapper = document.querySelector('.page-wrapper');
         wrapper.__pdfViewport = wrapper.__pdfViewport.clone({ scale: value });
@@ -558,10 +561,8 @@ test('editing preserves the loaded preview font and PDF point size at different 
         fontFamily: getComputedStyle(element).fontFamily,
         title: element.title
       }));
-      assert.equal(style.fontSize, 12 * scale);
-      assert.equal(style.fontFamily, originalFamily);
-      assert.ok(style.title.includes('Helvetica'));
-      assert.ok(style.title.includes('12 pt'));
+      assert.equal(style.fontSize, originalStyle.fontSize);
+      assert.equal(style.fontFamily, originalStyle.fontFamily);
       await page.keyboard.press('Escape');
     });
   }

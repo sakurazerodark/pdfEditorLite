@@ -12,21 +12,35 @@ export const createInlineTextEditor = ({
     const sourceTarget = target;
     const textLayer = target.closest('.text-layer');
     const viewport = target.closest('.page-wrapper')?.__pdfViewport;
-    if (target.dataset.nativeTextLineOverlay !== 'true') {
+    const shouldUseOverlay = target.dataset.nativeTextLineOverlay !== 'true' && (run.spanIds || []).length > 1;
+    if (shouldUseOverlay) {
       target = createNativeLineEditTarget([run], textLayer, viewport);
       if (!target) return;
     }
-    target.textContent = run.text;
-    target.style.minWidth = target.style.width;
-    target.style.width = 'max-content';
-    const originalSpan = sourceTarget.tagName === 'SPAN' ? sourceTarget : getRunSpan(run, textLayer, viewport);
-    const sourceStyle = originalSpan ? getComputedStyle(originalSpan) : null;
-    target.style.fontFamily = sourceStyle?.fontFamily || 'Arial, Helvetica, sans-serif';
-    target.style.fontWeight = sourceStyle?.fontWeight || 'normal';
-    target.style.fontStyle = sourceStyle?.fontStyle || 'normal';
-    if (!Number(run.fontSize) && sourceStyle) target.style.fontSize = sourceStyle.fontSize;
-    target.style.minWidth = `${Math.max(parseFloat(target.style.minWidth) || 0, target.scrollWidth)}px`;
-    target.title = `原字体：${run.font || '未知/混合字体'}；字号：${run.fontSize || '未知'} pt。无法复用时后端会明确提示默认字体替换。`;
+    const isOverlay = target.dataset.nativeTextLineOverlay === 'true';
+    const sourceStyle = sourceTarget.tagName === 'SPAN' ? getComputedStyle(sourceTarget) : null;
+    const previewFamily = run.fontProfile?.previewFamily || sourceStyle?.fontFamily || 'Arial, Helvetica, sans-serif';
+    nativeTextEditState.editingSnapshot = {
+      element: target,
+      style: target.getAttribute('style'),
+      title: target.getAttribute('title')
+    };
+    if (isOverlay) {
+      target.textContent = run.text;
+      target.style.minWidth = target.style.width;
+      target.style.width = 'max-content';
+      const originalSpan = sourceTarget.tagName === 'SPAN' ? sourceTarget : getRunSpan(run, textLayer, viewport);
+      const originalStyle = originalSpan ? getComputedStyle(originalSpan) : null;
+      target.style.fontFamily = run.fontProfile?.previewFamily || originalStyle?.fontFamily || previewFamily;
+      target.style.fontWeight = originalStyle?.fontWeight || 'normal';
+      target.style.fontStyle = originalStyle?.fontStyle || 'normal';
+      if (!Number(run.fontSize) && originalStyle) target.style.fontSize = originalStyle.fontSize;
+      target.style.minWidth = `${Math.max(parseFloat(target.style.minWidth) || 0, target.scrollWidth)}px`;
+      target.title = `原字体：${run.font || '未知/混合字体'}；字号：${run.fontSize || '未知'} pt。无法复用时后端会明确提示默认字体替换。`;
+    } else {
+      target.style.fontFamily = previewFamily;
+      target.style.minWidth = `${Math.max(target.offsetWidth || target.getBoundingClientRect().width, 1)}px`;
+    }
     nativeTextEditDebug('edit:begin', {
       targetTag: target?.tagName || null,
       targetText: target?.textContent || null,

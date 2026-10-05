@@ -31,7 +31,8 @@ export const createTextEditController = ({
     selectionBox: null,
     selectionCandidate: null,
     editingElement: null,
-    originalText: null
+    originalText: null,
+    editingSnapshot: null
   };
 
   const disconnectNativeTextCandidateObserver = (candidate = nativeTextEditState.selectionCandidate) => {
