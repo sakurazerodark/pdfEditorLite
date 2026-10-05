@@ -329,7 +329,7 @@ def test_job_router_preserves_route_identity_and_openapi(client):
 def test_refactor_preserves_complete_openapi_contract(client):
     schema = client.get("/openapi.json").json()
     serialized = json.dumps(schema, sort_keys=True, ensure_ascii=False).encode("utf-8")
-    assert hashlib.sha256(serialized).hexdigest() == "e9b7082bb20c9491c4569fbd8311a586556f167952918fcea0ee5ef0bc5c6bbf"
+    assert hashlib.sha256(serialized).hexdigest() == "a474aaeef4f808653fa67f4807177cb7f5a56bf6c71a30b1b11994cbd97fa93e"
     assert schema["components"]["schemas"]["DraftListResponse"]["properties"]["drafts"]["items"]["$ref"] == "#/components/schemas/app__main__DraftSummary"
 
 
@@ -621,6 +621,59 @@ def test_fixed_line_text_edit_accepts_multiple_spans_from_one_visual_line(client
     assert "Hi" in result_text
     assert "Hello" not in result_text
 
+
+def test_text_edit_batch_writes_one_result_for_multiple_operations(client):
+    with fitz.open() as document:
+        for page_index in range(2):
+            page = document.new_page(width=300, height=200)
+            page.insert_text((36, 60), "Hello", fontsize=12)
+        source_bytes = document.tobytes()
+    uploaded = upload_valid_pdf(client, pdf_bytes=source_bytes)
+    layout = client.get(f"/documents/{uploaded['documentId']}/text-layout").json()
+    runs = [
+        page["blocks"][0]["lines"][0]["runs"][0]
+        for page in layout["pages"]
+    ]
+    response = client.post(
+        f"/documents/{uploaded['documentId']}/text-edits",
+        json={
+            "sourceRevision": uploaded["revision"],
+            "contentVersion": layout["contentVersion"],
+            "layoutVersion": layout["layoutVersion"],
+            "requestId": "batch-two-pages",
+            "operations": [
+                {
+                    "operationId": "batch-op-1",
+                    "spanId": runs[0]["id"],
+                    "pageNum": 1,
+                    "expectedText": runs[0]["text"],
+                    "expectedTextHash": runs[0]["textHash"],
+                    "replacementText": "One",
+                    "mode": "fixed-line",
+                    "allowHorizontalExpansion": True,
+                },
+                {
+                    "operationId": "batch-op-2",
+                    "spanId": runs[1]["id"],
+                    "pageNum": 2,
+                    "expectedText": runs[1]["text"],
+                    "expectedTextHash": runs[1]["textHash"],
+                    "replacementText": "Two",
+                    "mode": "fixed-line",
+                    "allowHorizontalExpansion": True,
+                },
+            ],
+        },
+    )
+    assert response.status_code == 200
+    job = wait_for_job(client, response)
+    assert job["status"] == "succeeded", job.get("error") or job
+    assert job["mode"] == "batched-text-edit"
+    assert len(job["applied"]) == 2
+    result_bytes = client.get(f"/documents/{job['resultDocumentId']}/file").content
+    with fitz.open(stream=result_bytes, filetype="pdf") as result:
+        assert "One" in result[0].get_text()
+        assert "Two" in result[1].get_text()
 
 def test_visual_text_edit_is_blocked_when_artwork_overlaps(client):
     uploaded = upload_valid_pdf(client, pdf_bytes=make_artwork_text_pdf_bytes())

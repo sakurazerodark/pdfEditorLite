@@ -75,6 +75,7 @@ const nativeTextEditController = createTextEditController({
 const {
   beforePageRelease,
   afterPageRelease,
+  flushPendingTextEdits,
   handleNativeTextPointerDown,
   handleNativeTextPointerMove,
   handleNativeTextPointerUp
@@ -234,6 +235,7 @@ const pageRenderController = createPdfRenderController({
   redrawPageOverlays: (...args) => redrawPageOverlays(...args),
   beforePageRelease,
   afterPageRelease,
+  flushPendingTextEdits,
   handleNativeTextPointerDown,
   handleNativeTextPointerMove,
   handleNativeTextPointerUp
@@ -284,6 +286,9 @@ export const {
 } = createExportWorkflowController({
   pdfState,
   getCurrentTab,
+  flushPendingTextEdits,
   exportPdfWithBackend,
   exportPdfOffline: offlineExportController.exportPdfOffline
 });
+
+export { flushPendingTextEdits };

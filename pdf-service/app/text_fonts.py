@@ -236,8 +236,11 @@ def select_replacement_font(
                 font = fitz.Font(fontbuffer=buffer)
                 glyph_bounds = {}
                 if has_visible_glyphs(font, buffer, text, glyph_bounds):
-                    name = unused_font_name(resources)
-                    return ReplacementFont(font, {"fontname": name}, source_name, False, glyph_bounds=glyph_bounds, reuse_xref=resource[0])
+                    encoding = page.parent.xref_get_key(resource[0], "Encoding")
+                    if encoding == ("name", "/Identity-H"):
+                        name = unused_font_name(resources)
+                        return ReplacementFont(font, {"fontname": name}, source_name, False, glyph_bounds=glyph_bounds, reuse_xref=resource[0])
+                    reason = "Embedded font uses an unverified encoding."
                 reason = "原嵌入字体/子集的字符映射或字形覆盖无法验证"
             elif alias and font_type == "Type1":
                 font = fitz.Font(fontname=alias)

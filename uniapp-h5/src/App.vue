@@ -301,6 +301,13 @@ body {
   white-space: pre;
   cursor: text;
 }
+.text-layer .text-run-pending-preview {
+  color: #111 !important;
+  background: #fff;
+  white-space: pre;
+  pointer-events: auto;
+  z-index: 22;
+}
 .text-layer .text-run-editable-range {
   color: transparent !important;
   background: rgba(22, 131, 93, 0.16);

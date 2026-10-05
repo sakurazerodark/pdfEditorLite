@@ -10,6 +10,8 @@ export const createTextEditSubmission = ({
   ensureBackendDocument,
   assertBackendCapability,
   textLayoutCache,
+  pendingTextEdits,
+  queuePendingTextEdit,
   getTextLayoutForTab,
   submitDocumentTextEdits,
   createRequestId,
@@ -19,6 +21,83 @@ export const createTextEditSubmission = ({
   applyDocumentMetadataToSession,
   renderPdfFromBytes
 }) => {
+  const flushPendingTextEdits = async (tab) => {
+    const batch = tab ? pendingTextEdits.get(tab.id) : null;
+    if (!batch || !batch.operations.length) return null;
+    if (nativeTextEditState.pending) return null;
+    nativeTextEditState.pending = true;
+    const sourceDocumentId = tab.documentId;
+    const loading = document.getElementById('loading');
+    if (loading) {
+      loading.innerText = '正在一次性保存文字修改...';
+      loading.style.display = 'block';
+    }
+    try {
+      await assertBackendReady();
+      await ensureBackendDocument(tab);
+      const accepted = await submitDocumentTextEdits(tab.documentId, {
+        sourceRevision: batch.sourceRevision,
+        contentVersion: batch.contentVersion,
+        layoutVersion: batch.layoutVersion,
+        requestId: createRequestId('text-edit-batch'),
+        operations: batch.operations
+      });
+      nativeTextEditDebug('finish:stage', { stage: 'submit-job', durationMs: 0, totalMs: 0 });
+      const completed = accepted?.jobId
+        ? await waitForJob(accepted.jobId, { intervalMs: 50, maxIntervalMs: 500, backoffFactor: 1.5 })
+        : accepted;
+      nativeTextEditDebug('finish:stage', { stage: 'wait-for-job', durationMs: 0, totalMs: 0 });
+      if (!completed?.resultDocumentId) throw new Error(completed?.error || 'The text edit batch did not return a result document.');
+      const resultDocumentId = completed.resultDocumentId;
+      const documentMetadata = completed.document || await getDocument(resultDocumentId);
+      const resultBytes = await fetchPdfBytes(completed.readUrl || documentMetadata.readUrl || completed.downloadUrl);
+      nativeTextEditDebug('finish:stage', { stage: 'download-result', durationMs: 0, totalMs: 0 });
+      tab.bytes = markRaw(resultBytes);
+      applyDocumentMetadataToSession(tab, { ...documentMetadata, documentId: resultDocumentId });
+      textLayoutCache.clear();
+      await renderPdfFromBytes(resultBytes, tab.bytesId);
+      nativeTextEditDebug('finish:stage', { stage: 'render-result', durationMs: 0, totalMs: 0 });
+      nativeTextEditDebug('finish:rendered', { documentId: tab.documentId, contentVersion: tab.contentVersion, pageCount: pdfState.numPages, operationCount: batch.operations.length });
+      const fontStyle = completed.textStyle;
+      const warnings = [...(completed.warnings || [])];
+      if (fontStyle?.fontSubstituted && !warnings.some(message => message.includes('已替换为默认字体'))) {
+        warnings.push(`原字体 ${fontStyle.sourceFont || '未知'} 无法复用，已替换为默认字体 ${fontStyle.fontName}；字号保持 ${fontStyle.fontSize} pt。${fontStyle.reason || ''}`);
+      }
+      const fontLabel = fontStyle ? `字体：${fontStyle.fontName}，字号：${fontStyle.fontSize} pt。` : '';
+      const warning = warnings.join(' ');
+      nativeTextEditDebug('finish:font-selected', { textStyle: fontStyle || null, fontProfile: completed.fontProfile || null });
+      if (window.showToast) window.showToast(`文字已替换（批量 ${batch.operations.length} 项）。${fontLabel}${warning}`, 7000);
+      pendingTextEdits.delete(tab.id);
+      if (window.saveHistoryState) window.saveHistoryState('Replace PDF text batch');
+      nativeTextEditDebug('batch:flushed', {
+        sourceDocumentId,
+        resultDocumentId,
+        operationCount: batch.operations.length,
+        bytesLength: resultBytes.byteLength
+      });
+      return completed;
+    } catch (error) {
+      clearTimeout(batch.flushTimer);
+      for (const preview of batch.previewElements?.values?.() || []) {
+        if (preview.element?.isConnected) preview.element.textContent = preview.originalText;
+      }
+      const message = error?.code === 'replacement_overflow'
+        ? `ASCII 字符也有宽度限制。请缩短文字，不能覆盖邻近内容或越过页边界。${error.message || ''}`
+        : error?.message || '请重新加载文本后重试';
+      if (window.showToast) window.showToast(`文字替换失败：${message}`, 7000);
+      nativeTextEditDebug('finish:error', { message: error?.message || String(error), name: error?.name || null, errorCode: error?.code || error?.errorCode || null });
+      try {
+        await renderPdfFromBytes(tab.bytes, tab.bytesId);
+      } catch (renderError) {
+        nativeTextEditDebug('batch:rollback-render-failed', { message: renderError?.message || String(renderError) });
+      }
+      throw error;
+    } finally {
+      nativeTextEditState.pending = false;
+      if (loading) loading.style.display = 'none';
+    }
+  };
+
   const finishNativeTextInlineEdit = async (element, commit, reason = 'unspecified') => {
     const run = nativeTextEditState.selectedRun;
     const mode = nativeTextEditState.selectedMode;
@@ -106,7 +185,6 @@ export const createTextEditSubmission = ({
       clearTextRangeIndicators('finish:active-tab-missing');
       return;
     }
-    removeLineOverlay();
     clearTextRangeIndicators('finish:submit');
     nativeTextEditDebug('finish:submit', {
       documentId: tab.documentId,
@@ -120,10 +198,7 @@ export const createTextEditSubmission = ({
     });
     nativeTextEditState.pending = true;
     const loading = document.getElementById('loading');
-    if (loading) {
-      loading.innerText = '正在替换 PDF 文本...';
-      loading.style.display = 'block';
-    }
+    let preservePendingPreviewStyle = false;
     try {
       await assertBackendReady();
       reportStage('backend-ready');
@@ -138,70 +213,37 @@ export const createTextEditSubmission = ({
       const cacheKey = `${tab.documentId}:${tab.contentVersion || tab.bytesId || ''}:${run.pageNum}`;
       const layout = textLayoutCache.get(cacheKey) || await getTextLayoutForTab(tab, run.pageNum);
       reportStage('text-layout');
-      if (loading) loading.innerText = '正在提交文字替换任务...';
-      const accepted = await submitDocumentTextEdits(tab.documentId, {
+      const operation = {
+        operationId: createRequestId('text-op'),
+        op: 'replace',
+        spanId: run.id,
+        pageNum: run.pageNum,
+        lineId: run.lineId,
+        spanIds: run.spanIds,
+        expectedText: run.sourceText || run.text,
+        expectedTextHash: run.sourceTextHash || run.textHash,
+        replacementText,
+        fontProfile: run.fontProfile || undefined,
+        mode,
+        allowHorizontalExpansion: mode === 'fixed-line'
+      };
+      queuePendingTextEdit(tab, {
+        previewElement: element,
+        originalText,
         sourceRevision: layout.sourceRevision,
         contentVersion: layout.contentVersion,
         layoutVersion: layout.layoutVersion,
-        requestId: createRequestId('text-edit'),
-        operations: [{
-          operationId: createRequestId('text-op'),
-          op: 'replace',
-          spanId: run.id,
-          pageNum: run.pageNum,
-          lineId: run.lineId,
-          spanIds: run.spanIds,
-          expectedText: run.text,
-          expectedTextHash: run.textHash,
-          replacementText,
-          fontProfile: run.fontProfile || undefined,
-          mode,
-          allowHorizontalExpansion: mode === 'fixed-line'
-        }]
+        operation
       });
-      reportStage('submit-job');
-      nativeTextEditDebug('finish:job-accepted', { jobId: accepted?.jobId || null, response: accepted });
-      if (loading) loading.innerText = '正在等待后端替换文本...';
-      const completed = accepted?.jobId ? await waitForJob(accepted.jobId, { intervalMs: 50, maxIntervalMs: 500, backoffFactor: 1.5 }) : accepted;
-      reportStage('wait-for-job');
-      nativeTextEditDebug('finish:job-completed', { jobId: accepted?.jobId || null, response: completed });
-      if (!completed?.resultDocumentId) {
-        throw new Error(completed?.error || 'The text edit did not return a result document.');
-      }
-      const resultDocumentId = completed.resultDocumentId;
-      if (loading) loading.innerText = '正在读取替换结果...';
-      const documentMetadata = completed.document || await getDocument(resultDocumentId);
-      const resultBytes = await fetchPdfBytes(completed.readUrl || documentMetadata.readUrl || completed.downloadUrl);
-      reportStage('download-result');
-      nativeTextEditDebug('finish:result-loaded', {
-        sourceDocumentId: tab.documentId,
-        resultDocumentId,
-        bytesLength: resultBytes.byteLength,
-        contentVersion: documentMetadata.contentVersion
-      });
-      tab.bytes = markRaw(resultBytes);
-      applyDocumentMetadataToSession(tab, { ...documentMetadata, documentId: resultDocumentId });
-      textLayoutCache.clear();
+      nativeTextEditDebug('finish:queued', { documentId: tab.documentId, operation });
       element.textContent = replacementText;
-      if (loading) loading.innerText = '正在渲染替换后的 PDF...';
-      await renderPdfFromBytes(resultBytes, tab.bytesId);
-      reportStage('render-result');
-      nativeTextEditDebug('finish:rendered', { documentId: tab.documentId, contentVersion: tab.contentVersion, pageCount: pdfState.numPages });
-      if (window.saveHistoryState) window.saveHistoryState('Replace PDF text');
-      const fontStyle = completed.textStyle;
-      const fontProfile = completed.fontProfile;
-      const warnings = [...(completed.warnings || [])];
-      if (fontStyle?.fontSubstituted && !warnings.some(message => message.includes('已替换为默认字体'))) {
-        warnings.push(`原字体 ${fontStyle.sourceFont || '未知'} 无法复用，已替换为默认字体 ${fontStyle.fontName}；字号保持 ${fontStyle.fontSize} pt。${fontStyle.reason || ''}`);
-      }
-      const warning = warnings.join(' ');
-      const fontLabel = fontStyle ? `字体：${fontStyle.fontName}，字号：${fontStyle.fontSize} pt。` : '';
-      nativeTextEditDebug('finish:font-selected', { textStyle: fontStyle || null, fontProfile: fontProfile || null });
-      const modeLabel = mode === 'native-content-stream' ? '原生内容流编辑' : '单行视觉重绘';
+      element.classList.add('text-run-pending-preview');
+      preservePendingPreviewStyle = element.dataset.nativeTextLineOverlay === 'true';
+      if (loading) loading.innerText = '已加入待保存文字修改';
       const elapsedSeconds = ((performance.now() - startedAt) / 1000).toFixed(1);
-      if (window.showToast) window.showToast(`文字已替换（耗时 ${elapsedSeconds} 秒）。实际模式：${modeLabel}。${fontLabel}${mode === 'fixed-line' ? '该模式不会原位改写 PDF 内容流。' : ''}${warning}`, 7000);
+      if (window.showToast) window.showToast(`文字修改已加入待保存队列（${elapsedSeconds} 秒后可继续编辑，导出时一次性写入 PDF）。`, 5000);
     } catch (error) {
-      nativeTextEditDebug('finish:error', { message: error?.message || String(error), name: error?.name || null, errorCode: error?.code || null });
+      nativeTextEditDebug('finish:error', { message: error?.message || String(error), name: error?.name || null, errorCode: error?.code || error?.errorCode || null });
       element.textContent = originalText;
       restoreEditingElement();
       removeLineOverlay();
@@ -212,12 +254,13 @@ export const createTextEditSubmission = ({
         : error.message || '请重新加载文本后重试';
       if (window.showToast) window.showToast(`文字替换失败：${message}`, 7000);
     } finally {
-      restoreEditingElement();
+      if (preservePendingPreviewStyle) nativeTextEditState.editingSnapshot = null;
+      else restoreEditingElement();
       nativeTextEditState.pending = false;
       nativeTextEditDebug('finish:done', { runId: run.id, elementConnected: Boolean(element?.isConnected), totalMs: Math.round(performance.now() - startedAt) });
       if (loading) loading.style.display = 'none';
     }
   };
 
-  return { finishNativeTextInlineEdit };
+  return { finishNativeTextInlineEdit, flushPendingTextEdits };
 };

@@ -1,6 +1,6 @@
 import { isOfflineExperimentMode } from './offlineExportController.js';
 
-export const createExportWorkflowController = ({ pdfState, getCurrentTab, exportPdfWithBackend, exportPdfOffline }) => {
+export const createExportWorkflowController = ({ pdfState, getCurrentTab, flushPendingTextEdits, exportPdfWithBackend, exportPdfOffline }) => {
   const exportPdf = async () => {
     console.log('[Export] Export button clicked');
     
@@ -19,6 +19,7 @@ export const createExportWorkflowController = ({ pdfState, getCurrentTab, export
       // Explicit offline mode bypasses the backend path and uses the local
       // experiment below. Production sessions always take the backend path.
       if (currentTab && !currentTab.offlineExperimentalVersion && !isOfflineExperimentMode()) {
+        await flushPendingTextEdits?.(currentTab);
         await exportPdfWithBackend(currentTab);
         if (window.showToast) window.showToast('后端导出任务已完成');
         return;

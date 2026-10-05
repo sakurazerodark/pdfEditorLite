@@ -26,7 +26,7 @@ GET  /jobs/{id}
 
 GET  /documents/{id}/capabilities
 GET  /documents/{id}/text-layout
-POST /documents/{id}/text-edits
+POST /documents/{id}/text-edits（单批最多 64 个 operation；同一批绑定同一 content/layout version）
 ```
 
 文档上传返回 metadata 和 `readUrl`。文件读取始终可通过 `/documents/{id}/file` 流式获得。草稿 payload 以结构化 edits 为核心，不要求重复提交 PDF bytes。

@@ -20,9 +20,11 @@ export const createTextEditController = ({
   submitDocumentTextEdits,
   waitForJob
 }) => {
+  const MAX_PENDING_TEXT_OPERATIONS = 64;
   // Text layout snapshots are keyed by backend document revision. They stay
   // outside Vue state because they can be large and are only a render cache.
   const textLayoutCache = new Map();
+  const pendingTextEdits = new Map();
   const nativeTextEditState = {
     selectedRun: null,
     selectedMode: null,
@@ -46,16 +48,75 @@ export const createTextEditController = ({
     nativeTextEditState
   });
 
+  const decoratePendingLayout = (layout, tab) => {
+    const batch = pendingTextEdits.get(tab.id);
+    if (!batch?.operations.length) return layout;
+    const operations = new Map(batch.operations.map(operation => [operation.spanId, operation]));
+    const decorateRun = (run) => {
+      const operation = operations.get(run.id);
+      if (!operation) return;
+      run.sourceText = operation.expectedText;
+      run.sourceTextHash = operation.expectedTextHash;
+      run.text = operation.replacementText;
+    };
+    (layout.pages || []).forEach(page => {
+      (page.blocks || []).forEach(block => {
+        (block.lines || []).forEach(line => {
+          (line.runs || []).forEach(decorateRun);
+          if (line.editTarget) decorateRun(line.editTarget);
+        });
+      });
+    });
+    return layout;
+  };
+
   const getTextLayoutForTab = async (tab, pageNum) => {
     const cacheKey = `${tab.documentId}:${tab.contentVersion || tab.bytesId || ''}:${pageNum}`;
     if (!textLayoutCache.has(cacheKey)) {
       const layout = await getDocumentTextLayout(tab.documentId, pageNum, { mode: 'chars' });
       textLayoutCache.set(cacheKey, layout);
     }
-    return textLayoutCache.get(cacheKey);
+    return decoratePendingLayout(textLayoutCache.get(cacheKey), tab);
   };
 
-  const { finishNativeTextInlineEdit } = createTextEditSubmission({
+  let flushPendingTextEdits = null;
+
+  const queuePendingTextEdit = (tab, { previewElement, originalText, sourceRevision, contentVersion, layoutVersion, operation }) => {
+    const batch = pendingTextEdits.get(tab.id) || {
+      sourceRevision,
+      contentVersion,
+      layoutVersion,
+      operations: [],
+      previewElements: new Map()
+    };
+    const existing = batch.operations.find(item => item.spanId === operation.spanId);
+    batch.previewElements.set(operation.spanId, { element: previewElement, originalText });
+    if (existing) {
+      if (operation.replacementText === existing.expectedText) {
+        batch.operations = batch.operations.filter(item => item !== existing);
+      } else {
+        existing.replacementText = operation.replacementText;
+      }
+    } else if (operation.replacementText !== operation.expectedText) {
+      batch.operations.push(operation);
+    }
+    if (!batch.operations.length) {
+      clearTimeout(batch.flushTimer);
+      pendingTextEdits.delete(tab.id);
+      textLayoutCache.clear();
+      return;
+    }
+    pendingTextEdits.set(tab.id, batch);
+    if (batch.operations.length >= MAX_PENDING_TEXT_OPERATIONS) {
+      clearTimeout(batch.flushTimer);
+      queueMicrotask(() => flushPendingTextEdits?.(tab).catch(error => {
+        console.error(`[Text edit] Pending batch flush failed: ${error?.message || error}`);
+        if (window.showToast) window.showToast(`Text batch save failed: ${error?.message || error}`, 7000);
+      }));
+    }
+  };
+
+  const textEditSubmission = createTextEditSubmission({
     pdfState,
     nativeTextEditState,
     nativeTextEditDebug,
@@ -65,6 +126,8 @@ export const createTextEditController = ({
     ensureBackendDocument,
     assertBackendCapability,
     textLayoutCache,
+    pendingTextEdits,
+    queuePendingTextEdit,
     getTextLayoutForTab,
     submitDocumentTextEdits,
     createRequestId,
@@ -74,6 +137,8 @@ export const createTextEditController = ({
     applyDocumentMetadataToSession,
     renderPdfFromBytes
   });
+  const { finishNativeTextInlineEdit } = textEditSubmission;
+  flushPendingTextEdits = textEditSubmission.flushPendingTextEdits;
 
   function legacyNativeTextDoubleClick(event) {
     if (!window.nativeTextEditEnabled || nativeTextEditState.pending || nativeTextEditState.resolving || nativeTextEditState.selectedRun) return;
@@ -556,5 +621,5 @@ export const createTextEditController = ({
     }
   };
 
-  return { beforePageRelease, afterPageRelease, handleNativeTextPointerDown, handleNativeTextPointerMove, handleNativeTextPointerUp, toggleNativeTextEdit };
+  return { beforePageRelease, afterPageRelease, handleNativeTextPointerDown, handleNativeTextPointerMove, handleNativeTextPointerUp, toggleNativeTextEdit, flushPendingTextEdits };
 };

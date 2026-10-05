@@ -4,6 +4,7 @@ import hashlib
 import re
 import tempfile
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -16,25 +17,6 @@ from .document_versions import content_version
 from .storage import StorageBackend
 from .text_edit_engine import NativeTextEditRejected
 from .text_fonts import font_profile_for_source
-
-
-_LARGE_PDF_BYTES = 512 * 1024
-_EMBEDDED_FONT_STREAM_RE = re.compile(r"/FontFile[123]\s+(\d+)\s+0\s+R")
-
-
-def _has_large_embedded_font(document: fitz.Document) -> bool:
-    try:
-        for xref in range(1, document.xref_length()):
-            source = document.xref_object(xref, compressed=False)
-            if "/FontFile" not in source:
-                continue
-            for match in _EMBEDDED_FONT_STREAM_RE.finditer(source):
-                stream = document.xref_stream_raw(int(match.group(1))) or b""
-                if len(stream) > _LARGE_PDF_BYTES:
-                    return True
-    except Exception:
-        return False
-    return False
 
 
 def edited_result_name(source_name: str) -> str:
@@ -115,7 +97,19 @@ def validate_text_expansion(
         reject(f"The expansion area could not be inspected safely: {exc}")
 
 
-def apply_text_edit_job(context: TextEditContext, document_id: str, payload: dict[str, Any], base_url: str) -> dict[str, Any]:
+def apply_text_edit_job(
+    context: TextEditContext,
+    document_id: str,
+    payload: dict[str, Any],
+    base_url: str,
+    *,
+    source_bytes_override: bytes | None = None,
+    metadata_override: dict[str, Any] | None = None,
+    layout_override: dict[str, Any] | None = None,
+    persist_result: bool = True,
+    document_override: fitz.Document | None = None,
+    serialize_result: bool = True,
+) -> dict[str, Any]:
     context.debug(
         "edit-job-start",
         documentId=document_id,
@@ -124,21 +118,21 @@ def apply_text_edit_job(context: TextEditContext, document_id: str, payload: dic
         layoutVersion=payload.get("layoutVersion"),
         operations=payload.get("operations"),
     )
-    metadata = context.load_document_metadata(document_id)
-    source_bytes = context.get_storage().read(document_key(document_id))
+    metadata = metadata_override or context.load_document_metadata(document_id)
+    source_bytes = source_bytes_override if source_bytes_override is not None else context.get_storage().read(document_key(document_id))
     current_version = content_version(source_bytes)
-    if current_version != payload.get("contentVersion"):
+    if source_bytes_override is None and current_version != payload.get("contentVersion"):
         raise HTTPException(status_code=409, detail={"code": "stale_content_version", "message": "The source document changed. Reload the text layout."})
     if payload.get("layoutVersion") != context.text_layout_version:
         raise HTTPException(status_code=409, detail={"code": "stale_text_layout", "message": "The text layout version is stale."})
     operations = payload.get("operations") or []
     if len(operations) != 1:
-        raise HTTPException(status_code=422, detail={"code": "unsupported_operation_count", "message": "One text run can be edited per request."})
+        return apply_text_edit_batch_job(context, document_id, payload, base_url)
     operation = operations[0]
     mode = str(operation.get("mode") or "fixed-line")
     if operation.get("op") != "replace" or mode not in {"fixed-line", "native-content-stream"}:
         raise HTTPException(status_code=422, detail={"code": "unsupported_text_operation", "message": "The requested text replacement mode is not supported."})
-    layout = context.extract_text_layout(
+    layout = layout_override or context.extract_text_layout(
         document_id,
         operation.get("pageNum"),
         include_chars=False,
@@ -256,11 +250,15 @@ def apply_text_edit_job(context: TextEditContext, document_id: str, payload: dic
         expanded = False
         source_path: Path | None = None
         try:
-            with tempfile.NamedTemporaryFile(prefix="pdf-edit-", suffix=".pdf", delete=False) as source_file:
-                source_file.write(source_bytes)
-                source_file.flush()
-                source_path = Path(source_file.name)
-            with fitz.open(str(source_path)) as document:
+            if document_override is None:
+                with tempfile.NamedTemporaryFile(prefix="pdf-edit-", suffix=".pdf", delete=False) as source_file:
+                    source_file.write(source_bytes)
+                    source_file.flush()
+                    source_path = Path(source_file.name)
+                document_context = fitz.open(str(source_path))
+            else:
+                document_context = nullcontext(document_override)
+            with document_context as document:
                 signature_type = getattr(fitz, "PDF_WIDGET_TYPE_SIGNATURE", None)
                 if signature_type is not None:
                     for source_page in document:
@@ -324,17 +322,12 @@ def apply_text_edit_job(context: TextEditContext, document_id: str, payload: dic
                 validation_clip = validation_rect + (-2, -2, 2, 2)
                 if replacement not in page.get_text("text", clip=validation_clip):
                     raise HTTPException(status_code=422, detail={"code": "replacement_font_validation_failed", "message": "Replacement text could not be extracted correctly with the selected font."})
-                if len(source_bytes) > _LARGE_PDF_BYTES and _has_large_embedded_font(document):
+                if serialize_result:
                     result_bytes = document.tobytes(garbage=4, deflate=True)
                     serialization_mode = "full"
                 else:
-                    try:
-                        document.saveIncr()
-                        result_bytes = source_path.read_bytes()
-                        serialization_mode = "incremental"
-                    except Exception:
-                        result_bytes = document.tobytes(garbage=4, deflate=True)
-                        serialization_mode = "full"
+                    result_bytes = source_bytes
+                    serialization_mode = "deferred"
         except HTTPException:
             raise
         except Exception as exc:
@@ -357,6 +350,19 @@ def apply_text_edit_job(context: TextEditContext, document_id: str, payload: dic
             warnings.append(f"原字体 {text_style['sourceFont'] or '混合/未知字体'} 无法复用，已替换为默认字体 {text_style['fontName']}；字号保持 {text_style['fontSize']:g} pt。原因：{text_style['reason']}。")
         if expanded:
             warnings.append("The single line was extended into verified empty space; no text reflow was performed.")
+
+    if not persist_result:
+        return {
+            "engine": engine_name,
+            "mode": result_mode,
+            "applied": [{"operationId": operation.get("operationId"), "spanId": run["id"]}],
+            "rejected": [],
+            "warnings": warnings,
+            "textStyle": text_style,
+            "fontProfile": font_profile,
+            "_resultBytes": result_bytes,
+            "_layout": layout,
+        }
 
     result_id = uuid.uuid4().hex
     stored = context.get_storage().put(document_key(result_id), result_bytes, content_type="application/pdf")
@@ -389,6 +395,96 @@ def apply_text_edit_job(context: TextEditContext, document_id: str, payload: dic
         "warnings": warnings,
         "textStyle": text_style,
         "fontProfile": font_profile,
+        "resultDocumentId": result_id,
+        "document": result_metadata,
+        "readUrl": result_metadata["readUrl"],
+        "downloadUrl": result_metadata["downloadUrl"],
+    }
+
+
+def apply_text_edit_batch_job(context: TextEditContext, document_id: str, payload: dict[str, Any], base_url: str) -> dict[str, Any]:
+    operations = payload.get("operations") or []
+    if not 1 < len(operations) <= 64:
+        raise HTTPException(status_code=422, detail={"code": "unsupported_operation_count", "message": "A text edit batch must contain between 2 and 64 operations."})
+    span_keys = [str(operation.get("spanId") or "") for operation in operations]
+    if len(set(span_keys)) != len(span_keys):
+        raise HTTPException(status_code=422, detail={"code": "duplicate_text_spans", "message": "A text edit batch cannot contain duplicate text spans."})
+    modes = {str(operation.get("mode") or "fixed-line") for operation in operations}
+    if len(modes) > 1:
+        raise HTTPException(status_code=422, detail={"code": "mixed_edit_modes_unsupported", "message": "A text edit batch must use one editing mode."})
+    metadata = context.load_document_metadata(document_id)
+    source_bytes = context.get_storage().read(document_key(document_id))
+    current_version = content_version(source_bytes)
+    if current_version != payload.get("contentVersion"):
+        raise HTTPException(status_code=409, detail={"code": "stale_content_version", "message": "The source document changed. Reload the text layout."})
+    if payload.get("layoutVersion") != context.text_layout_version:
+        raise HTTPException(status_code=409, detail={"code": "stale_text_layout", "message": "The text layout version is stale."})
+    layout = context.extract_text_layout(document_id, None, include_chars=False)
+    applied: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    last_result: dict[str, Any] | None = None
+    if modes == {"fixed-line"}:
+        with fitz.open(stream=source_bytes, filetype="pdf") as document:
+            for operation in operations:
+                single_payload = {**payload, "operations": [operation]}
+                last_result = apply_text_edit_job(
+                    context,
+                    document_id,
+                    single_payload,
+                    base_url,
+                    source_bytes_override=source_bytes,
+                    metadata_override=metadata,
+                    layout_override=layout,
+                    persist_result=False,
+                    document_override=document,
+                    serialize_result=False,
+                )
+                applied.extend(last_result.get("applied") or [])
+                warnings.extend(last_result.get("warnings") or [])
+            current_bytes = document.tobytes(garbage=4, deflate=True)
+    else:
+        current_bytes = source_bytes
+        for operation in operations:
+            single_payload = {**payload, "operations": [operation]}
+            last_result = apply_text_edit_job(
+                context,
+                document_id,
+                single_payload,
+                base_url,
+                source_bytes_override=current_bytes,
+                metadata_override=metadata,
+                layout_override=layout,
+                persist_result=False,
+            )
+            current_bytes = last_result["_resultBytes"]
+            applied.extend(last_result.get("applied") or [])
+            warnings.extend(last_result.get("warnings") or [])
+    assert last_result is not None
+    result_id = uuid.uuid4().hex
+    stored = context.get_storage().put(document_key(result_id), current_bytes, content_type="application/pdf")
+    result_metadata = {
+        "id": result_id,
+        "documentId": result_id,
+        "sourceDocumentId": document_id,
+        "name": edited_result_name(metadata.get("name") or "document.pdf"),
+        "bytesId": result_id,
+        "size": stored.size,
+        "revision": 1,
+        "contentVersion": content_version(current_bytes),
+        "capabilities": context.capabilities(),
+        "createdAt": context.now_iso(),
+        "readUrl": context.document_file_url(base_url, result_id),
+        "downloadUrl": context.document_file_url(base_url, result_id),
+    }
+    context.write_json(metadata_key(result_id), result_metadata)
+    return {
+        "engine": "pymupdf-batched-text-edit",
+        "mode": "batched-text-edit",
+        "applied": applied,
+        "rejected": [],
+        "warnings": list(dict.fromkeys(warnings)),
+        "textStyle": last_result.get("textStyle"),
+        "fontProfile": last_result.get("fontProfile"),
         "resultDocumentId": result_id,
         "document": result_metadata,
         "readUrl": result_metadata["readUrl"],

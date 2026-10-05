@@ -21,7 +21,7 @@ H5 的 textLayer DOM 是用户编辑的交互来源，但不是 PDF 的权威模
 
 DOM 编辑提交的是结构化编辑意图，不提交 HTML、CSS、浏览器 Range 或未经验证的 DOM 几何。最小契约包含 `contentVersion`、`layoutVersion`、稳定 `runId/spanIds`、`expectedTextHash`、`replacementText`、原始 PDF 坐标/基线以及可选的字体 profile 提示。`text-layout` 会为可识别字体返回 `fontProfile.previewFamily`，前端编辑时用它作为浏览器预览或 fallback；提交的 profile 仅用于协商和诊断，后端必须重新从源 PDF 和版本化 text-layout 验证所有权威字段。
 
-“1:1 复刻”表示后端复刻同一个 run 集合、替换文本、原始范围、基线、字号、颜色、扩宽策略和字体 profile，不表示把 DOM 像素或 CSS 排版转换成 PDF。canvas 中的旧字形仍然存在，原位 DOM 编辑必须绑定原选择范围的遮挡/重绘策略；非安全背景、邻近绘制或字体不一致时应拒绝或明确标记为近似预览。
+“1:1 复刻”表示后端复刻同一个 run 集合、替换文本、原始范围、基线、字号、颜色、扩宽策略和字体 profile，不表示把 DOM 像素或 CSS 排版转换成 PDF。单次 Enter 只更新本地预览并进入 pending manifest；批量 flush 时后端一次校验操作集合并发布一个结果文档，导出前必须完成 flush。canvas 中的旧字形仍然存在，原位 DOM 编辑必须绑定原选择范围的遮挡/重绘策略；非安全背景、邻近绘制或字体不一致时应拒绝或明确标记为近似预览。
 
 字体必须通过版本化 profile 协商。profile 至少绑定前端 CSS/WebFont、后端 PDF 字体资源、字体版本和字形覆盖；前端系统同名字体不能直接视为后端可复用字体。后端无法提供同一 profile 时，编辑宿主使用 profile 的 CSS fallback，最终结果以服务端实际字体为准，并通过 `textStyle`、`fontProfile` 和 warnings 返回差异说明。
 
@@ -47,7 +47,7 @@ redaction 后注册字体时，为新编辑资源独立复制 Type 0 字典并�
 - 高亮只显示底色，不重复绘制文字；单 run 编辑入口直接使用原始 text span，复合行仍使用独立实白底 DOM 层，宽度随输入增长且不小于原范围。原始 span 宿主和 overlay 都必须保留等价的旧字形遮挡能力。取消、失败、提交和释放页面时恢复原始 span 和范围指示。
 - `.textLayer` 默认透明度可能导致编辑层重影；原文编辑模式临时将父层透明度设为 1，普通预览保留原值。
 - 输入法组合期间忽略 Enter/Esc 快捷键（`isComposing` 或 `keyCode=229`）；普通 Enter 提交，普通 Esc 取消。日志必须区分无修改/空文本、清理、任务提交、轮询、下载和结果加载。
-- 文字任务使用 150ms 起步、1.5 倍退避、最高 1 秒轮询；结果 PDF 必须重新解析并虚拟渲染，不使用本地伪修改。
+- 文字编辑在 pending 阶段不创建 job、不下载 PDF；Enter 只更新 DOM 并进入 pending manifest，达到 64 个操作上限或导出前才提交有限批次，批次只下载一次结果 PDF。任务轮询使用 150ms 起步、1.5 倍退避、最高 1 秒；结果 PDF 必须重新解析并虚拟渲染，不使用本地伪修改。
 
 诊断默认记录浏览器 `[PDF text edit]` 结构化日志，最近 200 条保存在 `window.__PDF_TEXT_EDIT_LOG__`；设置 `window.__PDF_TEXT_EDIT_DEBUG__ = false` 可关闭。复现时清空日志后检查 `page:event:pointerdown`、`range:edit-rejected`、`edit:detached`、`edit:event:blur`、`edit:dom-change`、`render:release-edit-page` 和 `finish:called`。日志可能含用户文本，分享前必须脱敏。
 

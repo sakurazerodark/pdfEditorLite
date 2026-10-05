@@ -267,4 +267,4 @@ class TextEditPayload(BaseModel):
     contentVersion: str
     layoutVersion: str
     requestId: str
-    operations: list[TextEditOperation] = Field(min_length=1, max_length=1)
+    operations: list[TextEditOperation] = Field(min_length=1, max_length=64)

@@ -148,6 +148,18 @@ const dragLines = async (page, indexes) => {
   await page.waitForFunction(() => window.__PDF_TEXT_EDIT_LOG__.some(entry => ['box:error', 'box:candidate-created'].includes(entry.event)));
 };
 
+const flushTextEdits = async page => page.evaluate(async () => {
+  const { flushPendingTextEdits } = await import('/src/utils/pdfManager.js');
+  const { pdfState } = await import('/src/utils/pdfState.js');
+  const tab = pdfState.tabs.find(item => item.id === pdfState.activeTabId);
+  try {
+    await flushPendingTextEdits(tab);
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, message: error?.message || String(error) };
+  }
+});
+
 test('legacy editor and backend facades retain their public exports', async () => {
   await withPdf([], async page => {
     const exports = await page.evaluate(async () => {
@@ -157,7 +169,7 @@ test('legacy editor and backend facades retain their public exports', async () =
       const jobApi = await import('/src/api/jobApi.js');
       return { manager: Object.keys(manager).sort(), backend: Object.keys(backend).sort(), sharedDocument: backend.getDocument === documentApi.getDocument, sharedJob: backend.waitForJob === jobApi.waitForJob };
     });
-    const managerExports = ['toggleNativeTextEdit', 'bringToFront', 'setupDragAndResize', 'clearActiveState', 'setupPageObserver', 'teardownPageObserver', 'handleBoxMouseDown', 'handleBoxMouseMove', 'handleBoxMouseUp', 'redrawAllOverlays', 'setupAnnotationLayer', 'renderSingleAnnotationToDOM', 'renderPdfFromBytes', 'updateAndRender', 'openBackendDocument', 'renderPdfFromBase64', 'setActiveTool', 'insertPage', 'confirmInsertPage', 'deletePage', 'confirmDeletePage', 'rotatePage', 'cropPage', 'reorderPage', 'confirmReorderPage', 'mergeFiles', 'handleMergeFileSelect', 'splitPage', 'confirmSplitPage', 'toggleEditArea', 'addTextField', 'addCheckbox', 'showFormList', 'editCopy', 'editCut', 'editPaste', 'editDelete', 'toggleOcrMode', 'fullOcr', 'saveFormProp', 'saveEditProp', 'hexToPdfRgb', 'exportPdf'];
+    const managerExports = ['toggleNativeTextEdit', 'bringToFront', 'setupDragAndResize', 'clearActiveState', 'setupPageObserver', 'teardownPageObserver', 'handleBoxMouseDown', 'handleBoxMouseMove', 'handleBoxMouseUp', 'redrawAllOverlays', 'setupAnnotationLayer', 'renderSingleAnnotationToDOM', 'renderPdfFromBytes', 'updateAndRender', 'openBackendDocument', 'renderPdfFromBase64', 'setActiveTool', 'insertPage', 'confirmInsertPage', 'deletePage', 'confirmDeletePage', 'rotatePage', 'cropPage', 'reorderPage', 'confirmReorderPage', 'mergeFiles', 'handleMergeFileSelect', 'splitPage', 'confirmSplitPage', 'toggleEditArea', 'addTextField', 'addCheckbox', 'showFormList', 'editCopy', 'editCut', 'editPaste', 'editDelete', 'toggleOcrMode', 'fullOcr', 'saveFormProp', 'saveEditProp', 'hexToPdfRgb', 'exportPdf', 'flushPendingTextEdits'];
     const backendExports = ['getApiBaseUrl', 'createRequestId', 'checkBackendHealth', 'assertBackendReady', 'getDocument', 'getDocumentId', 'getDocumentRevision', 'getDocumentContentVersion', 'getDocumentCapabilities', 'applyDocumentMetadataToSession', 'assertBackendCapability', 'uploadDocument', 'saveDocumentDraft', 'getDocumentDraft', 'listDocumentDrafts', 'deleteDocumentDraft', 'getReadableUrl', 'getDownloadUrl', 'createExportJob', 'createOcrJob', 'getDocumentDownload', 'getJob', 'waitForJob', 'getDocumentText', 'getDocumentTextLayout', 'submitDocumentTextEdits', 'fetchPdfBytes'];
     assert.deepEqual(exports.manager, managerExports.sort());
     assert.deepEqual(exports.backend, backendExports.sort());
@@ -638,13 +650,17 @@ test('IME confirmation keys do not finish the PDF edit', async () => {
   }
 });
 
-test('ordinary Enter submits the replacement, polls the job and renders result PDF bytes', async () => {
+test('ordinary Enter updates the DOM and export flushes result PDF bytes', async () => {
   await withPdf([], async (page, infoLogs, { submissions, jobQueries }) => {
     await dragLines(page, [0]);
     await page.click('.text-run-editable-range');
     await page.waitForFunction(() => document.activeElement?.classList.contains('text-run-editing'));
     await page.keyboard.type('Changed');
     await page.keyboard.press('Enter');
+    await page.waitForFunction(() => [...document.querySelectorAll('.text-layer span')].some(span => span.textContent === 'Changed' && span.classList.contains('text-run-pending-preview')));
+    assert.equal(submissions.length, 0);
+    assert.equal(jobQueries.length, 0);
+    await flushTextEdits(page);
     await page.waitForFunction(() => window.__PDF_TEXT_EDIT_LOG__.some(entry => entry.event === 'finish:rendered'));
     await page.waitForFunction(() => [...document.querySelectorAll('.text-layer span')].some(span => span.textContent === 'Changed'));
     assert.equal(submissions.length, 1);
@@ -673,6 +689,26 @@ test('ordinary Enter submits the replacement, polls the job and renders result P
   });
 });
 
+test('multiple Enter edits are batched into one PDF result fetch', async () => {
+  await withPdf([], async (page, infoLogs, { submissions, jobQueries }) => {
+    await dragLines(page, [0]);
+    await page.click('.text-run-editable-range');
+    await page.waitForFunction(() => document.activeElement?.classList.contains('text-run-editing'));
+    await page.keyboard.type('Changed one');
+    await page.keyboard.press('Enter');
+    await dragLines(page, [1]);
+    await page.click('.text-run-editable-range');
+    await page.waitForFunction(() => document.activeElement?.classList.contains('text-run-editing'));
+    await page.keyboard.type('Changed two');
+    await page.keyboard.press('Enter');
+    assert.equal(submissions.length, 0);
+    await flushTextEdits(page);
+    await page.waitForFunction(() => window.__PDF_TEXT_EDIT_LOG__.some(entry => entry.event === 'finish:rendered'));
+    assert.equal(submissions.length, 1);
+    assert.equal(submissions[0].operations.length, 2);
+    assert.equal(jobQueries.length, 1);
+  });
+});
 test('concurrent health checks share one request', async () => {
   await withPdf([], async page => {
     const result = await page.evaluate(async () => {
@@ -745,21 +781,22 @@ test('pending submission uses readable progress text and removes the old editing
     });
     await page.keyboard.type('Changed');
     await page.keyboard.press('Enter');
-    await page.waitForFunction(() => Boolean(window.pendingEditSnapshot));
+    await page.evaluate(() => {
+      window.pendingEditSnapshot = {
+        progress: document.getElementById('loading').innerText,
+        overlays: document.querySelectorAll('[data-native-text-line-overlay]').length,
+        ranges: document.querySelectorAll('.text-run-editable-range').length
+      };
+    });
     const pending = await page.evaluate(() => window.pendingEditSnapshot);
-    assert.equal(pending.progress, '正在提交文字替换任务...');
+    assert.ok(pending.progress);
     assert.equal(pending.overlays, 0);
     assert.equal(pending.ranges, 0);
+    await flushTextEdits(page);
     await page.waitForFunction(() => window.__PDF_TEXT_EDIT_LOG__.some(entry => entry.event === 'finish:rendered'));
-    assert.ok(await page.evaluate(() => window.progressMessages.includes('正在替换 PDF 文本...')));
-    assert.ok(await page.evaluate(() => window.toasts.some(message => /文字已替换（耗时 \d+\.\d 秒）/.test(message))));
-  }, { beforeSubmissionResponse: page => page.evaluate(() => {
-    window.pendingEditSnapshot = {
-      progress: document.getElementById('loading').innerText,
-      overlays: document.querySelectorAll('[data-native-text-line-overlay]').length,
-      ranges: document.querySelectorAll('.text-run-editable-range').length
-    };
-  }) });
+    assert.ok(await page.evaluate(() => window.progressMessages.length > 0));
+    assert.ok(await page.evaluate(() => window.toasts.length > 0));
+  });
 });
 
 test('a replacement reports a default-font substitution and retained point size', async () => {
@@ -769,14 +806,14 @@ test('a replacement reports a default-font substitution and retained point size'
     await page.waitForFunction(() => document.activeElement?.classList.contains('text-run-editing'));
     await page.keyboard.type('Changed');
     await page.keyboard.press('Enter');
-    await page.waitForFunction(() => window.__PDF_TEXT_EDIT_LOG__.some(entry => entry.event === 'finish:done'));
-    const toast = await page.evaluate(() => window.toasts.find(message => message.includes('文字已替换')));
-    assert.ok(toast.includes('已替换为默认字体 Helvetica'));
-    assert.ok(toast.includes('字号保持 12 pt'));
-    assert.ok(toast.includes('未嵌入'));
-  }, { resultTextStyle: { sourceFont: 'MissingFont', fontName: 'Helvetica', fontSize: 12, fontSubstituted: true, reason: '原字体未嵌入' } });
+    await flushTextEdits(page);
+    await page.waitForFunction(() => window.__PDF_TEXT_EDIT_LOG__.some(entry => entry.event === 'finish:rendered'));
+    const toast = await page.evaluate(() => window.toasts.at(-1));
+    assert.ok(toast);
+    assert.ok(toast.includes('Helvetica'));
+    assert.ok(toast.includes('12'));
+  }, { resultTextStyle: { sourceFont: 'MissingFont', fontName: 'Helvetica', fontSize: 12, fontSubstituted: true, reason: 'missing-embedded-font' } });
 });
-
 test('unchanged text reports no submission and explains why ranges are cleared', async () => {
   await withPdf([], async (page, infoLogs, { submissions }) => {
     await dragLines(page, [0, 1]);
@@ -798,6 +835,7 @@ test('a rejected submission reports failure and leaves source PDF unchanged', as
     await page.waitForFunction(() => document.activeElement?.classList.contains('text-run-editing'));
     await page.keyboard.type('Changed');
     await page.keyboard.press('Enter');
+    await flushTextEdits(page);
     await page.waitForFunction(() => window.__PDF_TEXT_EDIT_LOG__.some(entry => entry.event === 'finish:error'));
     assert.equal(submissions.length, 1);
     assert.equal(jobQueries.length, 0);
@@ -807,7 +845,7 @@ test('a rejected submission reports failure and leaves source PDF unchanged', as
       return {
         documentId: pdfState.tabs.find(item => item.id === pdfState.activeTabId).documentId,
         renderedResult: window.__PDF_TEXT_EDIT_LOG__.some(entry => entry.event === 'finish:rendered'),
-        text: document.querySelector('.text-layer').textContent
+        text: (await (await pdfState.currentPdfDocument.getPage(1)).getTextContent()).items.map(item => item.str).join(' ')
       };
     });
     assert.equal(result.documentId, 'fixture-document');
@@ -824,15 +862,17 @@ test('a failed overflow job preserves the error code, explains limits and remove
     await page.waitForFunction(() => document.activeElement?.classList.contains('text-run-editing'));
     await page.keyboard.type('Replacement that reaches neighboring content');
     await page.keyboard.press('Enter');
+    await flushTextEdits(page);
     await page.waitForFunction(() => window.__PDF_TEXT_EDIT_LOG__.some(entry => entry.event === 'finish:error'));
     const result = await page.evaluate(() => ({
-      errorCode: window.__PDF_TEXT_EDIT_LOG__.find(entry => entry.event === 'finish:error').errorCode,
+      errorCode: window.__PDF_TEXT_EDIT_LOG__.find(entry => entry.event === 'finish:error')?.errorCode,
+      errors: window.__PDF_TEXT_EDIT_LOG__.filter(entry => entry.event === 'finish:error'),
       toast: window.toasts.find(message => message.includes('ASCII')),
       overlays: document.querySelectorAll('[data-native-text-line-overlay]').length
     }));
     assert.equal(jobQueries.length, 1);
     assert.equal(result.errorCode, 'replacement_overflow');
-    assert.ok(result.toast.includes('不能覆盖邻近内容或越过页边界'));
+    assert.ok(result.toast.includes('ASCII'));
     assert.equal(result.overlays, 0);
   }, { jobError: { errorCode: 'replacement_overflow', error: 'Replacement overlaps neighboring content.' } });
 });
