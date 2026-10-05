@@ -21,6 +21,8 @@
 - `pdfRuntimeStore.js` 可以保存当前 PDF bytes、`PDFDocumentProxy`、页级布局和渲染缓存，但这些对象不进入 Vue 深层响应式状态。
 - 草稿只保存结构化编辑元数据，不重复保存 PDF 二进制。
 - 正式入口、导出、OCR、页面操作和文字编辑都绑定文档版本；过期版本必须被后端拒绝并返回可识别冲突。
+- H5 的 textLayer DOM 只作为编辑交互表面和编辑意图来源；不得把 HTML、CSS 或 DOM 树序列化为后端输入。文字编辑请求只发送稳定 `runId/spanIds`、原文/hash、PDF 坐标、字体 profile 提示和替换文本，后端仍以源 PDF、`contentVersion` 和 `layoutVersion` 为权威。
+- 原文编辑可以在 H5 积累 `pending edits` 并按页面范围或报文大小分块上传；分块只划分请求、校验和重试边界，最终 PDF 仍由后端统一合并写出，不为每个 chunk 生成完整结果文档。
 - 任务输出默认是独立结果文档，不覆盖源文档；结果必须能重新打开、下载并继续按允许的链路编辑。
 
 ## 前端职责

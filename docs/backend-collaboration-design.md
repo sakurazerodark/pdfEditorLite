@@ -353,6 +353,39 @@ Every drawing is still checked against the proof. An uploaded identical PDF or
 an unproved result with missing/ambiguous history keeps its stroke blockers.
 No source or previously confirmed PDF bytes are changed.
 
+### DOM-derived edit intent
+
+The H5 text layer is the interaction surface and the source of the user's
+edit intent, not a replacement PDF model. H5 must not serialize HTML, CSS,
+browser ranges, or arbitrary DOM geometry. It sends structured intent bound to
+the immutable source snapshot: stable `runId`/`spanIds`, expected text/hash,
+replacement text, PDF-space source geometry and baseline, and an optional
+versioned font-profile hint. The backend revalidates the run IDs, text, source
+revision, content version, layout version, geometry and font capability against
+the source PDF before applying the edit.
+
+The planned H5 editor uses the original pdf.js text span as the in-place edit
+host. For a composite line, the first selected source span may temporarily
+host the merged text while the other selected spans are hidden and restorable;
+this is not a floating editor overlay. The canvas still contains the original
+glyphs, so the host must be paired with a source-range mask/repaint strategy.
+This strategy remains subject to the existing background, artwork, overflow
+and font safety checks.
+
+One-to-one replication means that the backend applies the same selected runs,
+replacement text, source range, baseline, point size, color, expansion policy
+and font profile. It does not mean converting browser pixels into PDF. A
+browser fallback font is exact only when its versioned font profile maps to the
+same backend PDF resource and glyph metrics; otherwise the preview is marked
+approximate or the edit is rejected.
+
+Large edit sessions use a chunked manifest. Chunks are bounded by operation
+count, page range or UTF-8 request size and can be retried idempotently against
+one source content version. They are validation and transport units, not
+independent final PDFs. After all chunks are accepted, one backend writer
+applies the manifest and publishes one result document, preserving the source
+document and the existing result/version contract.
+
 The H5 preview uses one opaque white editable overlay aligned through the
 current page viewport, not a transformed PDF text-layer span. Highlighted
 source spans remain transparent to avoid duplicating canvas glyphs. The
