@@ -1,6 +1,6 @@
 <template>
   <transition name="fade-slide-up">
-    <div class="bottom-area" id="bottom-area" v-show="pdfState.tabs.length > 0">
+    <div class="bottom-area" id="bottom-area" :class="{ collapsed: isCollapsed }" v-show="pdfState.tabs.length > 0">
       
       <div class="panels-wrapper">
         <!-- Annotate Panel -->
@@ -68,6 +68,13 @@
       <button class="nav-item" :class="{ active: activePanel === 'form' }" @click="switchMenu('form')">表单</button>
       <button class="nav-item" :class="{ active: activePanel === 'edit' }" @click="switchMenu('edit')">编辑</button>
       <button class="nav-item" :class="{ active: activePanel === 'ocr' }" @click="switchMenu('ocr')">OCR</button>
+      <button
+        class="panel-toggle"
+        type="button"
+        :aria-expanded="String(!isCollapsed)"
+        :aria-label="isCollapsed ? '展开工具' : '收起工具'"
+        @click="toggleCollapsed"
+      >{{ isCollapsed ? '⌃' : '⌄' }}</button>
     </div>
   </div>
   </transition>
@@ -87,6 +94,11 @@ const panels = ['annotate', 'pages', 'form', 'edit', 'ocr'];
 const activePanel = ref('annotate');
 const previousPanelIndex = ref(0);
 const nativeTextEditEnabled = ref(false);
+const isCollapsed = ref(typeof window !== 'undefined' && window.matchMedia('(max-width: 480px)').matches);
+
+const toggleCollapsed = () => {
+  isCollapsed.value = !isCollapsed.value;
+};
 
 const onToggleNativeTextEdit = (event) => {
   toggleNativeTextEdit(event);
@@ -96,6 +108,7 @@ const onToggleNativeTextEdit = (event) => {
 const switchMenu = (panelName) => {
   previousPanelIndex.value = panels.indexOf(activePanel.value);
   activePanel.value = panelName;
+  isCollapsed.value = false;
   
   // Clean up states when switching away from certain menus
   if (panelName !== 'annotate') {
@@ -157,6 +170,12 @@ const getDirection = (panelName) => {
   z-index: 100;
   pointer-events: none;
 }
+.bottom-area.collapsed {
+  gap: 0;
+}
+.bottom-area.collapsed .panels-wrapper {
+  display: none;
+}
 .panels-wrapper {
   display: grid;
   width: 100%;
@@ -194,6 +213,9 @@ const getDirection = (panelName) => {
   border-radius: 24px;
   pointer-events: auto;
   position: relative;
+}
+.panel-toggle {
+  display: none;
 }
 .nav-slider {
   position: absolute;
@@ -237,19 +259,28 @@ const getDirection = (panelName) => {
 
 /* Mobile Responsiveness */
 @media (max-width: 480px) {
+  .bottom-area {
+    bottom: max(10px, env(safe-area-inset-bottom));
+    width: calc(100% - 20px);
+    max-width: none;
+    gap: 6px;
+  }
   .tool-panel {
-    padding: 12px;
-    gap: 8px;
+    padding: 8px;
+    gap: 6px;
+    border-radius: 16px;
   }
   .tool-panel button {
-    padding: 6px 10px;
-    font-size: 11px;
+    min-width: 42px;
+    padding: 6px 8px;
+    font-size: 0;
+    gap: 0;
   }
   .tool-panel button .icon {
-    font-size: 20px;
+    font-size: 19px;
   }
   .text-edit-capability {
-    font-size: 11px;
+    display: none;
   }
   .annot-options {
     gap: 12px;
@@ -270,16 +301,47 @@ const getDirection = (panelName) => {
     width: 80px;
   }
   .nav-bar {
-    padding: 6px;
+    padding: 5px 38px 5px 5px;
+    min-height: 34px;
+    border-radius: 18px;
   }
   .nav-slider {
-    top: 6px;
-    bottom: 6px;
-    left: 6px;
+    top: 5px;
+    bottom: 5px;
+    left: 5px;
+    width: calc((100% - 48px) / 5);
   }
   .nav-item {
-    font-size: 12px;
-    padding: 8px 0;
+    font-size: 0;
+    padding: 7px 0;
+    line-height: 18px;
+  }
+  .nav-item::before {
+    font-size: 17px;
+    font-weight: 500;
+  }
+  .nav-item:nth-of-type(1)::before { content: '✎'; }
+  .nav-item:nth-of-type(2)::before { content: '▤'; }
+  .nav-item:nth-of-type(3)::before { content: '☑'; }
+  .nav-item:nth-of-type(4)::before { content: 'T'; }
+  .nav-item:nth-of-type(5)::before { content: '◎'; }
+  .panel-toggle {
+    display: flex;
+    position: absolute;
+    top: 5px;
+    right: 5px;
+    width: 32px;
+    height: 32px;
+    align-items: center;
+    justify-content: center;
+    border: 0;
+    border-radius: 50%;
+    background: rgba(0, 0, 0, 0.06);
+    color: #1d1d1f;
+    font-size: 18px;
+    line-height: 1;
+    cursor: pointer;
+    z-index: 3;
   }
 }
 </style>

@@ -227,6 +227,9 @@ onBeforeUnmount(() => {
 .zoom-controls button:active { background: rgba(0,0,0,0.08); }
 #zoom-val { font-size: 13px; font-weight: 600; writing-mode: vertical-rl; transform: rotate(180deg); color: #86868b; }
 #pdf-scroll-container { flex: 1; overflow: auto; position: relative; background: #f5f5f7; display: block; padding-top: 70px; padding-bottom: 160px; height: 100vh; }
+@media (max-width: 480px) {
+  #pdf-scroll-container { padding-top: 108px; padding-bottom: 140px; }
+}
 #pdf-container { display: flex; flex-direction: column; align-items: center; padding: 20px; margin: 0 auto; min-height: min-content; }
 .glass { background: rgba(255, 255, 255, 0.75); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); border: 1px solid rgba(255, 255, 255, 0.3); box-shadow: 0 8px 32px rgba(0, 0, 0, 0.12); }
 

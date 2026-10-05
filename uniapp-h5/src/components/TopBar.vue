@@ -252,13 +252,20 @@ const closeTab = async (id) => {
 /* Mobile Responsiveness */
 @media (max-width: 480px) {
   .top-bar {
-    padding: 8px;
-    gap: 4px;
+    display: grid;
+    grid-template-columns: 1fr;
+    padding: 6px 8px 7px;
+    gap: 6px;
+    border-bottom-left-radius: 16px;
+    border-bottom-right-radius: 16px;
   }
   .header-right {
+    width: 100%;
+    justify-content: flex-end;
     gap: 4px;
   }
   .tabs-container {
+    width: 100%;
     gap: 4px;
     padding: 0;
   }
@@ -277,7 +284,7 @@ const closeTab = async (id) => {
     padding: 4px 8px;
   }
   .page-indicator {
-    display: none; /* Hide page indicator on small screens to save space */
+    display: none;
   }
   .icon-btn {
     width: 28px;
@@ -298,7 +305,7 @@ const closeTab = async (id) => {
   }
   #history-controls {
     gap: 2px !important;
-    margin-right: 2px !important;
+    margin-right: auto !important;
   }
 }
 </style>
