@@ -2,7 +2,7 @@
   <transition name="fade-slide-up">
     <div class="bottom-area" id="bottom-area" :class="{ collapsed: isCollapsed }" v-show="pdfState.tabs.length > 0">
       
-      <div class="panels-wrapper">
+      <div class="panels-wrapper" ref="panelsWrapper">
         <!-- Annotate Panel -->
         <div id="panel-annotate" class="tool-panel glass" :class="{ active: activePanel === 'annotate', 'slide-left': getDirection('annotate') === 'left', 'slide-right': getDirection('annotate') === 'right' }" style="flex-direction: column; pointer-events: auto;">
           <div style="display: flex; gap: 12px; justify-content: center; width: 100%;">
@@ -57,6 +57,8 @@
           <button id="ocr-mode-btn" @click="toggleOcrMode"><span class="icon">🎯</span>局部 OCR</button>
           <button id="full-ocr-btn" @click="fullOcr"><span class="icon">📄</span>全文 OCR</button>
         </div>
+      <button class="panel-scroll panel-scroll-left" type="button" aria-label="向左查看更多工具" @click.stop="scrollToolPanel(-1)">‹</button>
+      <button class="panel-scroll panel-scroll-right" type="button" aria-label="向右查看更多工具" @click.stop="scrollToolPanel(1)">›</button>
       </div>
 
       <!-- Nav Bar -->
@@ -93,10 +95,16 @@ const panels = ['annotate', 'pages', 'form', 'edit', 'ocr'];
 const activePanel = ref('annotate');
 const previousPanelIndex = ref(0);
 const nativeTextEditEnabled = ref(false);
+const panelsWrapper = ref(null);
 const isCollapsed = ref(typeof window !== 'undefined' && window.matchMedia('(max-width: 480px)').matches);
 
 const toggleCollapsed = () => {
   isCollapsed.value = !isCollapsed.value;
+};
+
+const scrollToolPanel = (direction) => {
+  const activePanel = panelsWrapper.value?.querySelector('.tool-panel.active');
+  activePanel?.scrollBy({ left: direction * 180, behavior: 'smooth' });
 };
 
 const onToggleNativeTextEdit = (event) => {
@@ -175,22 +183,57 @@ const getDirection = (panelName) => {
 .bottom-area.collapsed .panels-wrapper {
   display: none;
 }
+.bottom-area.collapsed .panel-scroll {
+  display: none;
+}
 .panels-wrapper {
-  display: grid;
+  position: relative;
+  display: block;
   width: 100%;
+  min-width: 0;
 }
 .tool-panel {
-  grid-area: 1 / 1;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 12px;
-  padding: 16px;
+  display: none;
+  width: 100%;
+  box-sizing: border-box;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 8px;
+  padding: 10px 44px;
   border-radius: 20px;
-  justify-content: center;
+  justify-content: flex-start;
   pointer-events: none;
   opacity: 0;
   visibility: hidden;
-  transition: opacity 1s cubic-bezier(0.25, 0.8, 0.25, 1), transform 1s cubic-bezier(0.25, 0.8, 0.25, 1), visibility 1s;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+  transition: opacity 0.2s ease, transform 0.2s ease, visibility 0.2s;
+}
+.panel-scroll {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  display: flex;
+  width: 28px;
+  height: 44px;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.9);
+  color: #1d1d1f;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.12);
+  font-size: 26px;
+  line-height: 1;
+  cursor: pointer;
+  z-index: 20;
+}
+.panel-scroll-left {
+  left: 4px;
+}
+.panel-scroll-right {
+  right: 4px;
 }
 .tool-panel.slide-left {
   transform: translateX(-40px);
@@ -198,7 +241,8 @@ const getDirection = (panelName) => {
 .tool-panel.slide-right {
   transform: translateX(40px);
 }
-.tool-panel.active { 
+.tool-panel.active {
+  display: flex;
   opacity: 1;
   visibility: visible;
   pointer-events: auto;
@@ -208,20 +252,35 @@ const getDirection = (panelName) => {
 .nav-bar {
   display: flex;
   justify-content: space-between;
-  padding: 8px;
+  padding: 8px 44px 8px 8px;
   border-radius: 24px;
   pointer-events: auto;
   position: relative;
 }
 .panel-toggle {
-  display: none;
+  display: flex;
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 32px;
+  height: 32px;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.06);
+  color: #1d1d1f;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  z-index: 3;
 }
 .nav-slider {
   position: absolute;
   top: 8px;
   bottom: 8px;
   left: 8px;
-  width: calc((100% - 16px) / 5);
+  width: calc((100% - 52px) / 5);
   background: white;
   border-radius: 18px;
   box-shadow: 0 2px 12px rgba(0,0,0,0.08);
@@ -233,9 +292,25 @@ const getDirection = (panelName) => {
 }
 .nav-item.active { color: #007aff; }
 .glass { background: rgba(255, 255, 255, 0.75); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); border: 1px solid rgba(255, 255, 255, 0.3); box-shadow: 0 8px 32px rgba(0, 0, 0, 0.12); }
-.tool-panel button { background: transparent; border: none; color: #1d1d1f; display: flex; flex-direction: column; align-items: center; gap: 6px; font-size: 12px; font-weight: 500; cursor: pointer; padding: 8px 12px; border-radius: 12px; transition: all 0.2s; pointer-events: auto; }
+.tool-panel button { flex: 0 0 auto; background: transparent; border: none; color: #1d1d1f; display: flex; flex-direction: column; align-items: center; gap: 6px; font-size: 12px; font-weight: 500; cursor: pointer; padding: 8px 12px; border-radius: 12px; transition: all 0.2s; pointer-events: auto; }
 .tool-panel button.active { background: rgba(0, 122, 255, 0.1); color: #007aff; }
 .tool-panel button .icon { font-size: 22px; }
+#panel-annotate {
+  flex-direction: row !important;
+}
+#panel-annotate > div:first-child {
+  width: auto !important;
+  flex: 0 0 auto;
+}
+#panel-annotate .annot-options.active {
+  width: auto;
+  margin-top: 0;
+  padding-top: 0;
+  padding-left: 12px;
+  border-top: 0;
+  border-left: 1px solid rgba(0, 0, 0, 0.05);
+  flex-wrap: nowrap;
+}
 
 .annot-options { display: none; width: 100%; justify-content: center; gap: 16px; margin-top: 12px; padding-top: 12px; border-top: 1px solid rgba(0,0,0,0.05); position: relative; z-index: 100; pointer-events: auto; flex-wrap: wrap; }
 .annot-options.active { display: flex; }
@@ -257,15 +332,15 @@ const getDirection = (panelName) => {
     gap: 6px;
   }
   .tool-panel {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(64px, 1fr));
-    align-items: stretch;
+    display: flex;
+    align-items: center;
+    flex-wrap: nowrap;
     gap: 6px;
     padding: 8px 10px;
     border-radius: 16px;
   }
   .tool-panel button {
-    min-width: 0;
+    min-width: 64px;
     min-height: 52px;
     padding: 5px 3px;
     gap: 3px;
@@ -280,10 +355,10 @@ const getDirection = (panelName) => {
   }
   #panel-annotate > div:first-child {
     gap: 6px !important;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
   }
   #panel-annotate > div:first-child button {
-    flex: 1 1 64px;
+    flex: 0 0 64px;
     min-width: 64px;
   }
   .annot-options {
@@ -322,6 +397,9 @@ const getDirection = (panelName) => {
     line-height: 18px;
   }
   .nav-item::before {
+    display: none;
+  }
+  .panel-scroll {
     display: none;
   }
   .panel-toggle {
