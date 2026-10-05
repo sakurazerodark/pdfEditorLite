@@ -234,6 +234,14 @@ export const createTextEditSubmission = ({
         mode,
         allowHorizontalExpansion: mode === 'fixed-line'
       };
+      element.textContent = replacementText;
+      element.classList.add('text-run-pending-preview');
+      applyPendingSourceWidth();
+      const sourceVisualWidth = nativeTextEditState.editingSnapshot?.sourceVisualWidth || 0;
+      const previewVisualWidth = element.getBoundingClientRect().width;
+      if (Number.isFinite(run.pdfW) && run.pdfW > 0 && sourceVisualWidth > 0 && previewVisualWidth > 0) {
+        operation.previewPdfW = run.pdfW * previewVisualWidth / sourceVisualWidth;
+      }
       queuePendingTextEdit(tab, {
         previewElement: element,
         originalText,
@@ -243,9 +251,6 @@ export const createTextEditSubmission = ({
         operation
       });
       nativeTextEditDebug('finish:queued', { documentId: tab.documentId, operation });
-      element.textContent = replacementText;
-      element.classList.add('text-run-pending-preview');
-      applyPendingSourceWidth();
       preservePendingPreviewStyle = element.dataset.nativeTextLineOverlay === 'true';
       if (loading) loading.innerText = '已加入待保存文字修改';
       const elapsedSeconds = ((performance.now() - startedAt) / 1000).toFixed(1);

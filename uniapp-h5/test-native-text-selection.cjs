@@ -680,6 +680,42 @@ test('pending previews stay opaque and editable after confirmation', async () =>
   });
 });
 
+test('pending preview selection follows a longer replacement width', async () => {
+  await withPdf([], async page => {
+    await dragLines(page, [0]);
+    await page.click('.text-run-editable-range');
+    await page.waitForFunction(() => document.activeElement?.classList.contains('text-run-editing'));
+    const sourcePdfWidth = await page.evaluate(() => {
+      const entry = [...window.__PDF_TEXT_EDIT_LOG__].reverse().find(item => item.event === 'box:layout-loaded');
+      return entry?.runs?.[0]?.pdfW || 0;
+    });
+    await page.keyboard.type('outboundTag: proxy14465');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => document.querySelector('.text-run-pending-preview')?.textContent === 'outboundTag: proxy14465');
+    const beforeSelection = await page.$eval('.text-run-pending-preview', element => ({
+      text: element.textContent,
+      width: element.getBoundingClientRect().width,
+      scrollWidth: element.scrollWidth,
+      minWidth: parseFloat(element.style.minWidth) || 0
+    }));
+    await dragLines(page, [0]);
+    const afterSelection = await page.$eval('.text-run-pending-preview.text-run-editable-range', element => ({
+      text: element.textContent,
+      width: element.getBoundingClientRect().width,
+      scrollWidth: element.scrollWidth,
+      minWidth: parseFloat(element.style.minWidth) || 0
+    }));
+    const selectedPdfWidth = await page.evaluate(() => {
+      const entry = [...window.__PDF_TEXT_EDIT_LOG__].reverse().find(item => item.event === 'box:layout-loaded');
+      return entry?.runs?.[0]?.pdfW || 0;
+    });
+    assert.equal(afterSelection.text, beforeSelection.text);
+    assert.ok(afterSelection.width >= beforeSelection.width);
+    assert.ok(selectedPdfWidth > sourcePdfWidth);
+    await page.keyboard.press('Escape');
+  });
+});
+
 test('ordinary Enter survives page rerender and export flushes result PDF bytes', async () => {
   await withPdf([], async (page, infoLogs, { submissions, jobQueries }) => {
     await dragLines(page, [0]);

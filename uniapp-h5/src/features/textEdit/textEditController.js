@@ -58,6 +58,9 @@ export const createTextEditController = ({
       run.sourceText = operation.expectedText;
       run.sourceTextHash = operation.expectedTextHash;
       run.text = operation.replacementText;
+      if (Number.isFinite(operation.previewPdfW) && operation.previewPdfW > 0) {
+        run.pdfW = operation.previewPdfW;
+      }
     };
     (layout.pages || []).forEach(page => {
       (page.blocks || []).forEach(block => {
@@ -161,6 +164,7 @@ export const createTextEditController = ({
         batch.operations = batch.operations.filter(item => item !== existing);
       } else {
         existing.replacementText = operation.replacementText;
+        existing.previewPdfW = operation.previewPdfW;
       }
     } else if (operation.replacementText !== operation.expectedText) {
       batch.operations.push(operation);

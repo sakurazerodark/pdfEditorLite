@@ -27,6 +27,9 @@ export const createInlineTextEditor = ({
       element: target,
       style: target.getAttribute('style'),
       title: target.getAttribute('title'),
+      sourceVisualWidth: sourceTarget.tagName === 'SPAN'
+        ? sourceTarget.getBoundingClientRect().width
+        : 0,
       sourceMinWidth: sourceTarget.tagName === 'SPAN'
         ? sourceTarget.getBoundingClientRect().width / sourceTransformScaleX
         : 0
