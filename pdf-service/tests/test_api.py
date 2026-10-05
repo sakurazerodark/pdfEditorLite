@@ -910,6 +910,45 @@ def test_embedded_font_reuse_checks_subset_character_coverage(client, subset, re
             assert span["font"] == run["font"]
 
 
+def test_embedded_font_with_non_direct_cmap_is_reembedded_without_substitution(client):
+    with fitz.open() as document:
+        page = document.new_page(width=300, height=200)
+        page.insert_font(fontname="EmbeddedFixture", fontfile="C:/Windows/Fonts/cour.ttf")
+        page.insert_text((36, 60), "Hello", fontname="EmbeddedFixture", fontsize=12)
+        source_bytes = document.tobytes()
+    with pikepdf.Pdf.open(io.BytesIO(source_bytes)) as document:
+        for resource in document.objects:
+            if isinstance(resource, pikepdf.Dictionary) and resource.get("/Type") == pikepdf.Name("/Font") and resource.get("/Subtype") == pikepdf.Name("/Type0"):
+                resource["/Encoding"] = pikepdf.Stream(
+                    document,
+                    b"/CIDInit /ProcSet findresource begin\n"
+                    b"12 dict begin\n"
+                    b"begincmap\n"
+                    b"/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> def\n"
+                    b"/CMapName /Identity-H def\n"
+                    b"/CMapType 1 def\n"
+                    b"1 begincodespacerange\n<0000> <ffff>\nendcodespacerange\n"
+                    b"1 begincidrange\n<0000> <ffff> 0\nendcidrange\n"
+                    b"endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n",
+                    Type=pikepdf.Name("/CMap"),
+                    CMapName=pikepdf.Name("/Identity-H"),
+                    CMapType=1,
+                )
+        output = io.BytesIO()
+        document.save(output)
+        source_bytes = output.getvalue()
+    uploaded = upload_valid_pdf(client, pdf_bytes=source_bytes)
+    job, run = submit_expanding_text(client, uploaded, "Help", page_num=1)
+    assert job["status"] == "succeeded", job.get("error")
+    assert job["textStyle"]["fontSubstituted"] is False
+    assert "Courier" in job["textStyle"]["fontName"]
+    result_bytes = client.get(f"/documents/{job['resultDocumentId']}/file").content
+    with fitz.open(stream=result_bytes, filetype="pdf") as result:
+        span = next(span for block in result[0].get_text("dict")["blocks"] for line in block["lines"] for span in line["spans"] if span["text"] == "Help")
+        assert span["font"] == run["font"]
+        assert span["size"] == pytest.approx(12)
+
+
 def test_repeated_visual_edits_reuse_embedded_font_resources(client):
     font_file = Path("C:/Windows/Fonts/cour.ttf")
     if not font_file.is_file():
