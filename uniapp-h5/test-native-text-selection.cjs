@@ -169,7 +169,7 @@ test('legacy editor and backend facades retain their public exports', async () =
       const jobApi = await import('/src/api/jobApi.js');
       return { manager: Object.keys(manager).sort(), backend: Object.keys(backend).sort(), sharedDocument: backend.getDocument === documentApi.getDocument, sharedJob: backend.waitForJob === jobApi.waitForJob };
     });
-    const managerExports = ['toggleNativeTextEdit', 'bringToFront', 'setupDragAndResize', 'clearActiveState', 'setupPageObserver', 'teardownPageObserver', 'handleBoxMouseDown', 'handleBoxMouseMove', 'handleBoxMouseUp', 'redrawAllOverlays', 'setupAnnotationLayer', 'renderSingleAnnotationToDOM', 'renderPdfFromBytes', 'updateAndRender', 'openBackendDocument', 'renderPdfFromBase64', 'setActiveTool', 'insertPage', 'confirmInsertPage', 'deletePage', 'confirmDeletePage', 'rotatePage', 'cropPage', 'reorderPage', 'confirmReorderPage', 'mergeFiles', 'handleMergeFileSelect', 'splitPage', 'confirmSplitPage', 'toggleEditArea', 'addTextField', 'addCheckbox', 'showFormList', 'editCopy', 'editCut', 'editPaste', 'editDelete', 'toggleOcrMode', 'fullOcr', 'saveFormProp', 'saveEditProp', 'hexToPdfRgb', 'exportPdf', 'flushPendingTextEdits'];
+    const managerExports = ['toggleNativeTextEdit', 'bringToFront', 'setupDragAndResize', 'clearActiveState', 'setupPageObserver', 'teardownPageObserver', 'handleBoxMouseDown', 'handleBoxMouseMove', 'handleBoxMouseUp', 'redrawAllOverlays', 'setupAnnotationLayer', 'renderSingleAnnotationToDOM', 'renderPdfFromBytes', 'updateAndRender', 'openBackendDocument', 'renderPdfFromBase64', 'setActiveTool', 'insertPage', 'confirmInsertPage', 'deletePage', 'confirmDeletePage', 'rotatePage', 'cropPage', 'reorderPage', 'confirmReorderPage', 'mergeFiles', 'handleMergeFileSelect', 'splitPage', 'confirmSplitPage', 'toggleEditArea', 'addTextField', 'addCheckbox', 'showFormList', 'editCopy', 'editCut', 'editPaste', 'editDelete', 'toggleOcrMode', 'fullOcr', 'saveFormProp', 'saveEditProp', 'hexToPdfRgb', 'exportPdf', 'rerenderPdf', 'flushPendingTextEdits'];
     const backendExports = ['getApiBaseUrl', 'createRequestId', 'checkBackendHealth', 'assertBackendReady', 'getDocument', 'getDocumentId', 'getDocumentRevision', 'getDocumentContentVersion', 'getDocumentCapabilities', 'applyDocumentMetadataToSession', 'assertBackendCapability', 'uploadDocument', 'saveDocumentDraft', 'getDocumentDraft', 'listDocumentDrafts', 'deleteDocumentDraft', 'getReadableUrl', 'getDownloadUrl', 'createExportJob', 'createOcrJob', 'getDocumentDownload', 'getJob', 'waitForJob', 'getDocumentText', 'getDocumentTextLayout', 'submitDocumentTextEdits', 'fetchPdfBytes'];
     assert.deepEqual(exports.manager, managerExports.sort());
     assert.deepEqual(exports.backend, backendExports.sort());
@@ -650,13 +650,20 @@ test('IME confirmation keys do not finish the PDF edit', async () => {
   }
 });
 
-test('ordinary Enter updates the DOM and export flushes result PDF bytes', async () => {
+test('ordinary Enter survives page rerender and export flushes result PDF bytes', async () => {
   await withPdf([], async (page, infoLogs, { submissions, jobQueries }) => {
     await dragLines(page, [0]);
     await page.click('.text-run-editable-range');
     await page.waitForFunction(() => document.activeElement?.classList.contains('text-run-editing'));
     await page.keyboard.type('Changed');
     await page.keyboard.press('Enter');
+    await page.waitForFunction(() => [...document.querySelectorAll('.text-layer span')].some(span => span.textContent === 'Changed' && span.classList.contains('text-run-pending-preview')));
+    await page.evaluate(async () => {
+      const { pdfState } = await import('/src/utils/pdfState.js');
+      const { renderPdfFromBytes } = await import('/src/utils/pdfManager.js');
+      const tab = pdfState.tabs.find(item => item.id === pdfState.activeTabId);
+      await renderPdfFromBytes(tab.bytes, tab.bytesId);
+    });
     await page.waitForFunction(() => [...document.querySelectorAll('.text-layer span')].some(span => span.textContent === 'Changed' && span.classList.contains('text-run-pending-preview')));
     assert.equal(submissions.length, 0);
     assert.equal(jobQueries.length, 0);

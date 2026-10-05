@@ -75,6 +75,7 @@ const nativeTextEditController = createTextEditController({
 const {
   beforePageRelease,
   afterPageRelease,
+  restorePendingTextPreviews,
   flushPendingTextEdits,
   handleNativeTextPointerDown,
   handleNativeTextPointerMove,
@@ -235,6 +236,7 @@ const pageRenderController = createPdfRenderController({
   redrawPageOverlays: (...args) => redrawPageOverlays(...args),
   beforePageRelease,
   afterPageRelease,
+  restorePendingTextPreviews,
   flushPendingTextEdits,
   handleNativeTextPointerDown,
   handleNativeTextPointerMove,
@@ -282,11 +284,13 @@ export const {
 export { hexToPdfRgb } from '../features/export/offlineExportController.js';
 
 export const {
-  exportPdf
+  exportPdf,
+  rerenderPdf
 } = createExportWorkflowController({
   pdfState,
   getCurrentTab,
   flushPendingTextEdits,
+  renderPdfFromBytes: (...args) => renderPdfFromBytes(...args),
   exportPdfWithBackend,
   exportPdfOffline: offlineExportController.exportPdfOffline
 });

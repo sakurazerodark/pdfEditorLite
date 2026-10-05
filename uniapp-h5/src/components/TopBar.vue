@@ -49,6 +49,7 @@
         <button class="icon-btn my-btn" @click="showDrafts" title="我的草稿">
           📁
         </button>
+        <button id="rerender-btn" @click="rerenderPdf">重新渲染</button>
         <button id="export-btn" @click="exportPdf">导出</button>
       </div>
     </div>
@@ -58,7 +59,7 @@
 <script setup>
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue';
 import { pdfState } from '../utils/pdfState.js';
-import { renderPdfFromBytes, exportPdf, teardownPageObserver } from '../utils/pdfManager.js';
+import { renderPdfFromBytes, exportPdf, rerenderPdf, teardownPageObserver } from '../utils/pdfManager.js';
 import { performUndo, performRedo, canUndo, canRedo } from '../utils/historyManager.js';
 import { autoSaveCurrentFile, saveDraftForTab } from '../utils/draftManager.js';
 import { clearCurrentPdfRuntime, releaseTabBytes } from '../utils/pdfRuntimeStore.js';
@@ -237,6 +238,7 @@ const closeTab = async (id) => {
 .page-indicator { background: rgba(0, 0, 0, 0.05); padding: 6px 12px; border-radius: 14px; font-size: 13px; font-weight: 600; color: #86868b; border: 1px solid rgba(0, 0, 0, 0.05); }
 #current-page-num { color: #007aff; }
 #export-btn { background: #007aff; color: white; border: none; border-radius: 20px; padding: 6px 16px; font-size: 14px; font-weight: 500; cursor: pointer; box-shadow: 0 2px 8px rgba(0, 122, 255, 0.3); pointer-events: auto; }
+#rerender-btn { background: rgba(0,0,0,0.05); color: #1d1d1f; border: 1px solid rgba(0,0,0,0.08); border-radius: 20px; padding: 6px 14px; font-size: 14px; font-weight: 500; cursor: pointer; pointer-events: auto; }
 .icon-btn { background: rgba(0,0,0,0.05); border: none; width: 32px; height: 32px; border-radius: 50%; display: flex; align-items: center; justify-content: center; cursor: pointer; transition: all 0.2s; font-size: 16px; flex-shrink: 0; }
 .my-btn { font-size: 18px; margin-left: 4px; }
 .icon-btn:disabled { cursor: not-allowed; opacity: 0.4; filter: grayscale(100%); }
@@ -288,6 +290,10 @@ const closeTab = async (id) => {
   }
   #export-btn {
     padding: 4px 10px;
+    font-size: 12px;
+  }
+  #rerender-btn {
+    padding: 4px 8px;
     font-size: 12px;
   }
   #history-controls {

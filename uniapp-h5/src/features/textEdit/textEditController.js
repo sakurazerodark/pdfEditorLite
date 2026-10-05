@@ -79,6 +79,64 @@ export const createTextEditController = ({
     return decoratePendingLayout(textLayoutCache.get(cacheKey), tab);
   };
 
+  const copyPendingPreviewStyle = (target, source, previewElement) => {
+    const sourceStyle = source ? getComputedStyle(source) : null;
+    const previewStyle = previewElement?.style;
+    for (const property of ['fontFamily', 'fontWeight', 'fontStyle', 'fontSize', 'lineHeight', 'color', 'letterSpacing']) {
+      const value = previewStyle?.[property] || sourceStyle?.[property];
+      if (value) target.style[property] = value;
+    }
+  };
+
+  const restorePendingTextPreviews = async (pageNum, textLayer, viewport) => {
+    const tab = pdfState.tabs.find(item => item.id === pdfState.activeTabId);
+    const batch = tab ? pendingTextEdits.get(tab.id) : null;
+    const operations = batch?.operations.filter(operation => operation.pageNum === pageNum) || [];
+    if (!operations.length) return 0;
+
+    try {
+      const layout = await getTextLayoutForTab(tab, pageNum);
+      const pageLayout = (layout.pages || []).find(page => page.pageNum === pageNum);
+      const lines = (pageLayout?.blocks || []).flatMap(block => block.lines || []);
+      const runs = flattenTextLayoutRuns({ pages: pageLayout ? [pageLayout] : [] });
+      let restored = 0;
+      for (const operation of operations) {
+        const preview = batch.previewElements.get(operation.spanId);
+        const directRun = runs.find(run => run.id === operation.spanId);
+        if (directRun) {
+          const sourceRun = { ...directRun, text: operation.expectedText };
+          const span = getRunSpan(sourceRun, textLayer, viewport);
+          if (!span) continue;
+          span.textContent = operation.replacementText;
+          span.classList.add('text-run-pending-preview');
+          span.dataset.pendingTextEdit = 'true';
+          copyPendingPreviewStyle(span, span, preview?.element);
+          restored += 1;
+          continue;
+        }
+
+        const line = lines.find(item => item.id === operation.lineId);
+        if (!line?.runs?.length) continue;
+        const sourceRuns = line.runs.map(run => ({ ...run }));
+        const sourceSpan = getRunSpan(sourceRuns[0], textLayer, viewport);
+        const overlay = createNativeLineEditTarget(sourceRuns, textLayer, viewport);
+        if (!overlay) continue;
+        overlay.textContent = operation.replacementText;
+        overlay.classList.add('text-run-pending-preview');
+        overlay.dataset.pendingTextEdit = 'true';
+        overlay.style.minWidth = overlay.style.width;
+        overlay.style.width = 'max-content';
+        copyPendingPreviewStyle(overlay, sourceSpan, preview?.element);
+        restored += 1;
+      }
+      if (restored) nativeTextEditDebug('pending:previews-restored', { pageNum, count: restored });
+      return restored;
+    } catch (error) {
+      nativeTextEditDebug('pending:previews-restore-failed', { pageNum, message: error?.message || String(error) });
+      return 0;
+    }
+  };
+
   let flushPendingTextEdits = null;
 
   const queuePendingTextEdit = (tab, { previewElement, originalText, sourceRevision, contentVersion, layoutVersion, operation }) => {
@@ -621,5 +679,5 @@ export const createTextEditController = ({
     }
   };
 
-  return { beforePageRelease, afterPageRelease, handleNativeTextPointerDown, handleNativeTextPointerMove, handleNativeTextPointerUp, toggleNativeTextEdit, flushPendingTextEdits };
+  return { beforePageRelease, afterPageRelease, handleNativeTextPointerDown, handleNativeTextPointerMove, handleNativeTextPointerUp, toggleNativeTextEdit, flushPendingTextEdits, restorePendingTextPreviews };
 };

@@ -216,6 +216,27 @@ test('export failures do not activate a second engine outside explicit offline m
   });
 });
 
+test('re-render flushes pending edits and reloads the current PDF without downloading', async () => {
+  const { createExportWorkflowController } = await import('./src/features/export/exportWorkflowController.js');
+  await withEnvironment(async ({ elements }) => {
+    elements.set('rerender-btn', { innerText: '重新渲染' });
+    document.querySelector = () => null;
+    const calls = [];
+    const tab = { documentId: 'source', bytes: new Uint8Array([1, 2]), bytesId: 'source-v1' };
+    const { rerenderPdf } = createExportWorkflowController({
+      pdfState: { currentPdfBytes: tab.bytes, currentPdfBytesId: tab.bytesId },
+      getCurrentTab: () => tab,
+      flushPendingTextEdits: async () => { calls.push('flush'); return null; },
+      renderPdfFromBytes: async (bytes, bytesId) => calls.push({ bytes: Array.from(bytes), bytesId }),
+      exportPdfWithBackend: async () => calls.push('export'),
+      exportPdfOffline: async () => calls.push('offline')
+    });
+    await rerenderPdf();
+    assert.deepEqual(calls, ['flush', { bytes: [1, 2], bytesId: 'source-v1' }]);
+    assert.equal(elements.get('rerender-btn').innerText, '重新渲染');
+  });
+});
+
 test('full backend OCR binds the result revision before rendering and retains history', async () => {
   const { createBackendOcrController } = await import('./src/features/ocr/backendOcrController.js');
   await withEnvironment(async ({ history }) => {

@@ -55,6 +55,7 @@ export const createTextEditSubmission = ({
       tab.bytes = markRaw(resultBytes);
       applyDocumentMetadataToSession(tab, { ...documentMetadata, documentId: resultDocumentId });
       textLayoutCache.clear();
+      pendingTextEdits.delete(tab.id);
       await renderPdfFromBytes(resultBytes, tab.bytesId);
       nativeTextEditDebug('finish:stage', { stage: 'render-result', durationMs: 0, totalMs: 0 });
       nativeTextEditDebug('finish:rendered', { documentId: tab.documentId, contentVersion: tab.contentVersion, pageCount: pdfState.numPages, operationCount: batch.operations.length });
@@ -67,7 +68,6 @@ export const createTextEditSubmission = ({
       const warning = warnings.join(' ');
       nativeTextEditDebug('finish:font-selected', { textStyle: fontStyle || null, fontProfile: completed.fontProfile || null });
       if (window.showToast) window.showToast(`文字已替换（批量 ${batch.operations.length} 项）。${fontLabel}${warning}`, 7000);
-      pendingTextEdits.delete(tab.id);
       if (window.saveHistoryState) window.saveHistoryState('Replace PDF text batch');
       nativeTextEditDebug('batch:flushed', {
         sourceDocumentId,

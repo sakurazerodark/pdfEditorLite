@@ -21,7 +21,7 @@ H5 的 textLayer DOM 是用户编辑的交互来源，但不是 PDF 的权威模
 
 DOM 编辑提交的是结构化编辑意图，不提交 HTML、CSS、浏览器 Range 或未经验证的 DOM 几何。最小契约包含 `contentVersion`、`layoutVersion`、稳定 `runId/spanIds`、`expectedTextHash`、`replacementText`、原始 PDF 坐标/基线以及可选的字体 profile 提示。`text-layout` 会为可识别字体返回 `fontProfile.previewFamily`，前端编辑时用它作为浏览器预览或 fallback；提交的 profile 仅用于协商和诊断，后端必须重新从源 PDF 和版本化 text-layout 验证所有权威字段。
 
-“1:1 复刻”表示后端复刻同一个 run 集合、替换文本、原始范围、基线、字号、颜色、扩宽策略和字体 profile，不表示把 DOM 像素或 CSS 排版转换成 PDF。单次 Enter 只更新本地预览并进入 pending manifest；批量 flush 时后端一次校验操作集合并发布一个结果文档，导出前必须完成 flush。canvas 中的旧字形仍然存在，原位 DOM 编辑必须绑定原选择范围的遮挡/重绘策略；非安全背景、邻近绘制或字体不一致时应拒绝或明确标记为近似预览。
+“1:1 复刻”表示后端复刻同一个 run 集合、替换文本、原始范围、基线、字号、颜色、扩宽策略和字体 profile，不表示把 DOM 像素或 CSS 排版转换成 PDF。单次 Enter 只更新本地预览并进入 pending manifest；页面虚拟释放或文档重载后，前端必须从 pending manifest 恢复对应页的 DOM 预览，不能回退到源文本；批量 flush 时后端一次校验操作集合并发布一个结果文档，导出前必须完成 flush。canvas 中的旧字形仍然存在，原位 DOM 编辑必须绑定原选择范围的遮挡/重绘策略；非安全背景、邻近绘制或字体不一致时应拒绝或明确标记为近似预览。用户可点击“重新渲染”主动完成 flush 并加载后端返回的最终 PDF，导出按钮仍只负责下载。
 
 字体必须通过版本化 profile 协商。profile 至少绑定前端 CSS/WebFont、后端 PDF 字体资源、字体版本和字形覆盖；前端系统同名字体不能直接视为后端可复用字体。后端无法提供同一 profile 时，编辑宿主使用 profile 的 CSS fallback，最终结果以服务端实际字体为准，并通过 `textStyle`、`fontProfile` 和 warnings 返回差异说明。
 

@@ -11,6 +11,7 @@ export const createPdfRenderController = ({
   redrawPageOverlays = redrawAllOverlays,
   beforePageRelease,
   afterPageRelease,
+  restorePendingTextPreviews,
   handleNativeTextPointerDown,
   handleNativeTextPointerMove,
   handleNativeTextPointerUp
@@ -180,6 +181,8 @@ export const createPdfRenderController = ({
       } catch (e) {
         console.error('TextLayer render failed:', e);
       }
+
+      await restorePendingTextPreviews?.(pageNum, textLayerDiv, viewport);
 
       wrapper.dataset.rendered = 'true';
       pageRenderStates.set(pageNum, { status: 'rendered', renderTask: null });
