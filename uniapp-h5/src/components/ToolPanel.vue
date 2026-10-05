@@ -45,7 +45,6 @@
         <!-- Edit Panel -->
         <div id="panel-edit" class="tool-panel glass" :class="{ active: activePanel === 'edit', 'slide-left': getDirection('edit') === 'left', 'slide-right': getDirection('edit') === 'right' }">
           <button id="btn-native-text-edit" :class="{ active: nativeTextEditEnabled }" :aria-pressed="nativeTextEditEnabled" title="框选原文，后端会按选中的文本范围判断可用编辑模式" @click="onToggleNativeTextEdit"><span class="icon">T</span>{{ nativeTextEditEnabled ? '退出原文替换' : '原文替换（受限）' }}</button>
-          <p class="text-edit-capability" role="note">框选原文后点击绿色范围输入，按 Enter 提交到后端，Esc 取消；输入法确认候选不提交。单行视觉替换可向右侧安全空白扩宽，但不能覆盖其他内容、越过页边界或自动换行；该模式不改写原内容流。原生模式仅在后端白名单和能力均启用时可用。CJK 是否可编辑取决于服务端字体配置。</p>
           <button id="btn-edit-area" @click="toggleEditArea"><span class="icon">🖍️</span>添加/遮盖文本</button>
           <button id="btn-edit-copy" @click="editCopy"><span class="icon">📄</span>复制</button>
           <button id="btn-edit-cut" @click="editCut"><span class="icon">✂️</span>剪切</button>
@@ -237,15 +236,7 @@ const getDirection = (panelName) => {
 .tool-panel button { background: transparent; border: none; color: #1d1d1f; display: flex; flex-direction: column; align-items: center; gap: 6px; font-size: 12px; font-weight: 500; cursor: pointer; padding: 8px 12px; border-radius: 12px; transition: all 0.2s; pointer-events: auto; }
 .tool-panel button.active { background: rgba(0, 122, 255, 0.1); color: #007aff; }
 .tool-panel button .icon { font-size: 22px; }
-.text-edit-capability {
-  flex-basis: 100%;
-  max-width: 460px;
-  margin: 0;
-  color: #59636e;
-  font-size: 12px;
-  line-height: 1.45;
-  text-align: center;
-}
+
 .annot-options { display: none; width: 100%; justify-content: center; gap: 16px; margin-top: 12px; padding-top: 12px; border-top: 1px solid rgba(0,0,0,0.05); position: relative; z-index: 100; pointer-events: auto; flex-wrap: wrap; }
 .annot-options.active { display: flex; }
 .color-picker { width: 24px; height: 24px; border-radius: 50%; border: 2px solid transparent; cursor: pointer; transition: transform 0.2s; z-index: 100; pointer-events: auto; }
@@ -266,24 +257,37 @@ const getDirection = (panelName) => {
     gap: 6px;
   }
   .tool-panel {
-    padding: 8px;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(64px, 1fr));
+    align-items: stretch;
     gap: 6px;
+    padding: 8px 10px;
     border-radius: 16px;
   }
   .tool-panel button {
-    min-width: 42px;
-    padding: 6px 8px;
-    font-size: 0;
-    gap: 0;
+    min-width: 0;
+    min-height: 52px;
+    padding: 5px 3px;
+    gap: 3px;
+    font-size: 12px;
+    line-height: 1.15;
+    justify-content: center;
+    white-space: normal;
   }
   .tool-panel button .icon {
     font-size: 19px;
+    line-height: 22px;
   }
-  .text-edit-capability {
-    display: none;
+  #panel-annotate > div:first-child {
+    gap: 6px !important;
+    flex-wrap: wrap;
+  }
+  #panel-annotate > div:first-child button {
+    flex: 1 1 64px;
+    min-width: 64px;
   }
   .annot-options {
-    gap: 12px;
+    gap: 10px;
     margin-top: 8px;
     padding-top: 8px;
   }
@@ -301,47 +305,30 @@ const getDirection = (panelName) => {
     width: 80px;
   }
   .nav-bar {
-    padding: 5px 38px 5px 5px;
+    padding: 4px 38px 4px 4px;
     min-height: 34px;
     border-radius: 18px;
   }
   .nav-slider {
-    top: 5px;
-    bottom: 5px;
-    left: 5px;
-    width: calc((100% - 48px) / 5);
+    top: 4px;
+    bottom: 4px;
+    left: 4px;
+    width: calc((100% - 46px) / 5);
   }
   .nav-item {
-    font-size: 0;
+    min-width: 0;
+    font-size: 12px;
     padding: 7px 0;
     line-height: 18px;
   }
   .nav-item::before {
-    font-size: 17px;
-    font-weight: 500;
+    display: none;
   }
-  .nav-item:nth-of-type(1)::before { content: '✎'; }
-  .nav-item:nth-of-type(2)::before { content: '▤'; }
-  .nav-item:nth-of-type(3)::before { content: '☑'; }
-  .nav-item:nth-of-type(4)::before { content: 'T'; }
-  .nav-item:nth-of-type(5)::before { content: '◎'; }
   .panel-toggle {
-    display: flex;
-    position: absolute;
-    top: 5px;
-    right: 5px;
+    top: 4px;
+    right: 4px;
     width: 32px;
     height: 32px;
-    align-items: center;
-    justify-content: center;
-    border: 0;
-    border-radius: 50%;
-    background: rgba(0, 0, 0, 0.06);
-    color: #1d1d1f;
-    font-size: 18px;
-    line-height: 1;
-    cursor: pointer;
-    z-index: 3;
   }
 }
 </style>
