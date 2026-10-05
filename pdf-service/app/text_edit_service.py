@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import re
+import tempfile
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,6 +15,25 @@ from .document_keys import document_key, metadata_key
 from .document_versions import content_version
 from .storage import StorageBackend
 from .text_edit_engine import NativeTextEditRejected
+
+
+_LARGE_PDF_BYTES = 512 * 1024
+_EMBEDDED_FONT_STREAM_RE = re.compile(r"/FontFile[123]\s+(\d+)\s+0\s+R")
+
+
+def _has_large_embedded_font(document: fitz.Document) -> bool:
+    try:
+        for xref in range(1, document.xref_length()):
+            source = document.xref_object(xref, compressed=False)
+            if "/FontFile" not in source:
+                continue
+            for match in _EMBEDDED_FONT_STREAM_RE.finditer(source):
+                stream = document.xref_stream_raw(int(match.group(1))) or b""
+                if len(stream) > _LARGE_PDF_BYTES:
+                    return True
+    except Exception:
+        return False
+    return False
 
 
 def edited_result_name(source_name: str) -> str:
@@ -116,7 +137,11 @@ def apply_text_edit_job(context: TextEditContext, document_id: str, payload: dic
     mode = str(operation.get("mode") or "fixed-line")
     if operation.get("op") != "replace" or mode not in {"fixed-line", "native-content-stream"}:
         raise HTTPException(status_code=422, detail={"code": "unsupported_text_operation", "message": "The requested text replacement mode is not supported."})
-    layout = context.extract_text_layout(document_id, operation.get("pageNum"))
+    layout = context.extract_text_layout(
+        document_id,
+        operation.get("pageNum"),
+        include_chars=False,
+    )
     run = None
     line_id = operation.get("lineId")
     span_ids = [str(span_id) for span_id in (operation.get("spanIds") or []) if span_id]
@@ -224,10 +249,16 @@ def apply_text_edit_job(context: TextEditContext, document_id: str, payload: dic
         engine_name = "pikepdf-qpdf-content-stream"
         result_mode = mode
         warnings: list[str] = []
+        serialization_mode = "full"
     else:
         expanded = False
+        source_path: Path | None = None
         try:
-            with fitz.open(stream=source_bytes, filetype="pdf") as document:
+            with tempfile.NamedTemporaryFile(prefix="pdf-edit-", suffix=".pdf", delete=False) as source_file:
+                source_file.write(source_bytes)
+                source_file.flush()
+                source_path = Path(source_file.name)
+            with fitz.open(str(source_path)) as document:
                 signature_type = getattr(fitz, "PDF_WIDGET_TYPE_SIGNATURE", None)
                 if signature_type is not None:
                     for source_page in document:
@@ -251,6 +282,7 @@ def apply_text_edit_job(context: TextEditContext, document_id: str, payload: dic
                 text_style = selected_font.style(font_size)
                 text_left = page_rect.x0
                 baseline = page_rect.y1 - max(font_size * 0.28, 1)
+                validation_rect = page_rect
                 if run.get("baselinePdfX") is not None and run.get("baselinePdfY") is not None:
                     origin = context.pdf_point_to_page(page, (run["baselinePdfX"], run["baselinePdfY"]))
                     text_left, baseline = origin.x, origin.y
@@ -272,6 +304,7 @@ def apply_text_edit_job(context: TextEditContext, document_id: str, payload: dic
                             )
                         cursor += font.glyph_advance(ord(character)) * font_size
                     context.validate_text_expansion(page, run, layout, page_rect, replacement_rect)
+                    validation_rect = replacement_rect
                     expanded = True
                 page.add_redact_annot(page_rect, fill=False, cross_out=False)
                 page.apply_redactions(images=0, graphics=0, text=0)
@@ -285,13 +318,35 @@ def apply_text_edit_job(context: TextEditContext, document_id: str, payload: dic
                     overlay=True,
                     **font_options,
                 )
-                if replacement not in page.get_text():
+                validation_clip = validation_rect + (-2, -2, 2, 2)
+                if replacement not in page.get_text("text", clip=validation_clip):
                     raise HTTPException(status_code=422, detail={"code": "replacement_font_validation_failed", "message": "Replacement text could not be extracted correctly with the selected font."})
-                result_bytes = document.tobytes(garbage=4, deflate=True)
+                if len(source_bytes) > _LARGE_PDF_BYTES and _has_large_embedded_font(document):
+                    result_bytes = document.tobytes(garbage=4, deflate=True)
+                    serialization_mode = "full"
+                else:
+                    try:
+                        document.saveIncr()
+                        result_bytes = source_path.read_bytes()
+                        serialization_mode = "incremental"
+                    except Exception:
+                        result_bytes = document.tobytes(garbage=4, deflate=True)
+                        serialization_mode = "full"
         except HTTPException:
             raise
         except Exception as exc:
             raise HTTPException(status_code=422, detail={"code": "text_edit_failed", "message": f"Text replacement failed: {exc}"}) from exc
+        finally:
+            if source_path is not None:
+                try:
+                    source_path.unlink()
+                except FileNotFoundError:
+                    pass
+        context.debug(
+            "edit-serialize",
+            mode=serialization_mode,
+            resultBytes=len(result_bytes),
+        )
         engine_name = "pymupdf-redaction-and-redraw"
         result_mode = "fixed-line-visual-replacement"
         warnings = ["The original text operator was not rewritten; this is a visual replacement."]

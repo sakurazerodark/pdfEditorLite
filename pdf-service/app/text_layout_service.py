@@ -410,12 +410,16 @@ def extract_text_layout(
                 ],
                 inspectError=visual_inspect_error,
             )
-            raw = page.get_text("rawdict")
+            raw = page.get_text("rawdict" if include_chars else "dict")
             native_candidates = [
-                "".join(
-                    str(char.get("c") or "")
-                    for char in span.get("chars", [])
-                    if str(char.get("c") or "") and (pdf_rect_from_page_bbox(page, char.get("bbox")) is not None)
+                (
+                    "".join(
+                        str(char.get("c") or "")
+                        for char in span.get("chars", [])
+                        if str(char.get("c") or "") and (pdf_rect_from_page_bbox(page, char.get("bbox")) is not None)
+                    )
+                    if include_chars
+                    else str(span.get("text") or "")
                 )
                 for block in raw.get("blocks", []) if block.get("type") == 0
                 for line in block.get("lines", [])
@@ -446,20 +450,23 @@ def extract_text_layout(
                         source_index = native_candidate_index
                         native_candidate_index += 1
                         chars = []
-                        char_text = []
-                        for char in span.get("chars", []):
-                            char_rect = pdf_rect_from_page_bbox(page, char.get("bbox"))
-                            value = str(char.get("c") or "")
-                            if value and char_rect and not char_rect.is_empty:
-                                char_text.append(value)
-                                chars.append({
-                                    "text": value,
-                                    "pdfX": char_rect.x0,
-                                    "pdfY": char_rect.y0,
-                                    "pdfW": char_rect.width,
-                                    "pdfH": char_rect.height,
-                                })
-                        text = "".join(char_text)
+                        if include_chars:
+                            char_text = []
+                            for char in span.get("chars", []):
+                                char_rect = pdf_rect_from_page_bbox(page, char.get("bbox"))
+                                value = str(char.get("c") or "")
+                                if value and char_rect and not char_rect.is_empty:
+                                    char_text.append(value)
+                                    chars.append({
+                                        "text": value,
+                                        "pdfX": char_rect.x0,
+                                        "pdfY": char_rect.y0,
+                                        "pdfW": char_rect.width,
+                                        "pdfH": char_rect.height,
+                                    })
+                            text = "".join(char_text)
+                        else:
+                            text = str(span.get("text") or "")
                         rect = pdf_rect_from_page_bbox(page, span.get("bbox"))
                         if not text or rect is None or rect.is_empty:
                             continue
