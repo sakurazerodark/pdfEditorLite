@@ -9,8 +9,37 @@ export const createPageObserverController = ({
   releasePageRender,
   releaseAllPageRenders,
   renderPageIntoWrapper
-}) => ({
-  setup() {
+}) => {
+  let virtualScrollContainer = null;
+  let virtualScrollHandler = null;
+  let virtualSyncFrame = null;
+
+  const syncVirtualPages = (scrollContainer, wrappers, sessionId) => {
+    const margin = 900;
+    const containerRect = scrollContainer.getBoundingClientRect();
+    const viewportTop = containerRect.top;
+    const viewportBottom = containerRect.bottom || viewportTop + scrollContainer.clientHeight || window.innerHeight;
+    wrappers.forEach(wrapper => {
+      const pageNum = Number(wrapper.dataset.pageNum);
+      if (!pageNum) return;
+      const pageRect = wrapper.getBoundingClientRect();
+      const nearViewport = pageRect.bottom >= viewportTop - margin && pageRect.top <= viewportBottom + margin;
+      if (nearViewport) renderPageIntoWrapper(pageNum, sessionId);
+      else releasePageRender(pageNum);
+    });
+  };
+
+  const scheduleVirtualSync = (scrollContainer, wrappers, sessionId) => {
+    if (virtualSyncFrame !== null) return;
+    const requestFrame = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : callback => setTimeout(callback, 0);
+    virtualSyncFrame = requestFrame(() => {
+      virtualSyncFrame = null;
+      syncVirtualPages(scrollContainer, wrappers, sessionId);
+    });
+  };
+
+  return {
+    setup() {
     resetCurrentPageObserver();
 
     const scrollContainer = document.getElementById('pdf-scroll-container');
@@ -41,12 +70,22 @@ export const createPageObserverController = ({
     });
 
     pages.forEach(page => pdfRenderState.pageObserver.observe(page));
-  },
+    },
 
-  setupVirtual() {
+    setupVirtual() {
     if (pdfRenderState.pageVirtualObserver) {
       pdfRenderState.pageVirtualObserver.disconnect();
       pdfRenderState.pageVirtualObserver = null;
+    }
+    if (virtualScrollContainer && virtualScrollHandler) {
+      virtualScrollContainer.removeEventListener('scroll', virtualScrollHandler);
+    }
+    virtualScrollContainer = null;
+    virtualScrollHandler = null;
+    if (virtualSyncFrame !== null) {
+      const cancelFrame = typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame : clearTimeout;
+      cancelFrame(virtualSyncFrame);
+      virtualSyncFrame = null;
     }
 
     const scrollContainer = document.getElementById('pdf-scroll-container');
@@ -54,17 +93,8 @@ export const createPageObserverController = ({
     if (!scrollContainer || wrappers.length === 0) return;
 
     const sessionId = pdfRenderState.renderSessionId;
-    pdfRenderState.pageVirtualObserver = new IntersectionObserver((entries) => {
-      entries.forEach(entry => {
-        const pageNum = Number(entry.target.dataset.pageNum);
-        if (!pageNum) return;
-
-        if (entry.isIntersecting) {
-          renderPageIntoWrapper(pageNum, sessionId);
-        } else {
-          releasePageRender(pageNum);
-        }
-      });
+    pdfRenderState.pageVirtualObserver = new IntersectionObserver(() => {
+      scheduleVirtualSync(scrollContainer, wrappers, sessionId);
     }, {
       root: scrollContainer,
       rootMargin: '900px 0px',
@@ -73,9 +103,13 @@ export const createPageObserverController = ({
 
     wrappers.forEach(wrapper => pdfRenderState.pageVirtualObserver.observe(wrapper));
     wrappers.slice(0, 2).forEach(wrapper => renderPageIntoWrapper(Number(wrapper.dataset.pageNum), sessionId));
-  },
+    virtualScrollContainer = scrollContainer;
+    virtualScrollHandler = () => scheduleVirtualSync(scrollContainer, wrappers, sessionId);
+    scrollContainer.addEventListener('scroll', virtualScrollHandler, { passive: true });
+    scheduleVirtualSync(scrollContainer, wrappers, sessionId);
+    },
 
-  teardown() {
+    teardown() {
     if (pdfRenderState.pageObserver) {
       pdfRenderState.pageObserver.disconnect();
       pdfRenderState.pageObserver = null;
@@ -84,6 +118,17 @@ export const createPageObserverController = ({
       pdfRenderState.pageVirtualObserver.disconnect();
       pdfRenderState.pageVirtualObserver = null;
     }
+    if (virtualScrollContainer && virtualScrollHandler) {
+      virtualScrollContainer.removeEventListener('scroll', virtualScrollHandler);
+    }
+    virtualScrollContainer = null;
+    virtualScrollHandler = null;
+    if (virtualSyncFrame !== null) {
+      const cancelFrame = typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame : clearTimeout;
+      cancelFrame(virtualSyncFrame);
+      virtualSyncFrame = null;
+    }
     releaseAllPageRenders();
-  }
-});
+    }
+  };
+};
