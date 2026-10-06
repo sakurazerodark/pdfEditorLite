@@ -189,12 +189,14 @@ const getDirection = (panelName) => {
 .panels-wrapper {
   position: relative;
   display: block;
+  flex: 0 0 auto;
   width: 100%;
   min-width: 0;
 }
 .tool-panel {
   display: none;
   width: 100%;
+  height: 80px;
   box-sizing: border-box;
   align-items: center;
   flex-wrap: nowrap;
@@ -227,6 +229,7 @@ const getDirection = (panelName) => {
   font-size: 26px;
   line-height: 1;
   cursor: pointer;
+  pointer-events: auto;
   z-index: 20;
 }
 .panel-scroll-left {
@@ -292,7 +295,7 @@ const getDirection = (panelName) => {
 }
 .nav-item.active { color: #007aff; }
 .glass { background: rgba(255, 255, 255, 0.75); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); border: 1px solid rgba(255, 255, 255, 0.3); box-shadow: 0 8px 32px rgba(0, 0, 0, 0.12); }
-.tool-panel button { flex: 0 0 auto; background: transparent; border: none; color: #1d1d1f; display: flex; flex-direction: column; align-items: center; gap: 6px; font-size: 12px; font-weight: 500; cursor: pointer; padding: 8px 12px; border-radius: 12px; transition: all 0.2s; pointer-events: auto; }
+.tool-panel button { flex: 0 0 auto; min-width: 64px; white-space: nowrap; background: transparent; border: none; color: #1d1d1f; display: flex; flex-direction: column; align-items: center; gap: 6px; font-size: 12px; font-weight: 500; cursor: pointer; padding: 8px 12px; border-radius: 12px; transition: all 0.2s; pointer-events: auto; }
 .tool-panel button.active { background: rgba(0, 122, 255, 0.1); color: #007aff; }
 .tool-panel button .icon { font-size: 22px; }
 #panel-annotate {
@@ -332,7 +335,7 @@ const getDirection = (panelName) => {
     gap: 6px;
   }
   .tool-panel {
-    display: flex;
+    height: 76px;
     align-items: center;
     flex-wrap: nowrap;
     gap: 6px;
@@ -347,7 +350,7 @@ const getDirection = (panelName) => {
     font-size: 12px;
     line-height: 1.15;
     justify-content: center;
-    white-space: normal;
+    white-space: nowrap;
   }
   .tool-panel button .icon {
     font-size: 19px;

@@ -18,6 +18,8 @@ node --test test-refactor-boundaries.cjs test-native-text-edit-diagnostics.cjs t
 npm run build
 ```
 
+修改底部工具菜单时，额外运行 `node --test test-tool-panel-layout.cjs`：覆盖 320/375/480/768/1280px 下隐藏面板零占位、工具条与底部导航间距、单行高度、功能名称、收起/展开、横向滚动和桌面箭头交互。
+
 最后运行 `git diff --check`。已有依赖弃用、ResizeObserver、包大小和 pdf.js eval 警告若未由本次修改引入，可记录但不要顺手修复。
 
 ## 每次 PDF 改动
